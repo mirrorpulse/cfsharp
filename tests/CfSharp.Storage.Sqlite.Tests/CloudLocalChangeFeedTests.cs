@@ -109,6 +109,7 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
                 CloudStateOperationKind.ContentUpdate,
                 "provider.txt",
                 DateTimeOffset.UtcNow.AddMinutes(1));
+            await File.WriteAllTextAsync(Path.Combine(_syncRootPath, "provider.txt"), "provider update");
             await source.EmitAsync(new(LocalChangeSourceAction.Modified, "provider.txt"));
             await Task.Delay(50);
             await using ICloudStateTransaction transaction = await store.BeginTransactionAsync();

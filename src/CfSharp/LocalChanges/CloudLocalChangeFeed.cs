@@ -465,6 +465,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// <param name="expiresAt">UTC time after which the suppression is ignored.</param>
     /// <param name="itemId">Known item identity, when available.</param>
     /// <param name="cancellationToken">Token that cancels before the suppression commits.</param>
+    /// <remarks>
+    /// A placeholder file is eligible for content suppression only while in sync with no
+    /// modified data. A Size notice filtered as clean does not spend the ticket.
+    /// </remarks>
     /// <exception cref="NotSupportedException">Metadata suppression requires an explicit remote attribute provenance policy.</exception>
     public async ValueTask SuppressProviderEchoAsync(
         CloudStateOperationKind kind,
@@ -498,6 +502,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// <param name="cancellationToken">Token that cancels before the suppression commits.</param>
     /// <remarks>
     /// Independent Windows security and attribute notifications do not consume path/kind tickets.
+    /// A placeholder file is eligible for content suppression only while in sync with no
+    /// modified data. A Size notice filtered as clean does not spend the ticket.
     /// For remote metadata, use <see cref="CloudRemoteApplyOptions.AttributeEchoPolicy"/> and its
     /// explicit caller-coordination contract. Existing metadata tickets never authorize suppression.
     /// </remarks>
@@ -1173,7 +1179,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     CloudDirectoryStateProjection.SamePath(candidate.RelativePath, path.RelativePath)) &&
                 (await ReadMetadataIntentsAsync(transaction, cancellationToken, observedState.ItemId).ConfigureAwait(false))
                     .Any(intent => intent.Passthrough && !intent.Superseded && intent.Covers(path.RelativePath));
-            bool? cleanUpsertTarget = null;
+            ContentEchoTarget? contentEchoTarget = null;
             suppression = suppressions.FirstOrDefault(MatchesSuppression);
 
             bool MatchesSuppression(CloudEchoSuppressionState candidate)
@@ -1187,11 +1193,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 {
                     return false;
                 }
-                if (observedState is { Kind: CloudItemKind.File } && candidate.IsRemoteUpsertContentEcho)
+                if (operationKind == CloudStateOperationKind.ContentUpdate)
                 {
                     // A clean Size notice can be the provider's only notification. A
-                    // remaining upsert ticket must not consume a later local write.
-                    return cleanUpsertTarget ??= IsCleanRemoteUpsertFile(path, observedState);
+                    // remaining content ticket must not consume a dirty placeholder's write.
+                    ContentEchoTarget target = contentEchoTarget ??= InspectContentEchoTarget(path, observedState);
+                    return target == ContentEchoTarget.CleanPlaceholder ||
+                        (target == ContentEchoTarget.OrdinaryOrMissing && !candidate.IsRemoteUpsertContentEcho);
                 }
                 return true;
             }

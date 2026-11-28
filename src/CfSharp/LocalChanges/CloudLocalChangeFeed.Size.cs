@@ -10,6 +10,8 @@ public sealed partial class CloudLocalChangeFeed
 {
     private enum SizeObservationDisposition { Content, CleanPlaceholder, Unbound }
 
+    private enum ContentEchoTarget { Unverified, OrdinaryOrMissing, CleanPlaceholder }
+
     private sealed record SizeObservationBinding(CloudLocalFileBinding Local, CloudItemKind Kind,
         CloudPlaceholderIdentity? Placeholder, LocalSizeChange? ContentObservation = null);
 
@@ -148,23 +150,37 @@ public sealed partial class CloudLocalChangeFeed
         size.LastWriteTime > 0 && item.LastWriteTime?.ToFileTime() == size.LastWriteTime &&
         size.ChangeTime > 0 && item.ChangeTime == size.ChangeTime;
 
-    private static bool IsCleanRemoteUpsertFile(CloudItemPath path, CloudItemState owner)
+    private static ContentEchoTarget InspectContentEchoTarget(CloudItemPath path, CloudItemState? owner)
     {
-        if (owner.IsTombstone || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)) { return false; }
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)) { return ContentEchoTarget.OrdinaryOrMissing; }
         try
         {
             using SafeFileHandle reference = WindowsFileMetadata.OpenMetadataReference(path.FullPath);
             LocalCloudItemInspection current = CloudItemInspector.Inspect(reference, path.FullPath, CloudItemKind.File);
-            return current.SynchronizationState == CloudSynchronizationState.InSync && current.ModifiedDataSize == 0 &&
-                CloudPlaceholderIdentity.TryDecode(current.PlaceholderIdentity, out CloudPlaceholderIdentity? identity) &&
-                identity.ItemId == owner.ItemId && identity.RemoteId == owner.RemoteId &&
-                (owner.LocalFileId is null || owner.LocalFileId == current.LocalFileId) && MatchesAttributePath(reference, path);
+            if (!MatchesAttributePath(reference, path)) { return ContentEchoTarget.Unverified; }
+            if (!current.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder)) { return ContentEchoTarget.OrdinaryOrMissing; }
+            if (current.SynchronizationState != CloudSynchronizationState.InSync || current.ModifiedDataSize != 0)
+            {
+                return ContentEchoTarget.Unverified;
+            }
+            if (owner is not null && (owner.IsTombstone || owner.Kind != CloudItemKind.File ||
+                !CloudPlaceholderIdentity.TryDecode(current.PlaceholderIdentity, out CloudPlaceholderIdentity? identity) ||
+                identity.ItemId != owner.ItemId || identity.RemoteId != owner.RemoteId ||
+                (owner.LocalFileId is long recorded && recorded != current.LocalFileId)))
+            {
+                return ContentEchoTarget.Unverified;
+            }
+            return ContentEchoTarget.CleanPlaceholder;
+        }
+        catch (Win32Exception exception) when (exception.NativeErrorCode is 2 or 3)
+        {
+            // Manual path tickets can match historical notifications after a file disappears.
+            return ContentEchoTarget.OrdinaryOrMissing;
         }
         catch (Exception exception) when (exception is CloudPathReparsePointException or CloudFilesException or
             Win32Exception or UnauthorizedAccessException or InvalidOperationException or IOException)
         {
-            // Without a clean native match, leave the observation in the journal path.
-            return false;
+            return ContentEchoTarget.Unverified;
         }
     }
 

@@ -5,8 +5,11 @@ public sealed partial class CloudContentConfirmationTests
     private const string OriginalSizePath = "original.bin";
 
     [Trait("Category", "AccessJournal")]
-    [Fact]
-    public async Task RemoteResizeSizeNoticeCannotHideASubsequentSameLengthWrite()
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task ProviderResizeSizeNoticeCannotHideASubsequentSameLengthWrite(bool manualSuppression, bool includeItemId)
     {
         byte[] bytes = new byte[4096];
         new Random(20261127).NextBytes(bytes);
@@ -24,11 +27,24 @@ public sealed partial class CloudContentConfirmationTests
         ControlledMetadataSource source = new();
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
         await feed.StartAsync(token);
+        Guid? expectedTicketItemId = includeItemId ? identity.ItemId : null;
+        if (manualSuppression)
+        {
+            await feed.SuppressProviderEchoAsync(CloudStateOperationKind.ContentUpdate, name, DateTimeOffset.UtcNow.AddMinutes(1),
+                expectedTicketItemId, cancellationToken: token);
+        }
+
         CloudRemoteChange resize = new("resize", CloudRemoteChangeKind.FileUpsert, identity.RemoteId, "revision-2",
             CloudItemKind.File, name, identity.ItemId, previousRemoteRevision: identity.RemoteRevision, length: bytes.Length,
             metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
         LocalChangeSourceEvent size = await CaptureNativeModificationAsync(fixture.Root, name, async () =>
         {
+            if (manualSuppression)
+            {
+                await fixture.File.UpdatePlaceholderAsync(CloudPlaceholderPatch.CreateBuilder()
+                    .WithMetadata(resize.Metadata!).WithFileSize(bytes.Length).WithInSyncState(true).Build(), token);
+                return;
+            }
             CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(
                 new("remote-resize-echo", Array.Empty<byte>(), [resize], new byte[] { 1 }), cancellationToken: token);
             Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(result.Entries).Status);
@@ -45,10 +61,10 @@ public sealed partial class CloudContentConfirmationTests
         await using (ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token))
         {
             originalTicket = Assert.Single(await read.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow, token));
-            Assert.Equal((CloudStateOperationKind.ContentUpdate, identity.ItemId), (originalTicket.Kind, originalTicket.ItemId));
+            Assert.Equal((CloudStateOperationKind.ContentUpdate, expectedTicketItemId), (originalTicket.Kind, originalTicket.ItemId));
         }
 
-        // A remote resize can emit only Size, leaving its ContentUpdate ticket available
+        // A provider resize can emit only Size, leaving its ContentUpdate ticket available
         // for the genuine LastWrite that follows the first read of the new revision.
         Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
         bytes[0] ^= 0xff;

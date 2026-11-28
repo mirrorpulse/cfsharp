@@ -321,9 +321,10 @@ Provider-originated writes can be wrapped by `SuppressProviderEchoAsync` so they
 uploads. Hydration, pinning, and availability transitions are not local upload operations by
 themselves.
 
-An automatic file upsert ticket can consume a content notification only while the matching
-placeholder is in sync and Windows reports no modified data. A clean Size notification may
-leave a ticket active. A subsequent local write with modified data still enters the journal.
+For placeholder files, both manual content tickets and automatic file upsert tickets require an
+in-sync placeholder with no modified data. A clean Size notification may leave a ticket active.
+A subsequent local write with modified data still enters the journal. Manual tickets for ordinary
+files continue to match by path and, when specified, item identity.
 
 ### Acknowledging uploaded snapshots
 
