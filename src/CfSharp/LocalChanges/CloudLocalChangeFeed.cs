@@ -1459,7 +1459,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         (bool retiredTimeMarkers, bool timeMarkersRequireReconciliation) = await RetireTimeObservationsBeforeStartingAsync(transaction.Checkpoints,
             cancellationToken).ConfigureAwait(false);
         bool recoveredObservations = await RecoverStagedObservationsAsync(transaction, cancellationToken).ConfigureAwait(false);
-        if (recoveredObservations || metadataRequiresReconciliation || timeMarkersRequireReconciliation)
+        if (!recoveredObservations && (metadataRequiresReconciliation || timeMarkersRequireReconciliation))
         {
             await UpsertCheckpointAsync(transaction, checkpoint.Observation, true, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
         }

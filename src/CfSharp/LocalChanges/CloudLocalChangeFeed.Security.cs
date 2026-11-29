@@ -160,6 +160,15 @@ public sealed partial class CloudLocalChangeFeed
         }
     }
 
+    internal static async ValueTask RecoverStagedObservationsOnOpenAsync(ICloudStateStore store, CancellationToken cancellationToken)
+    {
+        await using ICloudStateTransaction transaction = await store.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (await RecoverStagedObservationsAsync(transaction, cancellationToken).ConfigureAwait(false))
+        {
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
     private static async ValueTask<bool> RecoverStagedObservationsAsync(ICloudStateTransaction transaction,
         CancellationToken cancellationToken)
     {
@@ -185,7 +194,11 @@ public sealed partial class CloudLocalChangeFeed
                 receipt.Value.Span, payload.ObservedAt), cancellationToken).ConfigureAwait(false);
         }
 
-        return receipts.Count != 0;
+        if (receipts.Count == 0) { return false; }
+
+        LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken).ConfigureAwait(false);
+        await UpsertCheckpointAsync(transaction, checkpoint.Observation, true, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+        return true;
     }
 
     private interface IStagedObservation : IDisposable

@@ -249,8 +249,9 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
 
     /// <summary>Opens all configured process resources and makes the file system ready.</summary>
     /// <param name="cancellationToken">
-    /// Token that cancels waiting for lifecycle ownership or opening the state store. Native
-    /// registration and connection calls are synchronous and cannot be interrupted once entered.
+    /// Token that cancels waiting for lifecycle ownership, opening the state store, or recovering
+    /// staged local observations. Native registration and connection calls are synchronous and
+    /// cannot be interrupted once entered.
     /// </param>
     /// <returns>An operation that completes after the store and optional provider session open.</returns>
     /// <exception cref="DirectoryNotFoundException">
@@ -261,7 +262,14 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
     /// </exception>
     /// <exception cref="ObjectDisposedException">The instance is stopping or disposed.</exception>
     /// <exception cref="OperationCanceledException">Startup was canceled before completion.</exception>
-    /// <exception cref="NotSupportedException">The official SQLite provider cannot enforce the required state schema.</exception>
+    /// <exception cref="NotSupportedException">
+    /// The official SQLite provider cannot enforce the required state schema, or the store cannot
+    /// safely clear a staged journal association.
+    /// </exception>
+    /// <remarks>
+    /// Startup recovers staged local observations before admitting remote changes or opening the feed.
+    /// Recovered observations require local reconciliation.
+    /// </remarks>
     /// <exception cref="CloudFilesException">
     /// Windows rejects sync-root registration, lookup, or provider connection.
     /// </exception>
@@ -302,6 +310,8 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                 }
 
                 SqliteStateStoreProtocol.EnsureCompatible(openedStore);
+                // Remote apply can be the first operation after reopening the store.
+                await CloudLocalChangeFeed.RecoverStagedObservationsOnOpenAsync(openedStore, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 openedRuntimeSession = _runtime.Start(
                     SyncRootPath,

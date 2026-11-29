@@ -5,6 +5,78 @@ public sealed partial class CloudContentConfirmationTests
     private const string OriginalSizePath = "original.bin";
 
     [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task RemoteFirstRestartRecoversAnInterruptedSizePublication()
+    {
+        byte[] bytes = "local bytes"u8.ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: bytes);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        string name = fixture.File.RelativePath;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "restart-size", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(name, identity, bytes.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+
+        Guid operationId = Guid.NewGuid();
+        DateTimeOffset observedAt = DateTimeOffset.UtcNow;
+        byte[] payload = new LocalChangePayload(name, null, false, observedAt).Encode();
+        CloudOperationJournalEntry original;
+        // Model a process exit after the row and validation receipt committed together.
+        await using (ICloudStateTransaction interrupted = await factory!.Store!.BeginTransactionAsync(token))
+        {
+            original = await interrupted.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.ContentUpdate,
+                identity.ItemId, payload, observedAt, attemptCount: 2), token);
+            await interrupted.Checkpoints.UpsertAsync(new(CloudLocalChangeFeed.SecurityValidationName(operationId), payload, observedAt), token);
+            await interrupted.Checkpoints.UpsertAsync(new(CloudLocalChangeFeed.CheckpointName,
+                new LocalChangeCheckpoint(12, RequiresFullRescan: false).Encode(), observedAt), token);
+            await interrupted.CommitAsync(token);
+        }
+
+        CloudRemoteChange change = new("update", CloudRemoteChangeKind.FileUpsert, identity.RemoteId, "revision-2", CloudItemKind.File,
+            name, identity.ItemId, previousRemoteRevision: identity.RemoteRevision, length: 3,
+            metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteChangeBatch batch = new("restart-size-publication", new byte[] { 7 }, [change], new byte[] { 8 });
+        CloudRemoteApplyResult pending = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.True(pending.RequiresRetry);
+        Assert.Equal(new byte[] { 7 }, pending.SafeCursor.ToArray());
+        Assert.Empty(pending.ConflictIds);
+
+        await fixture.RestartAsync();
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.False(replay.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
+        CloudRemoteApplyEntryResult blocked = Assert.Single(replay.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.Single(replay.ConflictIds);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Checkpoints.GetAsync(CloudLocalChangeFeed.SecurityValidationName(operationId), token));
+            CloudStateCheckpoint checkpoint = Assert.IsType<CloudStateCheckpoint>(
+                await read.Checkpoints.GetAsync(CloudLocalChangeFeed.CheckpointName, token));
+            Assert.Equal(new LocalChangeCheckpoint(12, RequiresFullRescan: true), LocalChangeCheckpoint.Decode(checkpoint.Value));
+            CloudOperationJournalEntry retained = Assert.IsType<CloudOperationJournalEntry>(await read.Operations.GetAsync(operationId, token));
+            Assert.Null(retained.ItemId);
+            Assert.Equal((original.Kind, original.Sequence, original.CreatedAt, original.AttemptCount),
+                (retained.Kind, retained.Sequence, retained.CreatedAt, retained.AttemptCount));
+            Assert.Equal(original.Payload.ToArray(), retained.Payload.ToArray());
+        }
+
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange observation = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((original.OperationId, original.Sequence, name, (Guid?)null),
+            (observation.OperationId, observation.Sequence, observation.RelativePath, observation.ItemId));
+        await feed.AcknowledgeAsync([observation.OperationId], token);
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(false, true, false)]
     [InlineData(true, true, false)]

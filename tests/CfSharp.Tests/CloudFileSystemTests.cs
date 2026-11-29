@@ -544,8 +544,11 @@ public sealed class CloudFileSystemTests
         internal Exception? DisposeFailure { get; set; }
 
         public ValueTask<ICloudStateTransaction> BeginTransactionAsync(
-            CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ICloudStateTransaction>(new StartupTransaction());
+        }
 
         public ValueTask DisposeAsync()
         {
@@ -554,6 +557,19 @@ public sealed class CloudFileSystemTests
             return DisposeFailure is null
                 ? ValueTask.CompletedTask
                 : ValueTask.FromException(DisposeFailure);
+        }
+
+        private sealed class StartupTransaction : ICloudStateTransaction
+        {
+            public ICloudItemStateRepository Items => throw new NotSupportedException();
+            public ICloudCheckpointRepository Checkpoints => EmptyCheckpointRepository.Instance;
+            public ICloudOperationJournal Operations => throw new NotSupportedException();
+            public ICloudConflictRepository Conflicts => throw new NotSupportedException();
+            public ICloudRemoteBatchRepository RemoteBatches => throw new NotSupportedException();
+            public ICloudEchoSuppressionRepository EchoSuppressions => throw new NotSupportedException();
+            public ValueTask CommitAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+            public ValueTask RollbackAsync(CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
     }
 
