@@ -124,6 +124,105 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteFirstRestartProtectsOriginalItemAfterDurableMove(bool reuseOldPath)
+    {
+        byte[] bytes = "original content"u8.ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), CloudInSyncPolicy.None, hydrationContent: bytes);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        string original = fixture.File.RelativePath;
+        const string moved = "moved.bin";
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "moved-attribute-owner", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(original, identity, bytes.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await fixture.File.InspectAsync(token)).LocalBinding);
+        await CaptureNativeModificationAsync(fixture.Root, original, () =>
+        {
+            string path = fixture.File.FullPath;
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden);
+            return Task.CompletedTask;
+        }, token, LocalChangeSourceAction.AttributesModified);
+
+        Guid operationId = Guid.NewGuid();
+        DateTimeOffset observedAt = DateTimeOffset.UtcNow;
+        byte[] payload = new LocalChangePayload(original, null, false, observedAt).Encode();
+        CloudOperationJournalEntry staged;
+        // Model an interruption before the final check of the original bound metadata row.
+        await using (ICloudStateTransaction state = await factory!.Store!.BeginTransactionAsync(token))
+        {
+            staged = await state.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.MetadataUpdate,
+                identity.ItemId, payload, observedAt, attemptCount: 2), token);
+            await state.Checkpoints.UpsertAsync(new(CloudLocalChangeFeed.SecurityValidationName(operationId), payload, observedAt), token);
+            await state.CommitAsync(token);
+        }
+
+        await fixture.File.MoveToAsync(fixture.System.Root, moved, cancellationToken: token);
+        CloudFile movedFile = fixture.System.GetFile(moved);
+        // The provider has accepted the rename. A clean native state must not hide the pending attribute edit.
+        await movedFile.SetInSyncAsync(true, cancellationToken: token);
+        CloudPlaceholderIdentity successor = new(Guid.NewGuid(), "replacement-owner", "revision-1");
+        if (reuseOldPath)
+        {
+            (await fixture.System.Root.CreatePlaceholdersAsync([
+                CloudFilePlaceholderSpec.CreateBuilder(original, successor, 0).WithInSyncState(true).Build(),
+            ], cancellationToken: token)).ThrowIfAnyFailed();
+        }
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Equal(moved, (await read.Items.GetByItemIdAsync(identity.ItemId, token))?.RelativePath);
+            Assert.Equal(reuseOldPath ? successor.ItemId : (Guid?)null, (await read.Items.GetByRelativePathAsync(original, token))?.ItemId);
+            Assert.Equal(identity.ItemId, (await read.Operations.GetAsync(operationId, token))?.ItemId);
+        }
+
+        await fixture.RestartAsync();
+        movedFile = fixture.System.GetFile(moved);
+        Assert.Equal(CloudSynchronizationState.InSync, (await movedFile.InspectAsync(token)).SynchronizationState);
+        CloudRemoteChange write = new("update", CloudRemoteChangeKind.MetadataUpdate, identity.RemoteId, "revision-2",
+            CloudItemKind.File, moved, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            metadata: CloudPlaceholderMetadata.CreateFileBuilder().WithAttributes(FileAttributes.Normal).Build());
+        CloudRemoteApplyResult apply = await fixture.System.ApplyRemoteChangesAsync(
+            new("restart-after-move", new byte[] { 7 }, [write], new byte[] { 8 }), cancellationToken: token);
+        Assert.False(apply.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, apply.SafeCursor.ToArray());
+        CloudRemoteApplyEntryResult blocked = Assert.Single(apply.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.True(File.GetAttributes(movedFile.FullPath).HasFlag(FileAttributes.Hidden));
+        CloudItemSnapshot movedSnapshot = await movedFile.InspectAsync(token);
+        Assert.Equal(binding, movedSnapshot.LocalBinding);
+        Assert.Equal(identity.Encode(), movedSnapshot.PlaceholderIdentity.ToArray());
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(movedFile.FullPath, token));
+
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Checkpoints.GetAsync(CloudLocalChangeFeed.SecurityValidationName(operationId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(identity.ItemId), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(successor.ItemId), token));
+            CloudOperationJournalEntry retained = Assert.IsType<CloudOperationJournalEntry>(await read.Operations.GetAsync(operationId, token));
+            Assert.Null(retained.ItemId);
+            Assert.Equal((staged.Sequence, staged.AttemptCount), (retained.Sequence, retained.AttemptCount));
+            Assert.Equal(staged.Payload.ToArray(), retained.Payload.ToArray());
+        }
+
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange observation = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((operationId, staged.Sequence, original, (Guid?)null),
+            (observation.OperationId, observation.Sequence, observation.RelativePath, observation.ItemId));
+        await feed.AcknowledgeAsync([operationId], token);
+        await using ICloudStateTransaction reconciled = await factory.Store!.BeginTransactionAsync(token);
+        Assert.Empty(await reconciled.Checkpoints.ListAsync(RemoteMetadataIntent.PendingObservationPrefix, token));
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Fact]
     public async Task RemoteFirstRestartDoesNotRecreateAnUnjournaledRename()
     {

@@ -106,7 +106,7 @@ public sealed partial class CloudLocalChangeFeed
         return receipts.Count == 0 ? null : new(receipts.Select(receipt => receipt.Name), StringComparer.Ordinal);
     }
 
-    private static async ValueTask RetainUnboundObservationAsync(ICloudStateTransaction transaction, Guid operationId,
+    private static async ValueTask<Guid?> RetainUnboundObservationAsync(ICloudStateTransaction transaction, Guid operationId,
         ReadOnlyMemory<byte> payload, DateTimeOffset observedAt, CancellationToken cancellationToken,
         CloudStateOperationKind? kind = CloudStateOperationKind.MetadataUpdate)
     {
@@ -149,6 +149,7 @@ public sealed partial class CloudLocalChangeFeed
         }
 
         await transaction.Checkpoints.RemoveAsync(SecurityValidationName(operationId), cancellationToken).ConfigureAwait(false);
+        return existing?.ItemId;
     }
 
     private static void RequireJournalAssociationUpdates(ICloudStateTransaction transaction)
@@ -181,11 +182,13 @@ public sealed partial class CloudLocalChangeFeed
             }
 
             LocalChangePayload payload = LocalChangePayload.Decode(receipt.Value);
-            await RetainUnboundObservationAsync(transaction, operationId, receipt.Value, payload.ObservedAt,
+            Guid? originalItemId = await RetainUnboundObservationAsync(transaction, operationId, receipt.Value, payload.ObservedAt,
                 cancellationToken, kind: null).ConfigureAwait(false);
-            // Unbound observations no longer appear in item-scoped journal queries.
-            // File attribute changes can also leave the placeholder in sync.
-            CloudItemState? owner = await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false);
+            // The bound row identifies which item needs protection even if its durable
+            // path changed. A staging receipt without a bound row only has the observed path.
+            CloudItemState? owner = originalItemId is Guid itemId
+                ? await transaction.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false)
+                : await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false);
             await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, payload.RelativePath, owner,
                 payload.ObservedAt, cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.UpsertAsync(new(NamespaceObservationsPrefix + "/" + operationId.ToString("N"),
