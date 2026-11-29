@@ -472,6 +472,12 @@ A same-ID, same-remote-ID resurrection remains an intentional reuse of that iden
 without an ID reuses a matching remote identity; otherwise it allocates a new identity, including
 when only a different remote identity's tombstone is known at that path.
 
+Under the default local preservation policy, an upsert for a live tracked item whose path is
+empty records a Move conflict. A local rename may already have moved the original placeholder
+before its notification was journaled. An unresolved local observation at the upsert path or
+associated with the item takes precedence as a Metadata conflict. The same observation protection
+applies at the source of a new remote Move, even when the placeholder still reports in sync.
+
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
 The same record seals an inline KeepRemote/KeepBoth decision and its effective identity/path

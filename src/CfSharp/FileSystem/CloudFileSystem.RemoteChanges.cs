@@ -976,9 +976,22 @@ public sealed partial class CloudFileSystem
         string destinationName = Path.GetFileName(change.RelativePath);
         if (request is not null && change.ItemKind == CloudItemKind.File)
         {
-            RemoteMoveIntent intent = await PrepareRemoteFileMoveAsync(change, localState, options, request,
+            RemoteMoveIntent? intent = await PrepareRemoteFileMoveAsync(change, localState, options, request,
                 cancellationToken).ConfigureAwait(false);
+            if (intent is null)
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));
+            }
             return await CompleteRemoteFileMoveAsync(change, intent, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (options.PreserveUnsynchronizedLocalContent)
+        {
+            await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            if (await HasPendingLocalObservationAsync(transaction, localState.ItemId, localState.RelativePath, cancellationToken).ConfigureAwait(false))
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));
+            }
         }
 
         Guid? suppressionId = null;
@@ -1421,12 +1434,16 @@ public sealed partial class CloudFileSystem
         return retained;
     }
 
+    private static async ValueTask<bool> HasPendingLocalObservationAsync(ICloudStateTransaction transaction, Guid itemId,
+        string path, CancellationToken cancellationToken) =>
+        await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(path), cancellationToken).ConfigureAwait(false) is not null ||
+        await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(itemId), cancellationToken).ConfigureAwait(false) is not null;
+
     private async ValueTask<(bool RequiresReconciliation, IReadOnlyList<RemoteMetadataIntent> Grants)> ReadRemoteMetadataProtectionAsync(
         ICloudStateTransaction transaction, Guid itemId, string path, CloudLocalFileBinding? binding,
         RemoteMetadataIntent? preparation, CancellationToken cancellationToken)
     {
-        if (await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(path), cancellationToken).ConfigureAwait(false) is not null ||
-            await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(itemId), cancellationToken).ConfigureAwait(false) is not null)
+        if (await HasPendingLocalObservationAsync(transaction, itemId, path, cancellationToken).ConfigureAwait(false))
         { return (true, []); }
         if (preparation is not null)
         {

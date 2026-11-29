@@ -60,6 +60,20 @@ public sealed partial class CloudFileSystem
         {
             await using ICloudStateTransaction preparation = await _stateStore!
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            if (options.PreserveUnsynchronizedLocalContent)
+            {
+                CloudItemState? owner = await preparation.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false);
+                if (await HasPendingLocalObservationAsync(preparation, itemId, change.RelativePath, cancellationToken).ConfigureAwait(false))
+                {
+                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, owner, CloudRemoteConflictReason.Metadata));
+                }
+                // Without a tombstone the old path's absence cannot distinguish a local
+                // deletion from an unjournaled rename of the original placeholder.
+                if (owner is { IsTombstone: false })
+                {
+                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, owner, CloudRemoteConflictReason.Move));
+                }
+            }
             intent = new(change.RelativePath, change.ItemKind,
                 new CloudPlaceholderIdentity(itemId, change.RemoteId, change.RemoteRevision),
                 RemoteCreationIntent.GetFingerprint(original), Committed: false,

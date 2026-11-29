@@ -45,7 +45,7 @@ public sealed partial class CloudFileSystem
         return intent;
     }
 
-    private async ValueTask<RemoteMoveIntent> PrepareRemoteFileMoveAsync(CloudRemoteChange change,
+    private async ValueTask<RemoteMoveIntent?> PrepareRemoteFileMoveAsync(CloudRemoteChange change,
         CloudItemState original, CloudRemoteApplyOptions effectiveOptions, RemoteChangeRequest request,
         CancellationToken cancellationToken)
     {
@@ -89,6 +89,11 @@ public sealed partial class CloudFileSystem
         if (effectiveOptions.PreserveUnsynchronizedLocalContent && localOperations.Count != 0)
         {
             throw new IOException("Local operations changed during remote move preparation.");
+        }
+        if (effectiveOptions.PreserveUnsynchronizedLocalContent &&
+            await HasPendingLocalObservationAsync(transaction, original.ItemId, original.RelativePath, cancellationToken).ConfigureAwait(false))
+        {
+            return null;
         }
 
         Guid scope = await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, true, cancellationToken).ConfigureAwait(false);
