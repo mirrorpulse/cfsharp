@@ -135,11 +135,15 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
         await feed.StartAsync();
 
         await File.WriteAllTextAsync(Path.Combine(_syncRootPath, "replayed.txt"), "provider update");
+        await source.EmitAsync(new(LocalChangeSourceAction.Created, "replayed.txt"));
+        CloudLocalChange created = Assert.Single((await feed.ReadBatchAsync()).Changes);
+        Guid itemId = Assert.IsType<Guid>(created.ItemId);
+        await feed.AcknowledgeAsync([created.OperationId]);
         await feed.SuppressProviderEchoAsync(
             CloudStateOperationKind.ContentUpdate,
             "replayed.txt",
             DateTimeOffset.UtcNow.AddMinutes(1),
-            itemId: null,
+            itemId,
             previousRelativePath: null,
             expectedObservationCount: 2);
         await source.EmitAsync(new(LocalChangeSourceAction.Modified, "replayed.txt"));
@@ -154,7 +158,7 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
             Assert.Empty(await transaction.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow));
             LocalChangeCheckpoint checkpoint = LocalChangeCheckpoint.Decode(
                 (await transaction.Checkpoints.GetAsync(CloudLocalChangeFeed.CheckpointName))!.Value);
-            Assert.Equal(2, checkpoint.Observation);
+            Assert.Equal(3, checkpoint.Observation);
             Assert.False(checkpoint.RequiresFullRescan);
             await transaction.RollbackAsync();
         }

@@ -150,7 +150,7 @@ public sealed partial class CloudLocalChangeFeed
         size.LastWriteTime > 0 && item.LastWriteTime?.ToFileTime() == size.LastWriteTime &&
         size.ChangeTime > 0 && item.ChangeTime == size.ChangeTime;
 
-    private static ContentEchoTarget InspectContentEchoTarget(CloudItemPath path, CloudItemState? owner)
+    private ContentEchoTarget InspectContentEchoTarget(CloudItemPath path, CloudItemState? owner)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)) { return ContentEchoTarget.Unverified; }
         try
@@ -158,7 +158,15 @@ public sealed partial class CloudLocalChangeFeed
             using SafeFileHandle reference = WindowsFileMetadata.OpenMetadataReference(path.FullPath);
             LocalCloudItemInspection current = CloudItemInspector.Inspect(reference, path.FullPath, CloudItemKind.File);
             if (!MatchesAttributePath(reference, path)) { return ContentEchoTarget.Unverified; }
-            if (!current.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder)) { return ContentEchoTarget.OrdinaryFile; }
+            if (!current.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder))
+            {
+                // The ordered rename may still be queued while its old path already
+                // contains another file. A tracked owner requires a native ID match.
+                bool matchesOwner = owner is null ||
+                    (owner is { Kind: CloudItemKind.File, IsTombstone: false, LocalFileId: long expected } &&
+                     NtfsFileId(CloudLocalFileBindingPlatform.TryRead(reference.DangerousGetHandle(), _syncRootPath)) == expected);
+                return matchesOwner ? ContentEchoTarget.OrdinaryFile : ContentEchoTarget.Unverified;
+            }
             if (current.SynchronizationState != CloudSynchronizationState.InSync || current.ModifiedDataSize != 0)
             {
                 return ContentEchoTarget.Unverified;

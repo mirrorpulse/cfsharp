@@ -78,12 +78,15 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, true)]
-    [InlineData(true, false, true)]
-    public async Task ProviderResizeSizeNoticeCannotHideASubsequentSameLengthWrite(bool manualSuppression, bool includeItemId, bool renameBeforeDelivery)
+    [InlineData(false, true, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(true, true, true, true)]
+    [InlineData(true, false, true, true)]
+    public async Task ProviderResizeSizeNoticeCannotHideASubsequentSameLengthWrite(
+        bool manualSuppression, bool includeItemId, bool renameBeforeDelivery, bool reuseOldPath)
     {
         byte[] bytes = new byte[4096];
         new Random(20261127).NextBytes(bytes);
@@ -138,6 +141,21 @@ public sealed partial class CloudContentConfirmationTests
             Assert.Equal((CloudStateOperationKind.ContentUpdate, expectedTicketItemId), (originalTicket.Kind, originalTicket.ItemId));
         }
 
+        if (reuseOldPath)
+        {
+            await using ICloudStateTransaction state = await factory.Store!.BeginTransactionAsync(token);
+            CloudItemState owner = Assert.IsType<CloudItemState>(await state.Items.GetByItemIdAsync(identity.ItemId, token));
+            Assert.Null(owner.LocalFileId);
+            if (includeItemId)
+            {
+                // Also cover a tracked owner whose known NTFS ID differs from the replacement.
+                long fileId = Assert.IsType<long>(resized.LocalFileId);
+                await state.Items.UpsertAsync(new(owner.ItemId, owner.RemoteId, owner.RelativePath, owner.Kind, owner.RemoteRevision,
+                    fileId, owner.IsTombstone, owner.UpdatedAt), token);
+                await state.CommitAsync(token);
+            }
+        }
+
         // A provider resize can emit only Size, leaving its ContentUpdate ticket available
         // for the genuine LastWrite that follows the first read of the new revision.
         Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
@@ -152,6 +170,7 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(resized.Length, edited.Length);
         Assert.True(edited.ModifiedDataSize > 0);
         const string renamed = "renamed-content.bin";
+        const string replacement = "ordinary replacement";
         string currentPath = path;
         if (renameBeforeDelivery)
         {
@@ -159,8 +178,16 @@ public sealed partial class CloudContentConfirmationTests
             (LocalChangeSourceEvent oldName, LocalChangeSourceEvent newName) = await CaptureRenameAsync(currentPath);
             Assert.False(File.Exists(path));
             Assert.Equal(edited.LocalBinding, (await fixture.System.GetFile(renamed).InspectAsync(token)).LocalBinding);
-            // LastWrite and rename come from the ordered name/time source. The
-            // original path is already absent when the queued LastWrite is processed.
+            if (reuseOldPath)
+            {
+                await File.WriteAllTextAsync(path, replacement, token);
+                CloudItemSnapshot occupant = await fixture.File.InspectAsync(token);
+                Assert.False(occupant.IsPlaceholder);
+                Assert.NotNull(occupant.LocalBinding);
+                Assert.NotEqual(edited.LocalBinding, occupant.LocalBinding);
+            }
+            // Preserve the name/time source order while delaying delivery until
+            // the rename and any reuse of the original path have occurred.
             await source.EmitAsync(write);
             await source.EmitAsync(oldName);
             await source.EmitAsync(newName);
@@ -196,6 +223,7 @@ public sealed partial class CloudContentConfirmationTests
         await feed.AcknowledgeAsync(page.Changes.Select(change => change.OperationId), token);
         Assert.Empty(await AccessRowsAsync(factory!));
         Assert.Equal(bytes, await File.ReadAllBytesAsync(currentPath, token));
+        if (reuseOldPath) { Assert.Equal(replacement, await File.ReadAllTextAsync(path, token)); }
 
         async Task<(LocalChangeSourceEvent OldName, LocalChangeSourceEvent NewName)> CaptureRenameAsync(string target)
         {

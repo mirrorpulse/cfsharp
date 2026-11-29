@@ -326,9 +326,10 @@ themselves.
 For placeholder files, both manual content tickets and automatic file upsert tickets require an
 in-sync placeholder with no modified data. A clean Size notification may leave a ticket active.
 A subsequent local write with modified data still enters the journal. An ordinary file must
-still exist at the notified path to match a manual content ticket. If a rename has already
-removed that path, the feed retains the queued content observation and then processes the
-rename in source order.
+still exist at the notified path to match a manual content ticket. If the path has a tracked
+owner, the ordinary file's native ID must also match the owner's stored file ID. If a rename
+has already removed the path or a different file now occupies it, the feed retains the queued
+content observation and then processes the rename in source order.
 
 ### Acknowledging uploaded snapshots
 
