@@ -28,7 +28,7 @@ $filter = if ($Suite -eq 'Delete') { 'FullyQualifiedName~OriginalDeleteRecoversI
     elseif ($Suite -eq 'AccessJournal') {
         @('FullyQualifiedName~AccessOnlyResidentWriteRetainsOriginalJournalAndGenuineLaterEdit',
             'FullyQualifiedName~ProviderResizeSizeNoticeCannotHideASubsequentSameLengthWrite',
-            'FullyQualifiedName~RemoteFirstRestartRecoversAnInterruptedSizePublication',
+            'FullyQualifiedName~RemoteFirstRestartProtectsInterruptedLocalObservation',
             'FullyQualifiedName~ReadOnlyHydrationLeavesNoContentUpdateAndPreservesAnOrdinaryWrite',
             'FullyQualifiedName~ReadOnlyHydrationAfterAttributeEditRetainsUnboundSizeObservation',
             'FullyQualifiedName~PartialReadOnlyHydrationAndReconnectPreserveTheAcceptedContent',
@@ -79,7 +79,7 @@ $filter = if ($Suite -eq 'Delete') { 'FullyQualifiedName~OriginalDeleteRecoversI
     elseif ($Suite -eq 'CreationBinding') { 'FullyQualifiedName~OfficialCreationBindingSurvivesOnlyCommittedProjection' }
     else { 'FullyQualifiedName~ExplicitSuccessorAtRetiredPathPreservesBothGenerationsAcrossReopen' }
 $expectedCount = if ($Suite -eq 'Delete') { 14 } elseif ($Suite -eq 'CreationBinding') { 6 }
-    elseif ($Suite -eq 'AccessJournal') { 107 } elseif ($Suite -eq 'DeleteReconciliation') { 4 } else { 2 }
+    elseif ($Suite -eq 'AccessJournal') { 109 } elseif ($Suite -eq 'DeleteReconciliation') { 4 } else { 2 }
 $evidence = Join-Path $repository ('artifacts/ordinary-user-' + $suiteName)
 New-Item -ItemType Directory -Path $executionRoot, $evidence -Force | Out-Null
 $account = $null

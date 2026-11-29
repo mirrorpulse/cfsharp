@@ -106,7 +106,7 @@ public sealed partial class CloudLocalChangeFeed
         return receipts.Count == 0 ? null : new(receipts.Select(receipt => receipt.Name), StringComparer.Ordinal);
     }
 
-    private static async ValueTask<CloudStateOperationKind> RetainUnboundObservationAsync(ICloudStateTransaction transaction, Guid operationId,
+    private static async ValueTask RetainUnboundObservationAsync(ICloudStateTransaction transaction, Guid operationId,
         ReadOnlyMemory<byte> payload, DateTimeOffset observedAt, CancellationToken cancellationToken,
         CloudStateOperationKind? kind = CloudStateOperationKind.MetadataUpdate)
     {
@@ -149,7 +149,6 @@ public sealed partial class CloudLocalChangeFeed
         }
 
         await transaction.Checkpoints.RemoveAsync(SecurityValidationName(operationId), cancellationToken).ConfigureAwait(false);
-        return operationKind;
     }
 
     private static void RequireJournalAssociationUpdates(ICloudStateTransaction transaction)
@@ -182,14 +181,13 @@ public sealed partial class CloudLocalChangeFeed
             }
 
             LocalChangePayload payload = LocalChangePayload.Decode(receipt.Value);
-            CloudStateOperationKind kind = await RetainUnboundObservationAsync(transaction, operationId, receipt.Value, payload.ObservedAt,
+            await RetainUnboundObservationAsync(transaction, operationId, receipt.Value, payload.ObservedAt,
                 cancellationToken, kind: null).ConfigureAwait(false);
-            if (payload.IsDirectory || kind == CloudStateOperationKind.ContentUpdate)
-            {
-                CloudItemState? owner = await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false);
-                await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, payload.RelativePath, owner,
-                    payload.ObservedAt, cancellationToken).ConfigureAwait(false);
-            }
+            // Unbound observations no longer appear in item-scoped journal queries.
+            // File attribute changes can also leave the placeholder in sync.
+            CloudItemState? owner = await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false);
+            await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, payload.RelativePath, owner,
+                payload.ObservedAt, cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.UpsertAsync(new(NamespaceObservationsPrefix + "/" + operationId.ToString("N"),
                 receipt.Value.Span, payload.ObservedAt), cancellationToken).ConfigureAwait(false);
         }

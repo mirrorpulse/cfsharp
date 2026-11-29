@@ -42,7 +42,8 @@ and after committing the journal row. A durable validation
 receipt withholds the row from reads and acknowledgement until the second check. If the object
 changed or the feed stopped during publication, reconciliation exposes the original operation
 with the same ID and sequence and no item association. File-system startup recovers staged
-observations and records the reconciliation requirement before remote apply or feed startup.
+observations before remote apply or feed startup. The recovery keeps path and item protection
+until reconciliation, including for file attribute edits that leave the placeholder in sync.
 Remote application encountering a live
 pending association returns a retryable entry and leaves its safe cursor at the previous durable
 entry. Last-write notifications remain
