@@ -468,6 +468,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// <remarks>
     /// A placeholder file is eligible for content suppression only while in sync with no
     /// modified data. A Size notice filtered as clean does not spend the ticket.
+    /// A content notification for a missing path does not spend the ticket.
     /// </remarks>
     /// <exception cref="NotSupportedException">Metadata suppression requires an explicit remote attribute provenance policy.</exception>
     public async ValueTask SuppressProviderEchoAsync(
@@ -504,6 +505,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// Independent Windows security and attribute notifications do not consume path/kind tickets.
     /// A placeholder file is eligible for content suppression only while in sync with no
     /// modified data. A Size notice filtered as clean does not spend the ticket.
+    /// A content notification for a missing path does not spend the ticket.
     /// For remote metadata, use <see cref="CloudRemoteApplyOptions.AttributeEchoPolicy"/> and its
     /// explicit caller-coordination contract. Existing metadata tickets never authorize suppression.
     /// </remarks>
@@ -1199,7 +1201,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     // remaining content ticket must not consume a dirty placeholder's write.
                     ContentEchoTarget target = contentEchoTarget ??= InspectContentEchoTarget(path, observedState);
                     return target == ContentEchoTarget.CleanPlaceholder ||
-                        (target == ContentEchoTarget.OrdinaryOrMissing && !candidate.IsRemoteUpsertContentEcho);
+                        (target == ContentEchoTarget.OrdinaryFile && !candidate.IsRemoteUpsertContentEcho);
                 }
                 return true;
             }

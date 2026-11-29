@@ -134,6 +134,7 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
         await using CloudLocalChangeFeed feed = CreateFeed(store, source);
         await feed.StartAsync();
 
+        await File.WriteAllTextAsync(Path.Combine(_syncRootPath, "replayed.txt"), "provider update");
         await feed.SuppressProviderEchoAsync(
             CloudStateOperationKind.ContentUpdate,
             "replayed.txt",
