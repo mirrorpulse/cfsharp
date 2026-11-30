@@ -184,12 +184,11 @@ public sealed partial class CloudLocalChangeFeed
             LocalChangePayload payload = LocalChangePayload.Decode(receipt.Value);
             Guid? originalItemId = await RetainUnboundObservationAsync(transaction, operationId, receipt.Value, payload.ObservedAt,
                 cancellationToken, kind: null).ConfigureAwait(false);
-            // The bound row identifies which item needs protection even if its durable
-            // path changed. A staging receipt without a bound row only has the observed path.
-            CloudItemState? owner = originalItemId is Guid itemId
-                ? await transaction.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false)
-                : await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false);
-            await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, payload.RelativePath, owner,
+            // Only a staging receipt without a bound row needs to look up the observed path.
+            CloudItemState? pathOwner = originalItemId is null
+                ? await transaction.Items.GetByRelativePathAsync(payload.RelativePath, cancellationToken).ConfigureAwait(false)
+                : null;
+            await RetainMetadataObservationProtectionAsync(transaction, payload.RelativePath, pathOwner, originalItemId,
                 payload.ObservedAt, cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.UpsertAsync(new(NamespaceObservationsPrefix + "/" + operationId.ToString("N"),
                 receipt.Value.Span, payload.ObservedAt), cancellationToken).ConfigureAwait(false);

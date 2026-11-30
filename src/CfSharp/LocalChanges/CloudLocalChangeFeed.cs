@@ -1089,9 +1089,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     ? security.SecurityIdentity?.IsDirectory ?? current?.Kind == CloudItemKind.Directory
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
+            Guid? originalItemId = null;
             if (uncertainFileContent)
             {
-                await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
+                originalItemId = await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken, CloudStateOperationKind.ContentUpdate).ConfigureAwait(false);
             }
             else if (securityObservation is not null || pendingMetadata)
@@ -1101,8 +1102,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             }
             if (uncertainFileContent || ambiguousDirectoryGeneration)
             {
-                await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, path.RelativePath, current, observedAt,
-                    cancellationToken).ConfigureAwait(false);
+                await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
+                    observedAt, cancellationToken).ConfigureAwait(false);
             }
             if (pendingMetadata)
             {

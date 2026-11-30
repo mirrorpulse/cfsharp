@@ -1135,6 +1135,97 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedSizePublicationProtectsOriginalItemAfterDurableMove(bool reuseOldPath)
+    {
+        byte[] seed = "old"u8.ToArray();
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "size-publication-committed"),
+            hydrationContent: seed);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string moved = "moved.bin";
+        string original = fixture.File.RelativePath;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "moved-size-owner", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(original, identity, seed.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        Assert.Equal(seed, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        await fixture.File.SetInSyncAsync(false, cancellationToken: token);
+        LocalChangeSourceEvent size = await CaptureContentGrowthAsync(fixture.Root, original, fixture.File.FullPath, 42, token);
+        CloudItemSnapshot originalSnapshot = await fixture.File.InspectAsync(token);
+        Assert.True(originalSnapshot.ModifiedDataSize > 0);
+        Assert.NotNull(originalSnapshot.LocalBinding);
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        factory!.Armed = true;
+        await source.EmitAsync(size);
+        CloudPlaceholderIdentity successor = new(Guid.NewGuid(), "size-replacement-owner", "revision-1");
+        CloudOperationJournalEntry staged;
+        CloudFile movedFile = fixture.System.GetFile(moved);
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            staged = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
+            Assert.Equal(identity.ItemId, staged.ItemId);
+            Assert.Equal(CloudStateOperationKind.ContentUpdate, staged.Kind);
+            await fixture.File.MoveToAsync(fixture.System.Root, moved, cancellationToken: token);
+            // Make the pending observation the only reason for the remote write to conflict.
+            await movedFile.SetInSyncAsync(true, cancellationToken: token);
+            if (reuseOldPath)
+            {
+                (await fixture.System.Root.CreatePlaceholdersAsync([
+                    CloudFilePlaceholderSpec.CreateBuilder(original, successor, 0).WithInSyncState(true).Build(),
+                ], cancellationToken: token)).ThrowIfAnyFailed();
+            }
+            await using ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token);
+            Assert.Equal(moved, (await read.Items.GetByItemIdAsync(identity.ItemId, token))?.RelativePath);
+            Assert.Equal(reuseOldPath ? successor.ItemId : (Guid?)null, (await read.Items.GetByRelativePathAsync(original, token))?.ItemId);
+        }
+        finally { factory.ResumeOutcome.TrySetResult(); }
+
+        await WaitForMetadataRescanMarkerAsync(factory.Store!, token);
+        Assert.Equal(CloudSynchronizationState.InSync, (await movedFile.InspectAsync(token)).SynchronizationState);
+        CloudRemoteChange write = new("upsert", CloudRemoteChangeKind.FileUpsert, identity.RemoteId, "revision-2",
+            CloudItemKind.File, moved, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            length: seed.Length, metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteApplyResult apply = await fixture.System.ApplyRemoteChangesAsync(
+            new("upsert-after-size-validation", new byte[] { 7 }, [write], new byte[] { 8 }), cancellationToken: token);
+        Assert.False(apply.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, apply.SafeCursor.ToArray());
+        CloudRemoteApplyEntryResult blocked = Assert.Single(apply.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        CloudItemSnapshot preserved = await movedFile.InspectAsync(token);
+        Assert.Equal(originalSnapshot.LocalBinding, preserved.LocalBinding);
+        Assert.Equal(identity.Encode(), preserved.PlaceholderIdentity.ToArray());
+        Assert.Equal("old*"u8.ToArray(), await File.ReadAllBytesAsync(movedFile.FullPath, token));
+
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Checkpoints.GetAsync(CloudLocalChangeFeed.SecurityValidationName(staged.OperationId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(identity.ItemId), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(successor.ItemId), token));
+            CloudOperationJournalEntry retained = Assert.IsType<CloudOperationJournalEntry>(await read.Operations.GetAsync(staged.OperationId, token));
+            Assert.Null(retained.ItemId);
+            Assert.Equal((staged.Sequence, staged.Kind), (retained.Sequence, retained.Kind));
+            Assert.Equal(staged.Payload.ToArray(), retained.Payload.ToArray());
+        }
+
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange observation = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((staged.OperationId, staged.Sequence, original, (Guid?)null),
+            (observation.OperationId, observation.Sequence, observation.RelativePath, observation.ItemId));
+        await feed.AcknowledgeAsync([observation.OperationId], token);
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Fact]
     public async Task OrdinarySizeObservationDoesNotReuseAnUnboundPlaceholderItem()
     {

@@ -29,10 +29,15 @@ public sealed partial class CloudLocalChangeFeed
             .Where(intent => intent.ItemId != itemId && intent.Covers(path))).ToArray();
     }
 
-    private static async ValueTask RetainMetadataObservationProtectionAsync(ICloudCheckpointRepository checkpoints,
-        string path, CloudItemState? owner, DateTimeOffset observedAt, CancellationToken cancellationToken)
+    private static async ValueTask RetainMetadataObservationProtectionAsync(ICloudStateTransaction transaction,
+        string path, CloudItemState? pathOwner, Guid? originalItemId, DateTimeOffset observedAt, CancellationToken cancellationToken)
     {
         // Unbound rows cannot protect an occupant through the journal's item lookup.
+        // A staged row's original owner can move independently of the observed path.
+        CloudItemState? owner = originalItemId is Guid itemId && pathOwner?.ItemId != itemId
+            ? await transaction.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false)
+            : pathOwner;
+        ICloudCheckpointRepository checkpoints = transaction.Checkpoints;
         await checkpoints.UpsertAsync(new(RemoteMetadataIntent.PendingObservationPathName(path), [1], observedAt),
             cancellationToken).ConfigureAwait(false);
         if (owner is { IsTombstone: false })

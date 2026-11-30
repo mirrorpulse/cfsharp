@@ -45,6 +45,8 @@ with the same ID and sequence and no item association. File-system startup recov
 observations before remote apply or feed startup. Recovery protects the observed path and the
 item previously associated with the journal row, even if that item moved before restart. The
 protection lasts until reconciliation, including for attribute edits that leave the placeholder in sync.
+A size row rejected during live publication keeps the same protection for its observed path and
+original item, including when a move commits between staging and final validation.
 Remote application encountering a live
 pending association returns a retryable entry and leaves its safe cursor at the previous durable
 entry. Last-write notifications remain
