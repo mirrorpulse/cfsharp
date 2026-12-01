@@ -1753,6 +1753,8 @@ public sealed partial class CloudContentConfirmationTests
                         "staging-after" or "staging-paused-after" => staged is not null,
                         "file-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
+                        "directory-move-prepared" => await Checkpoints.GetAsync(
+                            CloudDirectoryMoveEvidence.IntentName(PreparedDirectoryMoveSource, PreparedDirectoryMoveTarget), cancellationToken) is not null,
                         "remote-creation-prepared" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteCreationIntent.Decode(checkpoint.Value).CreatedObject is null),
                         "size-publication-committed" => (await Operations.ListAsync(2, cancellationToken))
@@ -1788,7 +1790,7 @@ public sealed partial class CloudContentConfirmationTests
                 }
                 if (owner._boundary is "preparation-paused-after" or "native-projection-paused-after" or
                     "rescan-awaiting-authorization" or "staging-paused-after" or "size-publication-committed" or
-                    "file-move-prepared" or "remote-creation-prepared")
+                    "file-move-prepared" or "directory-move-prepared" or "remote-creation-prepared")
                 {
                     await inner.CommitAsync(cancellationToken);
                     owner.OutcomePaused.TrySetResult();

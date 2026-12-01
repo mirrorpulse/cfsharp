@@ -3,6 +3,8 @@ namespace CfSharp.IntegrationTests;
 public sealed partial class CloudContentConfirmationTests
 {
     private const string OriginalSizePath = "original.bin";
+    private const string PreparedDirectoryMoveSource = "original-directory";
+    private const string PreparedDirectoryMoveTarget = "remote-directory";
 
     [Trait("Category", "AccessJournal")]
     [Fact]
@@ -166,6 +168,78 @@ public sealed partial class CloudContentConfirmationTests
     {
         public ValueTask<CloudRemoteConflictResolution> ResolveAsync(CloudRemoteConflict conflict, CancellationToken cancellationToken) =>
             ValueTask.FromResult(new CloudRemoteConflictResolution(CloudRemoteConflictDecision.KeepRemote));
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task PreparedRemoteDirectoryMoveConflictsWithNewUnboundSizeObservation()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "directory-move-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string original = PreparedDirectoryMoveSource;
+        const string target = PreparedDirectoryMoveTarget;
+        string targetPath = Path.Combine(fixture.Root, target);
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "directory-move-observed", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudDirectory originalDirectory = fixture.System.GetDirectory(original);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await originalDirectory.InspectAsync(token)).LocalBinding);
+        LocalChangeSourceEvent delayedSize = await CaptureRemovedFileSizeObservationAsync(fixture.Root, target, token);
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.Directory, target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            previousRelativePath: original);
+        factory!.Armed = true;
+        Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(
+            new("directory-move-observed", new byte[] { 7 }, [change], new byte[] { 8 }), cancellationToken: token).AsTask();
+        CloudOperationJournalEntry unbound;
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            Assert.True(Directory.Exists(originalDirectory.FullPath));
+            Assert.False(Path.Exists(targetPath));
+            await source.EmitAsync(delayedSize);
+            unbound = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
+            Assert.Equal(CloudStateOperationKind.ContentUpdate, unbound.Kind);
+            Assert.Null(unbound.ItemId);
+            await using ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token);
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(target), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(identity.ItemId), token));
+        }
+        finally { factory.ResumeOutcome.TrySetResult(); }
+
+        CloudRemoteApplyResult completed = await apply;
+        CloudRemoteApplyEntryResult blocked = Assert.Single(completed.Entries);
+        Assert.False(Path.Exists(targetPath), $"The protected target was populated. Remote result: {blocked.Status}.");
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.False(completed.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, completed.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(completed.ConflictIds);
+        CloudItemSnapshot retained = await originalDirectory.InspectAsync(token);
+        Assert.Equal(binding, retained.LocalBinding);
+        Assert.Equal(identity.Encode(), retained.PlaceholderIdentity.ToArray());
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.Null(await read.Items.GetByRelativePathAsync(target, token));
+            Assert.Empty(await read.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow, token));
+            CloudItemState owner = Assert.IsType<CloudItemState>(await read.Items.GetByItemIdAsync(identity.ItemId, token));
+            Assert.Equal((original, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
+        }
+
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange observation = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((unbound.OperationId, unbound.Sequence, target, (Guid?)null),
+            (observation.OperationId, observation.Sequence, observation.RelativePath, observation.ItemId));
     }
 
     [Trait("Category", "AccessJournal")]

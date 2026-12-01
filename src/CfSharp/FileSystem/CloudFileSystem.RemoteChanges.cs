@@ -1008,12 +1008,12 @@ public sealed partial class CloudFileSystem
 
         try
         {
-            await source.MoveToAsync(
-                    destination,
-                    destinationName,
-                    CloudMoveOptions.Default,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            CloudItemMoveResult? moved = await MoveCoreAsync(source, destination, destinationName, CloudMoveOptions.Default,
+                options.PreserveUnsynchronizedLocalContent ? (localState, suppressionId) : null, cancellationToken).ConfigureAwait(false);
+            if (moved is null)
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));
+            }
         }
         catch
         {

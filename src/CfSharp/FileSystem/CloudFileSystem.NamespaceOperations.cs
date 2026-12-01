@@ -7,6 +7,15 @@ public sealed partial class CloudFileSystem
         CloudDirectory destination,
         string name,
         CloudMoveOptions options,
+        CancellationToken cancellationToken) =>
+        (await MoveCoreAsync(item, destination, name, options, remoteProtection: null, cancellationToken).ConfigureAwait(false))!;
+
+    private async ValueTask<CloudItemMoveResult?> MoveCoreAsync(
+        CloudItem item,
+        CloudDirectory destination,
+        string name,
+        CloudMoveOptions options,
+        (CloudItemState Source, Guid? EchoSuppressionId)? remoteProtection,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -210,21 +219,43 @@ public sealed partial class CloudFileSystem
             }
         }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        try
+        // Directory preparation can overlap journal publication. Order the final check and
+        // native move against that publication, including for stores with parallel transactions.
+        using (IDisposable? publication = remoteProtection.HasValue
+            ? await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null)
         {
-            if (item.Kind is CloudItemKind.File)
+            if (remoteProtection is { } protection)
             {
-                File.Move(item.FullPath, movedItem.FullPath, options.ReplaceExisting);
+                await using ICloudStateTransaction transaction = await operation.StateStore.BeginTransactionAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (await HasPendingMoveObservationAsync(transaction, protection.Source, movedItem.RelativePath,
+                        cancellationToken).ConfigureAwait(false))
+                {
+                    if (protection.EchoSuppressionId is Guid suppressionId)
+                    {
+                        await transaction.EchoSuppressions.RemoveAsync(suppressionId, cancellationToken).ConfigureAwait(false);
+                        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    return null;
+                }
             }
-            else
+
+            cancellationToken.ThrowIfCancellationRequested();
+            try
             {
-                Directory.Move(nativeSourcePath, movedItem.FullPath);
+                if (item.Kind is CloudItemKind.File)
+                {
+                    File.Move(item.FullPath, movedItem.FullPath, options.ReplaceExisting);
+                }
+                else
+                {
+                    Directory.Move(nativeSourcePath, movedItem.FullPath);
+                }
             }
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            throw CloudFilesException.FromException("CloudItem.Move", item.FullPath, exception);
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                throw CloudFilesException.FromException("CloudItem.Move", item.FullPath, exception);
+            }
         }
 
         if (item is CloudDirectory movedDirectory && directoryProof is not null)

@@ -483,6 +483,9 @@ before its notification was journaled. An unresolved local observation at the up
 associated with the item takes precedence as a Metadata conflict. The same observation protection
 applies to both paths of a protected remote file or directory Move, even when the placeholder
 still reports in sync.
+After directory preparation, the first native move rechecks protection under the same lock the
+feed uses to publish observations. A pending observation leaves the directory at the source and
+records a `Metadata` conflict.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
