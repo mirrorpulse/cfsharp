@@ -91,7 +91,7 @@ public sealed partial class CloudFileSystem
             throw new IOException("Local operations changed during remote move preparation.");
         }
         if (effectiveOptions.PreserveUnsynchronizedLocalContent &&
-            await HasPendingLocalObservationAsync(transaction, original.ItemId, original.RelativePath, cancellationToken).ConfigureAwait(false))
+            await HasPendingMoveObservationAsync(transaction, original, change.RelativePath, cancellationToken).ConfigureAwait(false))
         {
             return null;
         }
@@ -170,8 +170,8 @@ public sealed partial class CloudFileSystem
 
         if (!moved)
         {
-            if (intent.RequireInSync && await HasPendingLocalObservationAsync(transaction, expected.ItemId,
-                    expected.RelativePath, cancellationToken).ConfigureAwait(false))
+            if (intent.RequireInSync && await HasPendingMoveObservationAsync(transaction, expected,
+                    change.RelativePath, cancellationToken).ConfigureAwait(false))
             {
                 // Commit the conflict and retire this unmoved preparation together. Inline
                 // resolution cannot prepare a second move while the first is still pending.
@@ -251,6 +251,12 @@ public sealed partial class CloudFileSystem
 
         return RemoteEntryOutcome.AppliedResult;
     }
+
+    private static async ValueTask<bool> HasPendingMoveObservationAsync(ICloudStateTransaction transaction,
+        CloudItemState source, string targetRelativePath, CancellationToken cancellationToken) =>
+        await HasPendingLocalObservationAsync(transaction, source.ItemId, source.RelativePath, cancellationToken).ConfigureAwait(false) ||
+        await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(targetRelativePath),
+            cancellationToken).ConfigureAwait(false) is not null;
 
     private string[] GetRemoteMoveParentPaths(string source, string target)
     {

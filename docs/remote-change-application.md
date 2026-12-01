@@ -170,7 +170,7 @@ No conflict resolver or content-provider callback runs inside the rename/project
 
 The feed filters a size observation when it can verify the same clean placeholder. Uncertain local
 feed observations at either pending path are durably retained and require a full rescan. Before its
-first native rename, a protected move checks pending local observations within the rename transaction.
+first native rename, a protected move checks the source item and both paths within the rename transaction.
 If new protection was recorded after preparation, the resulting `Metadata` conflict is available for
 explicit resolution after publication. Replay first, reconcile the root, then acknowledge the rescan.
 Acknowledgement cannot discard a pending move. Existing journal rows are never acknowledged by
@@ -481,7 +481,7 @@ Under the default local preservation policy, an upsert for a live tracked item w
 empty records a Move conflict. A local rename may already have moved the original placeholder
 before its notification was journaled. An unresolved local observation at the upsert path or
 associated with the item takes precedence as a Metadata conflict. The same observation protection
-applies at the source of a new remote Move, even when the placeholder still reports in sync.
+applies to both paths of a protected remote file Move, even when the placeholder still reports in sync.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
