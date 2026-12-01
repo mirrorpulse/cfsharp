@@ -987,14 +987,14 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         SizeObservationBinding? sizeBinding = null;
         if (sizeChange is { } size && uncertainDirectory is null)
         {
-            if (pendingCreation || pendingMove || pendingDelete)
-            {
-                throw new CloudNamespaceObservationUncertainException(size.Identity.IsDirectory);
-            }
             SizeObservationDisposition disposition = current is null
                 ? SizeObservationDisposition.Unbound
                 : InspectSizeObservation(path, current, size, out sizeBinding);
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
+            if (pendingCreation || pendingMove || pendingDelete)
+            {
+                throw new CloudNamespaceObservationUncertainException(size.Identity.IsDirectory);
+            }
             if (disposition == SizeObservationDisposition.Unbound)
             {
                 // The independent size source can arrive on either side of a rename.

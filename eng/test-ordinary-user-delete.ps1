@@ -32,6 +32,7 @@ $filter = if ($Suite -eq 'Delete') { 'FullyQualifiedName~OriginalDeleteRecoversI
             'FullyQualifiedName~RemoteFirstRestartProtectsOriginalItemAfterDurableMove',
             'FullyQualifiedName~RemoteFirstRestartDoesNotRecreateAnUnjournaledRename',
             'FullyQualifiedName~ReadOnlyHydrationLeavesNoContentUpdateAndPreservesAnOrdinaryWrite',
+            'FullyQualifiedName~CleanHydrationSizeDuringPreparedRemoteMoveDoesNotRequireRescan',
             'FullyQualifiedName~ReadOnlyHydrationAfterAttributeEditRetainsUnboundSizeObservation',
             'FullyQualifiedName~PartialReadOnlyHydrationAndReconnectPreserveTheAcceptedContent',
             'FullyQualifiedName~DelayedHydrationSizeNoticeAndGenuineWriteKeepSeparateJournalIds',

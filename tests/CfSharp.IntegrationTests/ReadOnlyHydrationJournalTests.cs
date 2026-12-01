@@ -5,6 +5,70 @@ public sealed partial class CloudContentConfirmationTests
     private const string OriginalSizePath = "original.bin";
 
     [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task CleanHydrationSizeDuringPreparedRemoteMoveDoesNotRequireRescan()
+    {
+        byte[] bytes = "read-only bytes"u8.ToArray();
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "file-move-prepared"),
+            hydrationContent: bytes);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "move-hydrated", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, bytes.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token));
+        Assert.True(fixture.Provider.Fetches > 0);
+        CloudItemSnapshot hydrated = await file.InspectAsync(token);
+        Assert.Equal(CloudSynchronizationState.InSync, hydrated.SynchronizationState);
+        LocalChangeSourceEvent size = SizeFromPlaceholderSnapshot(file, hydrated);
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        const string target = "remote.bin";
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.File, target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            previousRelativePath: file.RelativePath);
+        factory!.Armed = true;
+        Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(
+            new("move-hydrated", new byte[] { 7 }, [change], new byte[] { 8 }), cancellationToken: token).AsTask();
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            Assert.True(File.Exists(file.FullPath));
+            Assert.False(File.Exists(Path.Combine(fixture.Root, target)));
+            const string fence = "hydration-fence";
+            Directory.CreateDirectory(Path.Combine(fixture.Root, fence));
+            await source.EmitAsync(size);
+            // This shares the Size event's input channel and cannot commit before it is processed.
+            await source.EmitAsync(new(LocalChangeSourceAction.Created, fence));
+            while (true)
+            {
+                await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+                {
+                    if (await read.Items.GetByRelativePathAsync(fence, token) is not null) { break; }
+                }
+                await Task.Delay(20, token);
+            }
+        }
+        finally { factory.ResumeOutcome.TrySetResult(); }
+
+        CloudRemoteApplyResult completed = await apply;
+        Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(completed.Entries).Status);
+        Assert.Equal(new byte[] { 8 }, completed.SafeCursor.ToArray());
+        Assert.False(File.Exists(file.FullPath));
+        CloudFile moved = fixture.System.GetFile(target);
+        Assert.Equal(hydrated.LocalBinding, (await moved.InspectAsync(token)).LocalBinding);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(moved.FullPath, token));
+        CloudLocalChangePage page = await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token);
+        Assert.False(page.RequiresFullRescan);
+        Assert.Equal(CloudLocalChangeKind.Create, Assert.Single(page.Changes).Kind);
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(CloudStateOperationKind.ContentUpdate, CloudRemoteChangeKind.FileUpsert, false)]
     [InlineData(CloudStateOperationKind.MetadataUpdate, CloudRemoteChangeKind.FileUpsert, false)]

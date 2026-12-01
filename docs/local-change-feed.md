@@ -26,7 +26,8 @@ Size notifications have their own subscription because Windows can report a size
 hydration increases physical allocation and leaves the logical length unchanged. A size notice
 for a known file placeholder produces no content row when the native notice and the current
 object agree on identity, logical length and in-sync state, and Windows reports only validated
-data. A placeholder can become out of sync from an attribute edit, and a later write can change
+data. This also applies while a remote create, move, or delete is pending. A placeholder can
+become out of sync from an attribute edit, and a later write can change
 the modified-data count before an older size notice is processed. An out-of-sync size notice
 can bind only when the native record's last-write and change times still match the file and
 Windows reports modified data. The feed checks those times again around the journal commit.
