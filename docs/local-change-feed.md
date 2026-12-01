@@ -32,9 +32,11 @@ the modified-data count before an older size notice is processed. An out-of-sync
 can bind only when the native record's last-write and change times still match the file and
 Windows reports modified data. The feed checks those times again around the journal commit.
 If the object was replaced, the captured and current states disagree, or modified data cannot be
-confirmed, the feed retains an unbound observation and requires reconciliation. A size notice for a path
-without an item row stays unbound. The ordered name subscription establishes ownership, including
-when Size arrives before a rename or after an ordinary name disappears. A size notice for an
+confirmed, the feed retains an unbound observation and requires reconciliation. This includes a
+size notice for a path without an item row, even if it arrives before remote preparation. Protected
+remote creation and moves check the durable path marker until reconciliation.
+The ordered name subscription establishes ownership, including when Size arrives before a rename or
+after an ordinary name disappears. A size notice for an
 ordinary file can reuse an existing item ID only when its durable native file ID matches the
 observed object. An acknowledgement can advance the stored remote revision independently of the
 placeholder. The feed matches the placeholder's item ID and remote ID against the stored item,

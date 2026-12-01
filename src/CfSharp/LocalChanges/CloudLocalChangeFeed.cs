@@ -991,24 +991,11 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 ? SizeObservationDisposition.Unbound
                 : InspectSizeObservation(path, current, size, out sizeBinding);
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
-            if (pendingCreation || pendingMove || pendingDelete)
+            // The ordered name source establishes ownership. An unbound Size notice also
+            // needs durable path protection when it arrives before remote preparation.
+            if (disposition == SizeObservationDisposition.Unbound || pendingCreation || pendingMove || pendingDelete)
             {
                 throw new CloudNamespaceObservationUncertainException(size.Identity.IsDirectory);
-            }
-            if (disposition == SizeObservationDisposition.Unbound)
-            {
-                // The independent size source can arrive on either side of a rename.
-                // Only the ordered name/time source can establish namespace ownership.
-                LocalChangePayload historical = new(path.RelativePath, null, size.Identity.IsDirectory, observedAt);
-                CloudStateOperationKind operation = size.Identity.IsDirectory
-                    ? CloudStateOperationKind.MetadataUpdate : CloudStateOperationKind.ContentUpdate;
-                await transaction.Operations.EnqueueAsync(new(operationId, operation, null,
-                    historical.Encode(), observedAt), cancellationToken).ConfigureAwait(false);
-                await UpsertCheckpointAsync(transaction, observation, checkpoint.RequiresFullRescan, observedAt,
-                    cancellationToken).ConfigureAwait(false);
-                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                SignalAvailable();
-                return null;
             }
         }
         bool uncertainFileContent = false;
