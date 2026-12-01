@@ -481,7 +481,8 @@ Under the default local preservation policy, an upsert for a live tracked item w
 empty records a Move conflict. A local rename may already have moved the original placeholder
 before its notification was journaled. An unresolved local observation at the upsert path or
 associated with the item takes precedence as a Metadata conflict. The same observation protection
-applies to both paths of a protected remote file Move, even when the placeholder still reports in sync.
+applies to both paths of a protected remote file or directory Move, even when the placeholder
+still reports in sync.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.

@@ -988,7 +988,7 @@ public sealed partial class CloudFileSystem
         if (options.PreserveUnsynchronizedLocalContent)
         {
             await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            if (await HasPendingLocalObservationAsync(transaction, localState.ItemId, localState.RelativePath, cancellationToken).ConfigureAwait(false))
+            if (await HasPendingMoveObservationAsync(transaction, localState, change.RelativePath, cancellationToken).ConfigureAwait(false))
             {
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));
             }
