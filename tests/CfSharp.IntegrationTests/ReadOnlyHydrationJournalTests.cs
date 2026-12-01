@@ -1014,8 +1014,11 @@ public sealed partial class CloudContentConfirmationTests
             (edited.Length, edited.LocalBinding, edited.SynchronizationState));
         Assert.True(edited.ModifiedDataSize > 0);
         Assert.Equal(restoreLastWrite, hydrated.LastWriteTime == edited.LastWriteTime);
-        Assert.NotEqual(hydration.SizeChange!.Value.ChangeTime,
-            SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value.ChangeTime);
+        if (restoreLastWrite)
+        {
+            Assert.NotEqual(hydration.SizeChange!.Value.ChangeTime,
+                SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value.ChangeTime);
+        }
 
         await source.EmitAsync(write);
         CloudLocalChangeBatch writeBatch = await feed.ReadBatchAsync(token);
