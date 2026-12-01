@@ -60,19 +60,10 @@ public sealed partial class CloudFileSystem
         {
             await using ICloudStateTransaction preparation = await _stateStore!
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            if (options.PreserveUnsynchronizedLocalContent)
+            if (options.PreserveUnsynchronizedLocalContent &&
+                await GetProtectedRemoteCreationConflictAsync(preparation, change, itemId, cancellationToken).ConfigureAwait(false) is { } protectionConflict)
             {
-                CloudItemState? owner = await preparation.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false);
-                if (await HasPendingLocalObservationAsync(preparation, itemId, change.RelativePath, cancellationToken).ConfigureAwait(false))
-                {
-                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, owner, CloudRemoteConflictReason.Metadata));
-                }
-                // Without a tombstone the old path's absence cannot distinguish a local
-                // deletion from an unjournaled rename of the original placeholder.
-                if (owner is { IsTombstone: false })
-                {
-                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, owner, CloudRemoteConflictReason.Move));
-                }
+                return RemoteEntryOutcome.ConflictResult(protectionConflict);
             }
             intent = new(change.RelativePath, change.ItemKind,
                 new CloudPlaceholderIdentity(itemId, change.RemoteId, change.RemoteRevision),
@@ -89,16 +80,18 @@ public sealed partial class CloudFileSystem
             intent = pending;
         }
         RequireRemoteCreationParents(intent, parents.Parents);
-        using SafeFileHandle? nativeObject = await AcceptRemoteCreationAsync(change, intent, name, fullPath, cancellationToken).ConfigureAwait(false);
-        if (nativeObject is null)
+        (SafeFileHandle? accepted, CloudRemoteConflict? conflict) = await AcceptRemoteCreationAsync(change, intent, name, fullPath,
+            cancellationToken).ConfigureAwait(false);
+        if (conflict is not null)
         {
             // Publish the conflict with preparation cleanup before an explicit resolution
             // can start a new creation.
-            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.Metadata)) with
+            return RemoteEntryOutcome.ConflictResult(conflict) with
             {
                 DeferConflictResolution = true,
             };
         }
+        using SafeFileHandle nativeObject = accepted ?? throw new InvalidOperationException("Remote creation acceptance has no native object.");
         // Acceptance is committed separately from projection. A failed projection cannot erase
         // the file-ID proof, and a path-equal replacement can never inherit that proof on retry.
         await using ICloudStateTransaction transaction = await _stateStore!
@@ -127,7 +120,7 @@ public sealed partial class CloudFileSystem
         return RemoteEntryOutcome.AppliedResult;
     }
 
-    private async ValueTask<SafeFileHandle?> AcceptRemoteCreationAsync(CloudRemoteChange change,
+    private async ValueTask<(SafeFileHandle? NativeObject, CloudRemoteConflict? Conflict)> AcceptRemoteCreationAsync(CloudRemoteChange change,
         RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
     {
         // Order the final protection check and native creation against feed publications,
@@ -148,10 +141,12 @@ public sealed partial class CloudFileSystem
             {
                 throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
             }
-            if (intent.PreserveContent && await HasPendingLocalObservationAsync(transaction, intent.Identity.ItemId,
-                    intent.RelativePath, cancellationToken).ConfigureAwait(false))
+            // Older producers could prepare a protected birth for an empty path whose
+            // original item was still live. Recheck before the first native mutation.
+            if (intent.PreserveContent && await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId,
+                    cancellationToken).ConfigureAwait(false) is { } conflict)
             {
-                return null;
+                return (null, conflict);
             }
             string parent = Path.GetDirectoryName(fullPath)!;
             string leaf = Path.GetFileName(fullPath);
@@ -198,13 +193,26 @@ public sealed partial class CloudFileSystem
                 ValidateRemoteCreationObject(change, intent, handle);
                 await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             }
-            return handle;
+            return (handle, null);
         }
         catch
         {
             handle.Dispose();
             throw;
         }
+    }
+
+    private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
+        CloudRemoteChange change, Guid itemId, CancellationToken cancellationToken)
+    {
+        CloudItemState? owner = await transaction.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false);
+        if (await HasPendingLocalObservationAsync(transaction, itemId, change.RelativePath, cancellationToken).ConfigureAwait(false))
+        {
+            return CreateConflict(change, owner, CloudRemoteConflictReason.Metadata);
+        }
+        // Without a tombstone, an empty path can mean the original placeholder was moved
+        // while the local change feed was stopped.
+        return owner is { IsTombstone: false } ? CreateConflict(change, owner, CloudRemoteConflictReason.Move) : null;
     }
 
     private static async ValueTask<bool> HasRemoteCreationCollisionAsync(ICloudStateTransaction transaction,

@@ -507,8 +507,8 @@ public sealed record CloudRemoteApplyOptions
 
     /// <summary>Gets the optional application conflict resolver; null means durable defer.</summary>
     /// <remarks>
-    /// A protected creation or file move can find a pending local observation after its preparation
-    /// has committed. Its metadata conflict is persisted for explicit resolution by conflict ID.
+    /// If local preservation stops a prepared creation or file move before native mutation,
+    /// its conflict is persisted for explicit resolution by conflict ID.
     /// </remarks>
     public ICloudRemoteConflictResolver? ConflictResolver { get; init; }
 

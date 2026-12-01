@@ -487,7 +487,9 @@ Before native creation, a versioned intent retains the complete original change 
 requested identity, root/store scope, parent object bindings and preservation policy.
 The first protected native creation checks the target again for local observations that committed
 after preparation. A pending observation leaves the target empty and records a `Metadata` conflict.
-Conflict publication retires the preparation and preserves the original local observation.
+An empty path with a live row for the requested identity records a `Move` conflict, including when
+replaying a preparation written by an older producer.
+Conflict publication retires the preparation and preserves any journaled local observations.
 The same record seals an inline KeepRemote/KeepBoth decision and its effective identity/path
 against the original immutable request. Reopen reuses that authorization without rerunning the
 resolver or allocating another copy identity. Preparation reserves the later native receipt's

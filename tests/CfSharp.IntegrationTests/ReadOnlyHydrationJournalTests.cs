@@ -450,8 +450,10 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
-    [Fact]
-    public async Task RemoteFirstRestartDoesNotRecreateAnUnjournaledRename()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteFirstRestartDoesNotRecreateAnUnjournaledRename(bool preparedByOlderVersion)
     {
         AccessJournalFactory? factory = null;
         byte[] bytes = "original content"u8.ToArray();
@@ -468,11 +470,30 @@ public sealed partial class CloudContentConfirmationTests
         Assert.NotNull(before.LocalBinding);
         File.Move(fixture.File.FullPath, Path.Combine(fixture.Root, localName));
 
-        await fixture.RestartAsync();
         CloudRemoteChange change = new("update", CloudRemoteChangeKind.FileUpsert, identity.RemoteId, "revision-2",
             CloudItemKind.File, original, identity.ItemId, previousRemoteRevision: identity.RemoteRevision, length: bytes.Length,
             metadata: CloudPlaceholderMetadata.CreateFileBuilder().WithAttributes(FileAttributes.Normal).Build());
         CloudRemoteChangeBatch batch = new("unobserved-rename", new byte[] { 7 }, [change], new byte[] { 8 });
+        if (preparedByOlderVersion)
+        {
+            await SeedLegacyUnacceptedCreationAsync(fixture.Root, factory!.Store!, batch, change, identity.ItemId, token);
+        }
+
+        await fixture.RestartAsync();
+        await using (ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteMetadataIntent.PendingObservationPrefix, token));
+            Assert.Empty(await read.Operations.ListAsync(10, token));
+            CloudStateCheckpoint? prepared = await read.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token);
+            Assert.Equal(preparedByOlderVersion, prepared is not null);
+            if (prepared is not null)
+            {
+                RemoteCreationIntent intent = RemoteCreationIntent.Decode(prepared.Value);
+                Assert.True(intent.PreserveContent);
+                Assert.Null(intent.CreatedObject);
+                Assert.False(intent.Committed);
+            }
+        }
         CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
         Assert.False(File.Exists(fixture.File.FullPath));
         Assert.False(result.RequiresRetry);
@@ -480,17 +501,48 @@ public sealed partial class CloudContentConfirmationTests
         CloudRemoteApplyEntryResult blocked = Assert.Single(result.Entries);
         Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
         Assert.Equal(CloudRemoteConflictReason.Move, blocked.Conflict!.Reason);
-        Assert.Single(result.ConflictIds);
+        Assert.Equal(identity.ItemId, blocked.Conflict.LocalState?.ItemId);
+        Guid conflictId = Assert.Single(result.ConflictIds);
         CloudFile renamed = fixture.System.GetFile(localName);
         CloudItemSnapshot after = await renamed.InspectAsync(token);
         Assert.Equal(before.LocalBinding, after.LocalBinding);
         Assert.Equal(identity.Encode(), after.PlaceholderIdentity.ToArray());
         Assert.Equal(bytes, await File.ReadAllBytesAsync(renamed.FullPath, token));
-        await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
-        Assert.Empty(await read.Operations.ListByItemIdAsync(identity.ItemId, int.MaxValue, token));
-        CloudItemState owner = Assert.IsType<CloudItemState>(await read.Items.GetByItemIdAsync(identity.ItemId, token));
-        Assert.Equal((original, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
-        Assert.Empty(await read.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, token));
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Empty(await read.Operations.ListByItemIdAsync(identity.ItemId, int.MaxValue, token));
+            CloudItemState owner = Assert.IsType<CloudItemState>(await read.Items.GetByItemIdAsync(identity.ItemId, token));
+            Assert.False(owner.IsTombstone);
+            Assert.Equal((original, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, token));
+        }
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, Assert.Single(replay.Entries).Status);
+        Assert.Equal(result.SafeCursor.ToArray(), replay.SafeCursor.ToArray());
+        Assert.False(File.Exists(fixture.File.FullPath));
+    }
+
+    private static async Task SeedLegacyUnacceptedCreationAsync(string root, ICloudStateStore store,
+        CloudRemoteChangeBatch batch, CloudRemoteChange change, Guid itemId, CancellationToken token)
+    {
+        LocalCloudItemInspection metadata = CloudItemInspector.Inspect(root, CloudItemKind.Directory, root);
+        RemoteNamespaceObject parent = new(string.Empty, Assert.IsType<CloudLocalFileBinding>(metadata.LocalBinding),
+            metadata.PlaceholderIdentity, Assert.IsType<DateTimeOffset>(metadata.CreationTime).ToFileTime(),
+            Assert.IsType<DateTimeOffset>(metadata.LastWriteTime).ToFileTime(), metadata.Length ?? 0);
+        await using ICloudStateTransaction transaction = await store.BeginTransactionAsync(token);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await transaction.RemoteBatches.UpsertAsync(new(batch.BatchId, batch.InitialCursor.Span, 0, batch.Changes.Count,
+            CloudRemoteBatchStatus.Applying, [], now, batch.Fingerprint), token);
+        // Older producers could commit this version of the receipt for a live owner at an
+        // empty path. Keep the actual native parent and store binding from the original root.
+        RemoteCreationIntent intent = new(change.RelativePath, change.ItemKind,
+            new CloudPlaceholderIdentity(itemId, change.RemoteId, change.RemoteRevision),
+            RemoteCreationIntent.GetFingerprint(change), Committed: false,
+            await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, true, token), root, [parent],
+            PreserveContent: true, LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations([]));
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.Name(change), intent.Encode(), now), token);
+        await transaction.CommitAsync(token);
     }
 
     [Trait("Category", "AccessJournal")]
