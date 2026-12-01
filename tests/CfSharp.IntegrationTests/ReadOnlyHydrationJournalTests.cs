@@ -70,6 +70,93 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparedRemoteMoveConflictsWithNewUnboundSizeObservation(bool resolveInline)
+    {
+        byte[] bytes = "original bytes"u8.ToArray();
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "file-move-prepared"),
+            hydrationContent: bytes);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "move-observed", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, bytes.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        await file.SetInSyncAsync(false, cancellationToken: token);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token));
+        CloudItemSnapshot hydrated = await file.InspectAsync(token);
+        Assert.Equal(CloudSynchronizationState.NotInSync, hydrated.SynchronizationState);
+        LocalChangeSourceEvent delayedSize = SizeFromPlaceholderSnapshot(file, hydrated);
+        await file.SetInSyncAsync(true, cancellationToken: token);
+        Assert.Equal(CloudSynchronizationState.InSync, (await file.InspectAsync(token)).SynchronizationState);
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        const string target = "remote.bin";
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.File, target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            previousRelativePath: file.RelativePath);
+        CloudRemoteApplyOptions options = CloudRemoteApplyOptions.Default with
+        {
+            ConflictResolver = resolveInline ? new KeepRemoteMoveResolver() : null,
+        };
+        factory!.Armed = true;
+        Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(
+            new("move-observed", new byte[] { 7 }, [change], new byte[] { 8 }), options, token).AsTask();
+        CloudOperationJournalEntry unbound;
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            await source.EmitAsync(delayedSize);
+            await WaitForMetadataRescanMarkerAsync(factory.Store!, token);
+            await using ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token);
+            Assert.Single(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(file.RelativePath), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(identity.ItemId), token));
+            unbound = Assert.Single(await read.Operations.ListAsync(10, token));
+            Assert.Equal(CloudStateOperationKind.ContentUpdate, unbound.Kind);
+            Assert.Null(unbound.ItemId);
+        }
+        finally { factory.ResumeOutcome.TrySetResult(); }
+
+        CloudRemoteApplyResult completed = await apply;
+        CloudRemoteApplyEntryResult blocked = Assert.Single(completed.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.False(completed.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, completed.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(completed.ConflictIds);
+        Assert.False(File.Exists(Path.Combine(fixture.Root, target)));
+        CloudItemSnapshot original = await file.InspectAsync(token);
+        Assert.Equal(hydrated.LocalBinding, original.LocalBinding);
+        Assert.Equal(identity.Encode(), original.PlaceholderIdentity.ToArray());
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token));
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, token));
+            CloudItemState owner = Assert.IsType<CloudItemState>(await read.Items.GetByItemIdAsync(identity.ItemId, token));
+            Assert.Equal((file.RelativePath, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
+        }
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange retained = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((unbound.OperationId, unbound.Sequence, file.RelativePath, (Guid?)null),
+            (retained.OperationId, retained.Sequence, retained.RelativePath, retained.ItemId));
+    }
+
+    private sealed class KeepRemoteMoveResolver : ICloudRemoteConflictResolver
+    {
+        public ValueTask<CloudRemoteConflictResolution> ResolveAsync(CloudRemoteConflict conflict, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(new CloudRemoteConflictResolution(CloudRemoteConflictDecision.KeepRemote));
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Theory]
     [InlineData(CloudStateOperationKind.ContentUpdate, CloudRemoteChangeKind.FileUpsert, false)]
     [InlineData(CloudStateOperationKind.MetadataUpdate, CloudRemoteChangeKind.FileUpsert, false)]
     [InlineData(CloudStateOperationKind.MetadataUpdate, CloudRemoteChangeKind.MetadataUpdate, false)]

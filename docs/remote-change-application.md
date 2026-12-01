@@ -129,6 +129,7 @@ Replay authenticates the preparation **before** applying ordinary stale-revision
 | Durable/native boundary | Replay behavior |
 | --- | --- |
 | Preparation committed, original object still at source | Revalidate original conditions and issue the original rename. |
+| Local observation requires reconciliation before a protected rename | Keep the object at the source and record a `Metadata` conflict. Retire the preparation when the conflict and batch progress commit. |
 | Original object at exact target, item projection not committed | Verify original binding, identity, metadata, ancestry, and local journal; commit path/revision together without another rename. |
 | Item projection committed, original batch outcome missing | Revalidate the same object and projected state; commit the missing original outcome without another rename. |
 | Outcome committed, reply lost | Read the original committed prefix and return `AlreadyApplied`. |
@@ -167,10 +168,14 @@ and disposal waits for admitted work, including recovery transactions. Use one a
 per root/store. Reopening that pair is supported; simultaneous owners are not a distributed lock.
 No conflict resolver or content-provider callback runs inside the rename/projection transaction.
 
-Local feed observations at either pending path are durably retained and require a full rescan.
-Replay first, reconcile the root, then acknowledge the rescan. Acknowledgement cannot discard a
-pending move. Existing journal rows are never acknowledged by recovery; a changed journal or dirty
-object leaves the operation unresolved. An explicit force policy may retain its original pending
+The feed filters a size observation when it can verify the same clean placeholder. Uncertain local
+feed observations at either pending path are durably retained and require a full rescan. Before its
+first native rename, a protected move checks pending local observations within the rename transaction.
+If new protection was recorded after preparation, the resulting `Metadata` conflict is available for
+explicit resolution after publication. Replay first, reconcile the root, then acknowledge the rescan.
+Acknowledgement cannot discard a pending move. Existing journal rows are never acknowledged by
+recovery. A changed journal or dirty object leaves the operation unresolved. An explicit force policy
+may retain its original pending
 operations while moving, but recovery rejects later operations. This fix conservatively refuses
 to settle a move after later edits instead of clearing or overwriting them.
 

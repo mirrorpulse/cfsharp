@@ -506,6 +506,10 @@ public sealed record CloudRemoteApplyOptions
     public int MaximumEntries { get; init; } = 256;
 
     /// <summary>Gets the optional application conflict resolver; null means durable defer.</summary>
+    /// <remarks>
+    /// A protected file move can find a pending local observation after its preparation has
+    /// committed. Its metadata conflict is persisted for explicit resolution by conflict ID.
+    /// </remarks>
     public ICloudRemoteConflictResolver? ConflictResolver { get; init; }
 
     internal void Validate()

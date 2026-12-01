@@ -140,8 +140,11 @@ public sealed partial class CloudFileSystem
             throw RemoteMoveUnresolved(intent, "post-projection native USN validation");
         }
 
-        // Holding one transaction excludes feed/custom-store writers across native rename and
-        // projection. This synchronous metadata-only operation invokes no application callback.
+        // Order the final protection check and rename against feed commits, including on
+        // custom stores that allow overlapping transactions.
+        using IDisposable? publication = !moved && intent.RequireInSync
+            ? await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null;
+        // The synchronous rename invokes no application callback.
         // A failed/ambiguous commit leaves the preparation, or its committed projected stage,
         // for the next call to reread; never assume rollback from the thrown exception alone.
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -167,6 +170,16 @@ public sealed partial class CloudFileSystem
 
         if (!moved)
         {
+            if (intent.RequireInSync && await HasPendingLocalObservationAsync(transaction, expected.ItemId,
+                    expected.RelativePath, cancellationToken).ConfigureAwait(false))
+            {
+                // Commit the conflict and retire this unmoved preparation together. Inline
+                // resolution cannot prepare a second move while the first is still pending.
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, expected, CloudRemoteConflictReason.Metadata)) with
+                {
+                    DeferConflictResolution = true,
+                };
+            }
             cancellationToken.ThrowIfCancellationRequested();
             using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
             RequireSameRemoteNamespaceObject(intent.Object, ObserveRemoteNamespaceObject(rename, false, intent.RequireInSync, intent.RequireInSync));

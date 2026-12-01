@@ -568,7 +568,7 @@ public sealed partial class CloudFileSystem
     {
         RemoteEntryOutcome outcome = await ApplyRemoteEntryCoreAsync(change, options, cancellationToken, request)
             .ConfigureAwait(false);
-        if (outcome.Conflict is null || options.ConflictResolver is null)
+        if (outcome.Conflict is null || outcome.DeferConflictResolution || options.ConflictResolver is null)
         {
             return outcome;
         }
@@ -1954,6 +1954,7 @@ public sealed partial class CloudFileSystem
         CloudRemoteApplyEntryStatus Status,
         CloudRemoteConflict? Conflict)
     {
+        internal bool DeferConflictResolution { get; init; }
         internal RemoteMetadataIntent? MetadataIntent { get; init; }
         internal RemoteMetadataProjection? RecoveredMetadataProjection { get; init; }
         internal static RemoteEntryOutcome AppliedResult { get; } = new(
