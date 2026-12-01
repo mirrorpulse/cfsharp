@@ -89,7 +89,16 @@ public sealed partial class CloudFileSystem
             intent = pending;
         }
         RequireRemoteCreationParents(intent, parents.Parents);
-        using SafeFileHandle nativeObject = await AcceptRemoteCreationAsync(change, intent, name, fullPath, cancellationToken).ConfigureAwait(false);
+        using SafeFileHandle? nativeObject = await AcceptRemoteCreationAsync(change, intent, name, fullPath, cancellationToken).ConfigureAwait(false);
+        if (nativeObject is null)
+        {
+            // Publish the conflict with preparation cleanup before an explicit resolution
+            // can start a new creation.
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.Metadata)) with
+            {
+                DeferConflictResolution = true,
+            };
+        }
         // Acceptance is committed separately from projection. A failed projection cannot erase
         // the file-ID proof, and a path-equal replacement can never inherit that proof on retry.
         await using ICloudStateTransaction transaction = await _stateStore!
@@ -118,9 +127,13 @@ public sealed partial class CloudFileSystem
         return RemoteEntryOutcome.AppliedResult;
     }
 
-    private async ValueTask<SafeFileHandle> AcceptRemoteCreationAsync(CloudRemoteChange change,
+    private async ValueTask<SafeFileHandle?> AcceptRemoteCreationAsync(CloudRemoteChange change,
         RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
     {
+        // Order the final protection check and native creation against feed publications,
+        // including when the store allows transactions to overlap.
+        using IDisposable? publication = intent.PreserveContent && intent.CreatedObject is null
+            ? await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null;
         await using ICloudStateTransaction transaction = await _stateStore!
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         if (await HasRemoteCreationCollisionAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
@@ -134,6 +147,11 @@ public sealed partial class CloudFileSystem
             if (local.Exists)
             {
                 throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
+            }
+            if (intent.PreserveContent && await HasPendingLocalObservationAsync(transaction, intent.Identity.ItemId,
+                    intent.RelativePath, cancellationToken).ConfigureAwait(false))
+            {
+                return null;
             }
             string parent = Path.GetDirectoryName(fullPath)!;
             string leaf = Path.GetFileName(fullPath);

@@ -485,6 +485,9 @@ applies at the source of a new remote Move, even when the placeholder still repo
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
+The first protected native creation checks the target again for local observations that committed
+after preparation. A pending observation leaves the target empty and records a `Metadata` conflict.
+Conflict publication retires the preparation and preserves the original local observation.
 The same record seals an inline KeepRemote/KeepBoth decision and its effective identity/path
 against the original immutable request. Reopen reuses that authorization without rerunning the
 resolver or allocating another copy identity. Preparation reserves the later native receipt's
