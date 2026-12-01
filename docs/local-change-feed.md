@@ -35,6 +35,8 @@ If the object was replaced, the captured and current states disagree, or modifie
 confirmed, the feed retains an unbound observation and requires reconciliation. This includes a
 size notice for a path without an item row, even if it arrives before remote preparation. Protected
 remote creation and moves check the durable path marker until reconciliation.
+The feed holds the publication lock through binding and any retry that writes the unbound observation,
+so prepared remote mutations waiting on it can see the marker before their native operation.
 The ordered name subscription establishes ownership, including when Size arrives before a rename or
 after an ordinary name disappears. A size notice for an
 ordinary file can reuse an existing item ID only when its durable native file ID matches the

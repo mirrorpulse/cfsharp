@@ -1624,6 +1624,7 @@ public sealed partial class CloudContentConfirmationTests
         private int _failed;
         private int _itemMetadataReads;
         private int _pauseNextTransaction;
+        private int _pauseNextTransactionDisposal;
         internal bool Armed { get; set; }
         internal (Guid ConflictId, CancellationTokenSource Cancellation)? CancelConflictOutcome { get; set; }
         internal ICloudStateStore? Store { get; private set; }
@@ -1635,6 +1636,7 @@ public sealed partial class CloudContentConfirmationTests
         internal TaskCompletionSource ObservationCommitted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private bool OverlappingWrites => _boundary is "overlapping-outcome" or "overlapping-confirmation";
         internal void PauseNextTransaction() => Volatile.Write(ref _pauseNextTransaction, 1);
+        internal void PauseNextTransactionDisposal() => Volatile.Write(ref _pauseNextTransactionDisposal, 1);
         public async ValueTask<ICloudStateStore> OpenAsync(CloudStateStoreContext context, CancellationToken cancellationToken = default)
         {
             Store = await new SqliteCloudStateStoreFactory(path).OpenAsync(context, cancellationToken);
@@ -1812,7 +1814,13 @@ public sealed partial class CloudContentConfirmationTests
                 throw new IOException("Injected metadata attribution boundary: " + owner._boundary);
             }
             public ValueTask RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
-            public ValueTask DisposeAsync() => inner.DisposeAsync();
+            public async ValueTask DisposeAsync()
+            {
+                await inner.DisposeAsync();
+                if (Interlocked.Exchange(ref owner._pauseNextTransactionDisposal, 0) == 0) { return; }
+                owner.TransactionPaused.TrySetResult();
+                await owner.ResumeTransaction.Task;
+            }
         }
     }
 }

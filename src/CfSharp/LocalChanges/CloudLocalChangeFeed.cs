@@ -883,7 +883,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             await PersistChangeAttemptAsync(kind, path, previousPath, operationId, observedAt, null,
                 cancellationToken, securityObservation, sizeChange).ConfigureAwait(false);
         }
-        catch (CloudNamespaceObservationUncertainException exception)
+        catch (CloudNamespaceObservationUncertainException exception) when (sizeChange is null)
         {
             // Reuse the observation identity whether the original transaction rolled back
             // or staged the observation before a late native check failed.
@@ -891,7 +891,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             if (kind == CloudLocalChangeKind.ContentUpdate && exception.IsDirectory)
             { kind = CloudLocalChangeKind.MetadataUpdate; }
             await PersistChangeAttemptAsync(kind, path, previousPath, operationId, observedAt, exception.IsDirectory,
-                cancellationToken, securityObservation, sizeChange).ConfigureAwait(false);
+                cancellationToken, securityObservation).ConfigureAwait(false);
         }
         catch (IOException) when (kind == CloudLocalChangeKind.Move)
         {
@@ -935,6 +935,26 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         CancellationToken cancellationToken, LocalChangeSourceEvent? securityObservation = null, LocalSizeChange? sizeChange = null)
     {
         using IDisposable? publication = await AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await PersistChangeTransactionAsync(kind, path, previousPath, operationId, observedAt, uncertainDirectory,
+                securityObservation, sizeChange, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CloudNamespaceObservationUncertainException exception) when (sizeChange is not null && uncertainDirectory is null)
+        {
+            // Keep publication across rollback or staged validation failure so a queued
+            // remote mutation sees the path protection before entering its final checks.
+            SignalLoss();
+            await PersistChangeTransactionAsync(exception.IsDirectory ? CloudLocalChangeKind.MetadataUpdate : kind,
+                path, previousPath, operationId, observedAt, exception.IsDirectory, securityObservation, sizeChange,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask PersistChangeTransactionAsync(CloudLocalChangeKind kind, CloudItemPath path,
+        CloudItemPath? previousPath, Guid operationId, DateTimeOffset observedAt, bool? uncertainDirectory,
+        LocalChangeSourceEvent? securityObservation, LocalSizeChange? sizeChange, CancellationToken cancellationToken)
+    {
         IStagedObservation? staged = null;
         try
         {

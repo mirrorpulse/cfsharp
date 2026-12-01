@@ -313,6 +313,79 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task UnboundSizeRetryProtectsTargetBeforeQueuedRemoteCreation()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "remote-creation-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string target = "remote-item";
+        string path = Path.Combine(fixture.Root, target);
+        LocalChangeSourceEvent delayedSize = await CaptureRemovedFileSizeObservationAsync(fixture.Root, target, token);
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+
+        Guid itemId = Guid.NewGuid();
+        CloudRemoteChange change = new("create", CloudRemoteChangeKind.FileUpsert, "queued-create", "revision-1",
+            CloudItemKind.File, target, itemId, length: 0, metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteChangeBatch batch = new("queued-create", new byte[] { 7 }, [change], new byte[] { 8 });
+        using (CancellationTokenSource prepareOnly = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            factory!.Armed = true;
+            Task<CloudRemoteApplyResult> preparation = fixture.System.ApplyRemoteChangesAsync(batch,
+                cancellationToken: prepareOnly.Token).AsTask();
+            try
+            {
+                await factory.OutcomePaused.Task.WaitAsync(token);
+                prepareOnly.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => preparation);
+            }
+            finally { factory.ResumeOutcome.TrySetResult(); }
+        }
+
+        Task<CloudRemoteApplyResult> queued;
+        factory!.PauseNextTransactionDisposal();
+        try
+        {
+            await source.EmitAsync(delayedSize);
+            await factory.TransactionPaused.Task.WaitAsync(token);
+            await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+            {
+                Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token));
+                Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(target), token));
+                Assert.Empty(await read.Operations.ListAsync(10, token));
+            }
+
+            Assert.False(Path.Exists(path));
+            // The first Size transaction has released SQLite but still holds publication.
+            // Resume the prepared creation on the free store so it queues for publication.
+            queued = fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask();
+            Assert.False(queued.IsCompleted);
+        }
+        finally { factory.ResumeTransaction.TrySetResult(); }
+
+        CloudRemoteApplyResult result = await queued;
+        Assert.False(Path.Exists(path));
+        CloudRemoteApplyEntryResult blocked = Assert.Single(result.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.False(result.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, result.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(result.ConflictIds);
+        await using ICloudStateTransaction verify = await factory.Store!.BeginTransactionAsync(token);
+        Assert.NotNull(await verify.Conflicts.GetAsync(conflictId, token));
+        Assert.Null(await verify.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token));
+        Assert.NotNull(await verify.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(target), token));
+        Assert.Null(await verify.Items.GetByItemIdAsync(itemId, token));
+        CloudOperationJournalEntry observed = Assert.Single(await verify.Operations.ListAsync(10, token));
+        Assert.Equal(CloudStateOperationKind.ContentUpdate, observed.Kind);
+        Assert.Null(observed.ItemId);
+        Assert.Equal(target, LocalChangePayload.Decode(observed.Payload).RelativePath);
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(CloudStateOperationKind.ContentUpdate, CloudRemoteChangeKind.FileUpsert, false)]
     [InlineData(CloudStateOperationKind.MetadataUpdate, CloudRemoteChangeKind.FileUpsert, false)]
