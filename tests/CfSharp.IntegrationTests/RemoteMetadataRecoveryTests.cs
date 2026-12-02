@@ -1627,6 +1627,7 @@ public sealed partial class CloudContentConfirmationTests
         private int _pauseNextTransactionDisposal;
         internal bool Armed { get; set; }
         internal (Guid ConflictId, CancellationTokenSource Cancellation)? CancelConflictOutcome { get; set; }
+        internal Guid? FailFileMoveConflictRemoval { get; set; }
         internal ICloudStateStore? Store { get; private set; }
         internal TaskCompletionSource<Guid> Staged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource OutcomePaused { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1732,6 +1733,12 @@ public sealed partial class CloudContentConfirmationTests
 
             public async ValueTask CommitAsync(CancellationToken cancellationToken = default)
             {
+                if (owner.FailFileMoveConflictRemoval is Guid conflictId &&
+                    await Conflicts.GetAsync(conflictId, cancellationToken) is null)
+                {
+                    owner.FailFileMoveConflictRemoval = null;
+                    throw new IOException("Injected file move conflict outcome failure.");
+                }
                 CloudStateCheckpoint? staged = null;
                 bool cut = false;
                 if (owner.Armed && Volatile.Read(ref owner._failed) == 0)

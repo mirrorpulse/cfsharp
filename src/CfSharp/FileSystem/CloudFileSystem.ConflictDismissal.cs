@@ -21,6 +21,7 @@ public sealed partial class CloudFileSystem
     /// does not claim that an unknown identifier was successfully resolved by some other action.
     /// Dismissing an interrupted metadata resolution closes its recovery evidence. Any pending
     /// local observations and their full reconciliation requirements are preserved.
+    /// Dismissing an interrupted file move resolution leaves both paths protected until full reconciliation.
     /// </remarks>
     public async ValueTask<CloudRemoteConflictDismissalStatus> DismissRemoteConflictAsync(
         Guid conflictId,
@@ -66,9 +67,16 @@ public sealed partial class CloudFileSystem
             {
                 await DismissRemoteMetadataEvidenceAsync(transaction.Checkpoints, conflictId, cancellationToken).ConfigureAwait(false);
             }
-            if (remote.Change is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory })
+            if (remote.Change.Kind == CloudRemoteChangeKind.Move)
             {
-                await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+                if (remote.Change.ItemKind == CloudItemKind.Directory)
+                {
+                    await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await DismissRemoteFileMoveEvidenceAsync(transaction, conflictId, cancellationToken).ConfigureAwait(false);
+                }
             }
             await transaction.Checkpoints.UpsertAsync(
                 new CloudStateCheckpoint(receiptName, new byte[] { 1 }, DateTimeOffset.UtcNow), cancellationToken)
@@ -81,5 +89,28 @@ public sealed partial class CloudFileSystem
         {
             _remoteApplyGate.Release();
         }
+    }
+
+    private async ValueTask DismissRemoteFileMoveEvidenceAsync(ICloudStateTransaction transaction, Guid conflictId,
+        CancellationToken cancellationToken)
+    {
+        string resolutionName = RemoteMoveIntent.FileResolutionName(conflictId);
+        CloudStateCheckpoint? resolution = await transaction.Checkpoints.GetAsync(resolutionName, cancellationToken).ConfigureAwait(false);
+        if (resolution is not null)
+        {
+            RemoteMoveIntent intent = RemoteMoveIntent.Decode(resolution.Value);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Original.ItemId, cancellationToken).ConfigureAwait(false);
+            LocalChangePayload observation = new(intent.TargetRelativePath, intent.Object.RelativePath, false, now);
+            _metadataEchoAuthority.TrackReconciliationChange();
+            await CloudLocalChangeFeed.RetainMetadataObservationProtectionAsync(transaction, intent.Object.RelativePath, owner,
+                originalItemId: null, now, cancellationToken).ConfigureAwait(false);
+            await CloudLocalChangeFeed.RetainMetadataObservationProtectionAsync(transaction, intent.TargetRelativePath, owner,
+                originalItemId: null, now, cancellationToken).ConfigureAwait(false);
+            await transaction.Checkpoints.UpsertAsync(new(CloudLocalChangeFeed.NamespaceObservationsPrefix + "/dismissed-file-move/" +
+                conflictId.ToString("N"), observation.Encode(), now), cancellationToken).ConfigureAwait(false);
+            await transaction.Checkpoints.RemoveAsync(resolutionName, cancellationToken).ConfigureAwait(false);
+        }
+        await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.FileConflictName(conflictId), cancellationToken).ConfigureAwait(false);
     }
 }

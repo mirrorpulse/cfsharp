@@ -9,28 +9,38 @@ namespace CfSharp;
 public sealed partial class CloudFileSystem
 {
     private async ValueTask<RemoteMoveIntent?> ReadRemoteMoveIntentAsync(RemoteChangeRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? checkpointName = null)
     {
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
-        return await ReadRemoteMoveIntentCoreAsync(transaction, request, cancellationToken).ConfigureAwait(false);
+        return await ReadRemoteMoveIntentCoreAsync(transaction, request, cancellationToken, checkpointName).ConfigureAwait(false);
     }
 
     private async ValueTask<RemoteMoveIntent?> ReadRemoteMoveIntentCoreAsync(ICloudStateTransaction transaction,
-        RemoteChangeRequest request, CancellationToken cancellationToken)
+        RemoteChangeRequest request, CancellationToken cancellationToken, string? checkpointName = null)
     {
         CloudStateCheckpoint? checkpoint = await transaction.Checkpoints.GetAsync(
-            RemoteMoveIntent.Name(request.Batch.BatchId, request.EntryIndex), cancellationToken).ConfigureAwait(false);
+            checkpointName ?? RemoteMoveIntent.Name(request.Batch.BatchId, request.EntryIndex), cancellationToken).ConfigureAwait(false);
         if (checkpoint is null)
         {
             return null;
         }
 
         RemoteMoveIntent intent = RemoteMoveIntent.Decode(checkpoint.Value);
-        CloudRemoteChange change = request.Batch.Changes[request.EntryIndex];
+        if (!intent.Matches(request.Batch, request.EntryIndex, request.Options))
+        {
+            throw new InvalidDataException("The remote move preparation does not match this batch or policy.");
+        }
+        await ValidateRemoteMoveIntentAsync(transaction, request.Batch.Changes[request.EntryIndex], intent, cancellationToken)
+            .ConfigureAwait(false);
+        return intent;
+    }
+
+    private async ValueTask ValidateRemoteMoveIntentAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+        RemoteMoveIntent intent, CancellationToken cancellationToken)
+    {
         CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(intent.Object.Identity);
-        if (!intent.Matches(request.Batch, request.EntryIndex, request.Options) ||
-            intent.Original.RemoteId != change.RemoteId || identity.RemoteId != change.RemoteId ||
+        if (intent.Original.RemoteId != change.RemoteId || identity.RemoteId != change.RemoteId ||
             (change.ItemId.HasValue && change.ItemId != intent.Original.ItemId) ||
             !CloudDirectoryStateProjection.SamePath(intent.Original.RelativePath, change.PreviousRelativePath!) ||
             !CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, change.PreviousRelativePath!) ||
@@ -39,15 +49,57 @@ public sealed partial class CloudFileSystem
             !string.Equals(intent.RootPath, SyncRootPath, StringComparison.OrdinalIgnoreCase) ||
             intent.StoreScope != await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, false, cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidDataException("The remote move preparation does not match this batch, policy, store, or root.");
+            throw new InvalidDataException("The remote move preparation does not match this change, store, or root.");
+        }
+    }
+
+    private async ValueTask<RemoteEntryOutcome> ResolvePreparedRemoteFileMoveAsync(Guid conflictId, CloudRemoteConflict conflict,
+        CloudRemoteChange change, CloudRemoteApplyOptions options, CancellationToken cancellationToken)
+    {
+        RemoteMoveIntent original;
+        CloudItemState? sourceState;
+        await using (ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
+        {
+            CloudStateCheckpoint? checkpoint = await transaction.Checkpoints.GetAsync(RemoteMoveIntent.FileConflictName(conflictId),
+                cancellationToken).ConfigureAwait(false);
+            if (checkpoint is null)
+            {
+                return RemoteEntryOutcome.ConflictResult(conflict);
+            }
+            original = RemoteMoveIntent.Decode(checkpoint.Value);
+            if (!original.RequireInSync || original.ProjectedAtTicks.HasValue)
+            {
+                throw new InvalidDataException("The file move conflict does not identify an original unprojected preparation.");
+            }
+            await ValidateRemoteMoveIntentAsync(transaction, change, original, cancellationToken).ConfigureAwait(false);
+            sourceState = await transaction.Items.GetByItemIdAsync(original.Original.ItemId, cancellationToken).ConfigureAwait(false);
         }
 
-        return intent;
+        string name = RemoteMoveIntent.FileResolutionName(conflictId);
+        RemoteChangeRequest request = new(new CloudRemoteChangeBatch(name, ReadOnlyMemory<byte>.Empty, [change],
+            ReadOnlyMemory<byte>.Empty), 0, options);
+        RemoteMoveIntent? resolution = await ReadRemoteMoveIntentAsync(request, cancellationToken, name).ConfigureAwait(false);
+        if (resolution is null)
+        {
+            if (sourceState is null || !SameRemoteItemOwner(sourceState, original.Original))
+            {
+                throw RemoteMoveUnresolved(original, "conflict owner validation");
+            }
+            resolution = await PrepareRemoteFileMoveAsync(change, sourceState, options, request,
+                cancellationToken, name, original).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("An authorized file move must have a preparation.");
+        }
+        if (!SameRemoteNamespaceBinding(original.Object, resolution.Object) ||
+            original.Object.RelativePath != resolution.Object.RelativePath || !SameRemoteItemOwner(resolution.Original, original.Original))
+        {
+            throw new InvalidDataException("The authorized move does not match the original file conflict.");
+        }
+        return await CompleteRemoteFileMoveAsync(change, resolution, cancellationToken, name).ConfigureAwait(false);
     }
 
     private async ValueTask<RemoteMoveIntent?> PrepareRemoteFileMoveAsync(CloudRemoteChange change,
         CloudItemState original, CloudRemoteApplyOptions effectiveOptions, RemoteChangeRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? checkpointName = null, RemoteMoveIntent? conflictEvidence = null)
     {
         string source = ToFullPath(change.PreviousRelativePath!);
         string target = ToFullPath(change.RelativePath);
@@ -62,6 +114,15 @@ public sealed partial class CloudFileSystem
             identity.RemoteId != original.RemoteId || !CloudDirectoryStateProjection.SamePath(observed.RelativePath, original.RelativePath))
         {
             throw new IOException("The remote move source does not match its original durable identity.");
+        }
+        if (conflictEvidence is not null)
+        {
+            if (!SameRemoteNamespaceBinding(conflictEvidence.Object, observed) ||
+                observed.RelativePath != conflictEvidence.Object.RelativePath)
+            {
+                throw RemoteMoveUnresolved(conflictEvidence, "conflict source validation");
+            }
+            ValidateRemoteMoveParents(conflictEvidence, source, target);
         }
 
         IReadOnlyList<RemoteNamespaceObject> parents = parentLease.Parents;
@@ -103,7 +164,7 @@ public sealed partial class CloudFileSystem
             policy.EchoSuppressionLifetime.Ticks, policy.EchoSuppressionObservationCount,
             original, observed, parents, null, effectiveOptions.PreserveUnsynchronizedLocalContent,
             RemoteNamespaceEvidence.FingerprintOperations(localOperations), null);
-        await transaction.Checkpoints.UpsertAsync(new(RemoteMoveIntent.Name(intent.BatchId, intent.EntryIndex),
+        await transaction.Checkpoints.UpsertAsync(new(checkpointName ?? RemoteMoveIntent.Name(intent.BatchId, intent.EntryIndex),
             intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
         ValidateRemoteMoveParents(intent, source, target);
         RequireSameRemoteNamespaceObject(observed, ObserveRemoteNamespaceObject(guard, false, intent.RequireInSync, intent.RequireInSync));
@@ -112,7 +173,7 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<RemoteEntryOutcome> CompleteRemoteFileMoveAsync(CloudRemoteChange change,
-        RemoteMoveIntent intent, CancellationToken cancellationToken)
+        RemoteMoveIntent intent, CancellationToken cancellationToken, string? checkpointName = null)
     {
         string source = ToFullPath(intent.Object.RelativePath);
         string target = ToFullPath(intent.TargetRelativePath);
@@ -120,6 +181,10 @@ public sealed partial class CloudFileSystem
         using RemoteNamespaceParentLease parentLease = HoldRemoteNamespaceParents(source, target);
         ValidateRemoteMoveParents(intent, source, target);
         bool requireInSync = intent.RequireInSync && intent.ProjectedAtTicks is null;
+        // NTFS can inherit the creation time of a recently deleted target name. Explicit
+        // conflict resolution still checks the original source time and the exact target
+        // file binding, placeholder identity, and content metadata.
+        bool compareTargetCreationTime = checkpointName is null;
         using SafeFileHandle? sourceHandle = TryOpenRemoteNamespaceObject(source);
         using SafeFileHandle? targetHandle = TryOpenRemoteNamespaceObject(target);
         // Establish which namespace object is present before requiring unchanged content.
@@ -128,7 +193,7 @@ public sealed partial class CloudFileSystem
             ObserveRemoteNamespaceObject(sourceHandle, false, requireInSync: false, preserveContent: false);
         RemoteNamespaceObject? atTarget = targetHandle is null ? null :
             ObserveRemoteNamespaceObject(targetHandle, false, requireInSync: false, preserveContent: false);
-        bool moved = atTarget is not null && SameRemoteNamespaceObject(intent.Object, atTarget) &&
+        bool moved = atTarget is not null && SameRemoteNamespaceObject(intent.Object, atTarget, compareTargetCreationTime) &&
             atTarget.RelativePath == intent.TargetRelativePath;
         bool notMoved = atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
             atSource.RelativePath == intent.Object.RelativePath;
@@ -142,7 +207,7 @@ public sealed partial class CloudFileSystem
         if (moved)
         {
             RequireSameRemoteNamespaceObject(intent.Object,
-                ObserveRemoteNamespaceObject(targetHandle!, false, requireInSync, intent.RequireInSync));
+                ObserveRemoteNamespaceObject(targetHandle!, false, requireInSync, intent.RequireInSync), compareTargetCreationTime);
         }
 
         if (intent.ProjectedUsn is long usn && WindowsFileUsn.Read(target, expectedDirectory: false) != usn)
@@ -158,7 +223,7 @@ public sealed partial class CloudFileSystem
         // A failed/ambiguous commit leaves the preparation, or its committed projected stage,
         // for the next call to reread; never assume rollback from the thrown exception alone.
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        string name = RemoteMoveIntent.Name(intent.BatchId, intent.EntryIndex);
+        string name = checkpointName ?? RemoteMoveIntent.Name(intent.BatchId, intent.EntryIndex);
         CloudStateCheckpoint? retained = await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
         if (retained is null || !retained.Value.Span.SequenceEqual(intent.Encode()))
         {
@@ -185,11 +250,12 @@ public sealed partial class CloudFileSystem
             {
                 throw RemoteMoveUnresolved(intent, "unmoved source validation");
             }
-            // Commit the conflict and retire this unmoved preparation together. Inline
-            // resolution cannot prepare a second move while the first is still pending.
+            // Publish the conflict and transfer its original binding together. An explicit
+            // resolution can then prepare a rename of the original file in its current state.
             return RemoteEntryOutcome.ConflictResult(CreateConflict(change, expected, CloudRemoteConflictReason.Metadata)) with
             {
                 DeferConflictResolution = true,
+                FileMoveIntent = intent,
             };
         }
 
@@ -233,7 +299,7 @@ public sealed partial class CloudFileSystem
         // USN with projection; replay rejects any subsequent native change, even an equal-size
         // content write whose timestamps were restored. Earlier gaps still require in-sync proof.
         RemoteNamespaceObject completed = ObserveRemoteNamespaceObject(final, false, requireInSync: false, preserveContent: intent.RequireInSync);
-        RequireSameRemoteNamespaceObject(intent.Object, completed);
+        RequireSameRemoteNamespaceObject(intent.Object, completed, compareTargetCreationTime);
         long completedUsn = WindowsFileUsn.Read(target, expectedDirectory: false);
         if (intent.ProjectedUsn.HasValue && intent.ProjectedUsn != completedUsn)
         {
@@ -262,7 +328,8 @@ public sealed partial class CloudFileSystem
 
             await transaction.Checkpoints.UpsertAsync(new(name, (intent with { ProjectedAtTicks = now.UtcTicks, ProjectedUsn = completedUsn }).Encode(), now),
                 CancellationToken.None).ConfigureAwait(false);
-            RequireSameRemoteNamespaceObject(intent.Object, ObserveRemoteNamespaceObject(final, false, requireInSync: false, preserveContent: intent.RequireInSync));
+            RequireSameRemoteNamespaceObject(intent.Object,
+                ObserveRemoteNamespaceObject(final, false, requireInSync: false, preserveContent: intent.RequireInSync), compareTargetCreationTime);
             if (WindowsFileUsn.Read(target, expectedDirectory: false) != completedUsn)
             {
                 throw RemoteMoveUnresolved(intent, "post-rename native USN validation");
@@ -367,26 +434,33 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private static bool SameRemoteNamespaceBinding(RemoteNamespaceObject expected, RemoteNamespaceObject current) =>
+    private static bool SameRemoteNamespaceBinding(RemoteNamespaceObject expected, RemoteNamespaceObject current,
+        bool compareCreationTime = true) =>
         expected.Binding == current.Binding && expected.Identity.AsSpan().SequenceEqual(current.Identity) &&
-        expected.CreationTime == current.CreationTime;
+        (!compareCreationTime || expected.CreationTime == current.CreationTime);
 
-    private static bool SameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current) =>
-        SameRemoteNamespaceBinding(expected, current) && expected.LastWriteTime == current.LastWriteTime && expected.Length == current.Length;
+    private static bool SameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current,
+        bool compareCreationTime = true) =>
+        SameRemoteNamespaceBinding(expected, current, compareCreationTime) &&
+        expected.LastWriteTime == current.LastWriteTime && expected.Length == current.Length;
 
-    private static void RequireSameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current)
+    private static void RequireSameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current,
+        bool compareCreationTime = true)
     {
-        if (!SameRemoteNamespaceObject(expected, current))
+        if (!SameRemoteNamespaceObject(expected, current, compareCreationTime))
         {
             throw new IOException("The native object no longer matches the retained remote move preparation.");
         }
     }
 
-    private static bool SameRemoteItemState(CloudItemState? current, CloudItemState expected) =>
+    private static bool SameRemoteItemOwner(CloudItemState? current, CloudItemState expected) =>
         current is not null && current.ItemId == expected.ItemId && current.RemoteId == expected.RemoteId &&
         current.RelativePath == expected.RelativePath && current.Kind == expected.Kind &&
         current.RemoteRevision == expected.RemoteRevision && current.LocalFileId == expected.LocalFileId &&
-        current.IsTombstone == expected.IsTombstone && current.UpdatedAt == expected.UpdatedAt;
+        current.IsTombstone == expected.IsTombstone;
+
+    private static bool SameRemoteItemState(CloudItemState? current, CloudItemState expected) =>
+        current is not null && current.UpdatedAt == expected.UpdatedAt && SameRemoteItemOwner(current, expected);
 
     private static IOException RemoteMoveUnresolved(RemoteMoveIntent intent, string stage) =>
         new($"Remote batch '{intent.BatchId}' entry {intent.EntryIndex} remains pending at {stage}; " +

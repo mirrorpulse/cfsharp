@@ -250,6 +250,10 @@ public sealed partial class CloudFileSystem
                     (remoteDirectoryMove is not null && (await ReadValidatedRemoteLocalOperationsAsync(transaction,
                         protection.Source.ItemId, 1, cancellationToken).ConfigureAwait(false)).Count != 0))
                 {
+                    if (remoteDirectoryMove is not null)
+                    {
+                        throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Metadata, directoryProof);
+                    }
                     if (protection.EchoSuppressionId is Guid suppressionId)
                     {
                         await transaction.EchoSuppressions.RemoveAsync(suppressionId, cancellationToken).ConfigureAwait(false);

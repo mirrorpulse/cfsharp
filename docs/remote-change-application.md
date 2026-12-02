@@ -139,6 +139,13 @@ A content notification at either endpoint of a pending file move retains an unbo
 entry and reconciliation protection. This includes an equal-length write reported only through
 LastWrite. Replay can then settle a protected move as a conflict once it verifies that the
 original file is still at the source.
+The original native binding transfers to a durable `Metadata` conflict when a prepared file
+or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
+binding before it can move the source. For a file, an authorized resolution retains its own
+preparation so an interruption can be retried with the same conflict ID. Explicit dismissal of
+an interrupted file resolution leaves both endpoints protected until full reconciliation.
+If a `Metadata` move conflict has no original evidence, `KeepRemote` leaves
+it unresolved. Reconcile the current namespace before dismissing such a conflict.
 
 Mismatched policy, store/root, or corrupted preparation is rejected with `InvalidDataException`
 before normalizing progress. A changed batch fingerprint is rejected with `ArgumentException`.

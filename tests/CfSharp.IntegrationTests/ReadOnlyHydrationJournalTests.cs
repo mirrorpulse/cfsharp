@@ -165,6 +165,163 @@ public sealed partial class CloudContentConfirmationTests
             (retained.OperationId, retained.Sequence, retained.RelativePath, retained.ItemId));
     }
 
+    [Trait("Category", "AccessJournal")]
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    public async Task KeepRemoteAfterPreparedMoveConflictRejectsReplacementSource(bool directory, bool legacy, bool dismiss)
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path,
+            directory ? "directory-move-prepared" : "file-move-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        CancellationToken token = deadline.Token;
+        string original = directory ? PreparedDirectoryMoveSource : fixture.File.RelativePath;
+        string target = directory ? PreparedDirectoryMoveTarget : "remote.bin";
+        string sourcePath = Path.Combine(fixture.Root, original);
+        string targetPath = Path.Combine(fixture.Root, target);
+        string relocated = Path.Combine(fixture.Root, "relocated");
+        string keptReplacement = Path.Combine(fixture.Root, "replacement-kept");
+        CloudItemKind kind = directory ? CloudItemKind.Directory : CloudItemKind.File;
+        CloudItem SourceItem() => directory ? fixture.System.GetDirectory(original) : fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "move-conflict-source", "revision-1");
+        CloudPlaceholderSpec spec = directory
+            ? CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build()
+            : CloudFilePlaceholderSpec.CreateBuilder(original, identity, 0).WithInSyncState(true).Build();
+        (await fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding originalBinding = Assert.IsType<CloudLocalFileBinding>((await SourceItem().InspectAsync(token)).LocalBinding);
+        LocalChangeSourceEvent delayedSize = await CaptureRemovedFileSizeObservationAsync(fixture.Root, target, token);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2", kind,
+            target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision, previousRelativePath: original);
+        CloudRemoteChangeBatch batch = new("move-conflict-source", new byte[] { 7 }, [change], new byte[] { 8 });
+        Guid conflictId;
+        CloudOperationJournalEntry observation;
+        ControlledMetadataSource source = new();
+        await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
+        {
+            await feed.StartAsync(token);
+            factory!.Armed = true;
+            Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask();
+            try
+            {
+                await factory.OutcomePaused.Task.WaitAsync(token);
+                await source.EmitAsync(delayedSize);
+                observation = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
+            }
+            finally { factory.ResumeOutcome.TrySetResult(); }
+            CloudRemoteApplyResult conflicted = await apply;
+            Assert.Equal(CloudRemoteConflictReason.Metadata, Assert.Single(conflicted.Entries).Conflict!.Reason);
+            Assert.Equal(new byte[] { 8 }, conflicted.SafeCursor.ToArray());
+            conflictId = Assert.Single(conflicted.ConflictIds);
+            await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        }
+
+        if (directory) { Directory.Move(sourcePath, relocated); }
+        else { File.Move(sourcePath, relocated); }
+        CloudPlaceholderNativeBatchResult copy = CloudPlaceholderPlatform.CreatePlaceholders(fixture.Root, [spec], stopOnFirstFailure: true);
+        Assert.Equal(0, copy.HResult);
+        Assert.Equal(0, Assert.Single(copy.Entries).HResult);
+        CloudItemSnapshot replacement = await SourceItem().InspectAsync(token);
+        Assert.NotEqual(originalBinding, replacement.LocalBinding);
+        Assert.Equal(identity.Encode(), replacement.PlaceholderIdentity.ToArray());
+        await fixture.RestartAsync();
+
+        CloudRemoteConflictResolution keepRemote = new(CloudRemoteConflictDecision.KeepRemote);
+        string conflictEvidence = directory ? RemoteMoveIntent.DirectoryConflictName(conflictId) : RemoteMoveIntent.FileConflictName(conflictId);
+        if (legacy)
+        {
+            await using (ICloudStateTransaction write = await factory!.Store!.BeginTransactionAsync(token))
+            {
+                await write.Checkpoints.RemoveAsync(conflictEvidence, token);
+                await write.CommitAsync(token);
+            }
+
+            CloudRemoteApplyEntryResult unresolved = await fixture.System.ResolveRemoteConflictAsync(conflictId, keepRemote, token);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, unresolved.Status);
+            Assert.False(Path.Exists(targetPath));
+            Assert.Equal(replacement.LocalBinding, (await SourceItem().InspectAsync(token)).LocalBinding);
+            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+            return;
+        }
+
+        Exception? refusal = await Record.ExceptionAsync(async () => await fixture.System.ResolveRemoteConflictAsync(conflictId, keepRemote, token));
+        Assert.False(Path.Exists(targetPath), "KeepRemote moved a replacement at the original source.");
+        Assert.NotNull(refusal);
+        Assert.Equal(replacement.LocalBinding, (await SourceItem().InspectAsync(token)).LocalBinding);
+        Assert.True(Path.Exists(relocated));
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(conflictEvidence, token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMoveIntent.FileResolutionName(conflictId), token));
+            Assert.NotNull(await read.Operations.GetAsync(observation.OperationId, token));
+        }
+
+        if (directory)
+        {
+            Directory.Move(sourcePath, keptReplacement);
+            Directory.Move(relocated, sourcePath);
+        }
+        else
+        {
+            File.Move(sourcePath, keptReplacement);
+            File.Move(relocated, sourcePath);
+            await using FileStream writer = new(sourcePath, FileMode.Open, FileAccess.Write, FileShare.Read);
+            await writer.WriteAsync(new byte[] { 42 }, token);
+        }
+
+        if (!directory)
+        {
+            await using (ICloudStateTransaction write = await factory.Store!.BeginTransactionAsync(token))
+            {
+                // A later content observation can refresh the official timestamp while
+                // leaving the original owner and its acknowledged revision unchanged.
+                CloudItemState owner = Assert.IsType<CloudItemState>(await write.Items.GetByItemIdAsync(identity.ItemId, token));
+                await write.Items.UpsertAsync(new(owner.ItemId, owner.RemoteId, owner.RelativePath, owner.Kind,
+                    owner.RemoteRevision, owner.LocalFileId, owner.IsTombstone, owner.UpdatedAt.AddSeconds(1)), token);
+                await write.CommitAsync(token);
+            }
+            factory.FailFileMoveConflictRemoval = conflictId;
+            IOException interrupted = await Assert.ThrowsAsync<IOException>(() =>
+                fixture.System.ResolveRemoteConflictAsync(conflictId, keepRemote, token).AsTask());
+            Assert.Equal("Injected file move conflict outcome failure.", interrupted.Message);
+            Assert.Equal(originalBinding, (await fixture.System.GetFile(target).InspectAsync(token)).LocalBinding);
+            await fixture.RestartAsync();
+        }
+
+        if (dismiss)
+        {
+            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+            await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+            {
+                Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
+                Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(target), token));
+            }
+            await using CloudLocalChangeFeed recovered = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+            await recovered.StartAsync(token);
+            Assert.True((await recovered.BeginScanAsync(token)).RequiresFullRescan);
+            await recovered.AcknowledgeFullRescanAsync(recovered.BeginFullRescan(), token);
+            Assert.False((await recovered.BeginScanAsync(token)).RequiresFullRescan);
+        }
+        else
+        {
+            CloudRemoteApplyEntryResult resolved = await fixture.System.ResolveRemoteConflictAsync(conflictId, keepRemote, token);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Applied, resolved.Status);
+        }
+        CloudItem moved = directory ? fixture.System.GetDirectory(target) : fixture.System.GetFile(target);
+        Assert.Equal(originalBinding, (await moved.InspectAsync(token)).LocalBinding);
+        if (!directory) { Assert.Equal(new byte[] { 42 }, await File.ReadAllBytesAsync(targetPath, token)); }
+        Assert.True(Path.Exists(keptReplacement));
+        await using ICloudStateTransaction verify = await factory.Store!.BeginTransactionAsync(token);
+        Assert.Null(await verify.Conflicts.GetAsync(conflictId, token));
+        Assert.Null(await verify.Checkpoints.GetAsync(conflictEvidence, token));
+        Assert.Null(await verify.Checkpoints.GetAsync(RemoteMoveIntent.FileResolutionName(conflictId), token));
+        Assert.NotNull(await verify.Operations.GetAsync(observation.OperationId, token));
+    }
+
     private sealed class KeepRemoteMoveResolver : ICloudRemoteConflictResolver
     {
         public ValueTask<CloudRemoteConflictResolution> ResolveAsync(CloudRemoteConflict conflict, CancellationToken cancellationToken) =>

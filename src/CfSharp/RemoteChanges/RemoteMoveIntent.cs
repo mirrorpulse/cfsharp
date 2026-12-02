@@ -21,6 +21,11 @@ internal sealed record RemoteMoveIntent(
     internal static string DirectoryConflictName(Guid conflictId) =>
         $"cfsharp/remote-directory-move/conflicts/v1/{conflictId:N}";
 
+    internal static string FileConflictName(Guid conflictId) =>
+        $"cfsharp/remote-move/conflicts/v1/{conflictId:N}";
+
+    internal static string FileResolutionName(Guid conflictId) => $"{Prefix}conflict/{conflictId:N}";
+
     private static string EntryKey(string batchId, int index) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(batchId))) + "/" +
         index.ToString(System.Globalization.CultureInfo.InvariantCulture);

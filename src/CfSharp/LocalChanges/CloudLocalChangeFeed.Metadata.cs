@@ -29,7 +29,7 @@ public sealed partial class CloudLocalChangeFeed
             .Where(intent => intent.ItemId != itemId && intent.Covers(path))).ToArray();
     }
 
-    private static async ValueTask RetainMetadataObservationProtectionAsync(ICloudStateTransaction transaction,
+    internal static async ValueTask RetainMetadataObservationProtectionAsync(ICloudStateTransaction transaction,
         string path, CloudItemState? pathOwner, Guid? originalItemId, DateTimeOffset observedAt, CancellationToken cancellationToken)
     {
         // Unbound rows cannot protect an occupant through the journal's item lookup.
