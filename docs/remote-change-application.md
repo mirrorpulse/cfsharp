@@ -129,7 +129,7 @@ Replay authenticates the preparation **before** applying ordinary stale-revision
 | Durable/native boundary | Replay behavior |
 | --- | --- |
 | Preparation committed, original object still at source | Revalidate original conditions and issue the original rename. |
-| Local observation requires reconciliation before a protected rename | Keep the object at the source and record a `Metadata` conflict. Retire the preparation when the conflict and batch progress commit. |
+| Local observation requires reconciliation and the original object is still at the source | Keep the object and its local journal, even if the local write changed its length, write time, or in-sync state. Retire the preparation when the `Metadata` conflict and batch progress commit. |
 | Original object at exact target, item projection not committed | Verify original binding, identity, metadata, ancestry, and local journal; commit path/revision together without another rename. |
 | Item projection committed, original batch outcome missing | Revalidate the same object and projected state; commit the missing original outcome without another rename. |
 | Outcome committed, reply lost | Read the original committed prefix and return `AlreadyApplied`. |

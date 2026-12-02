@@ -122,17 +122,27 @@ public sealed partial class CloudFileSystem
         bool requireInSync = intent.RequireInSync && intent.ProjectedAtTicks is null;
         using SafeFileHandle? sourceHandle = TryOpenRemoteNamespaceObject(source);
         using SafeFileHandle? targetHandle = TryOpenRemoteNamespaceObject(target);
-        RemoteNamespaceObject? atSource = sourceHandle is null ? null : ObserveRemoteNamespaceObject(sourceHandle, false, requireInSync, intent.RequireInSync);
-        RemoteNamespaceObject? atTarget = targetHandle is null ? null : ObserveRemoteNamespaceObject(targetHandle, false, requireInSync, intent.RequireInSync);
+        // Establish which namespace object is present before requiring unchanged content.
+        // A durable local observation can settle a still-unmoved, now-dirty source as a conflict.
+        RemoteNamespaceObject? atSource = sourceHandle is null ? null :
+            ObserveRemoteNamespaceObject(sourceHandle, false, requireInSync: false, preserveContent: false);
+        RemoteNamespaceObject? atTarget = targetHandle is null ? null :
+            ObserveRemoteNamespaceObject(targetHandle, false, requireInSync: false, preserveContent: false);
         bool moved = atTarget is not null && SameRemoteNamespaceObject(intent.Object, atTarget) &&
             atTarget.RelativePath == intent.TargetRelativePath;
-        bool notMoved = atSource is not null && SameRemoteNamespaceObject(intent.Object, atSource) &&
+        bool notMoved = atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
             atSource.RelativePath == intent.Object.RelativePath;
         bool samePath = CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, intent.TargetRelativePath);
         if ((!moved && !notMoved) || (!samePath && moved && atSource is not null) ||
             (!samePath && notMoved && atTarget is not null) || (intent.ProjectedAtTicks.HasValue && !moved))
         {
             throw RemoteMoveUnresolved(intent, "native observation");
+        }
+
+        if (moved)
+        {
+            RequireSameRemoteNamespaceObject(intent.Object,
+                ObserveRemoteNamespaceObject(targetHandle!, false, requireInSync, intent.RequireInSync));
         }
 
         if (intent.ProjectedUsn is long usn && WindowsFileUsn.Read(target, expectedDirectory: false) != usn)
@@ -161,25 +171,36 @@ public sealed partial class CloudFileSystem
                 change.RemoteRevision, intent.Original.LocalFileId, false, new DateTimeOffset(ticks, TimeSpan.Zero))
             : intent.Original;
         CloudItemState? occupant = await transaction.Items.GetByRelativePathAsync(change.RelativePath, cancellationToken).ConfigureAwait(false);
-        if (!SameRemoteItemState(current, expected) || (occupant is not null && occupant.ItemId != expected.ItemId) ||
-            !RemoteNamespaceEvidence.FingerprintOperations(await ReadValidatedRemoteLocalOperationsAsync(transaction, expected.ItemId, int.MaxValue,
-                cancellationToken).ConfigureAwait(false)).AsSpan().SequenceEqual(intent.LocalOperationsFingerprint))
+        if (!SameRemoteItemState(current, expected) || (occupant is not null && occupant.ItemId != expected.ItemId))
         {
             throw RemoteMoveUnresolved(intent, "durable projection validation");
         }
 
+        if (!moved && intent.RequireInSync && await HasPendingMoveObservationAsync(transaction, expected,
+                change.RelativePath, cancellationToken).ConfigureAwait(false))
+        {
+            using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
+            RemoteNamespaceObject retainedSource = ObserveRemoteNamespaceObject(guard, false, requireInSync: false, preserveContent: false);
+            if (!SameRemoteNamespaceBinding(intent.Object, retainedSource) || retainedSource.RelativePath != intent.Object.RelativePath)
+            {
+                throw RemoteMoveUnresolved(intent, "unmoved source validation");
+            }
+            // Commit the conflict and retire this unmoved preparation together. Inline
+            // resolution cannot prepare a second move while the first is still pending.
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, expected, CloudRemoteConflictReason.Metadata)) with
+            {
+                DeferConflictResolution = true,
+            };
+        }
+
+        if (!RemoteNamespaceEvidence.FingerprintOperations(await ReadValidatedRemoteLocalOperationsAsync(transaction,
+                expected.ItemId, int.MaxValue, cancellationToken).ConfigureAwait(false)).AsSpan().SequenceEqual(intent.LocalOperationsFingerprint))
+        {
+            throw RemoteMoveUnresolved(intent, "local operations validation");
+        }
+
         if (!moved)
         {
-            if (intent.RequireInSync && await HasPendingMoveObservationAsync(transaction, expected,
-                    change.RelativePath, cancellationToken).ConfigureAwait(false))
-            {
-                // Commit the conflict and retire this unmoved preparation together. Inline
-                // resolution cannot prepare a second move while the first is still pending.
-                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, expected, CloudRemoteConflictReason.Metadata)) with
-                {
-                    DeferConflictResolution = true,
-                };
-            }
             cancellationToken.ThrowIfCancellationRequested();
             using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
             RequireSameRemoteNamespaceObject(intent.Object, ObserveRemoteNamespaceObject(rename, false, intent.RequireInSync, intent.RequireInSync));
@@ -346,9 +367,12 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private static bool SameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current) =>
+    private static bool SameRemoteNamespaceBinding(RemoteNamespaceObject expected, RemoteNamespaceObject current) =>
         expected.Binding == current.Binding && expected.Identity.AsSpan().SequenceEqual(current.Identity) &&
-        expected.CreationTime == current.CreationTime && expected.LastWriteTime == current.LastWriteTime && expected.Length == current.Length;
+        expected.CreationTime == current.CreationTime;
+
+    private static bool SameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current) =>
+        SameRemoteNamespaceBinding(expected, current) && expected.LastWriteTime == current.LastWriteTime && expected.Length == current.Length;
 
     private static void RequireSameRemoteNamespaceObject(RemoteNamespaceObject expected, RemoteNamespaceObject current)
     {
