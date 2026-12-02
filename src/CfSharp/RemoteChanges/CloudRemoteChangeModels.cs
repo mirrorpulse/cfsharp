@@ -52,6 +52,13 @@ public enum CloudRemoteConflictReason
 
     /// <summary>An uncertain metadata write was explicitly closed after full reconciliation without certifying native success.</summary>
     RemoteMetadataReconciliationRequired = 8,
+
+    /// <summary>The original directory move exceeds the supported recovery evidence capacity or the filesystem cannot supply the evidence.</summary>
+    /// <remarks>
+    /// The remote directory move performed no native rename. Reconcile the managed namespace
+    /// and dismiss the conflict before issuing a new remote change that can be prepared.
+    /// </remarks>
+    DirectoryMoveRecoveryUnavailable = 9,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>

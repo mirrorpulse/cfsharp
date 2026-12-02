@@ -501,6 +501,12 @@ When the original directory is still at its exact source and has lost in-sync st
 protected move records a `Move` conflict and advances the batch, including when the feed
 is stopped. The conflict retains the original proof. An explicit `KeepRemote` uses it to
 verify the original directory before moving it.
+If the directory preparation exceeds its encoding limits or the filesystem cannot provide
+recovery evidence, the batch records a `DirectoryMoveRecoveryUnavailable` conflict and
+continues. `KeepRemote` leaves this conflict unresolved. Reconcile the current native and
+durable namespace, then use `DismissRemoteConflictAsync`. If a remote move is still needed,
+issue a new batch once the operation can be prepared. The manifest limit is 64 MiB, and
+individual paths also have a bounded UTF-8 representation.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.

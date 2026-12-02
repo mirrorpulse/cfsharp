@@ -133,10 +133,19 @@ public sealed partial class CloudFileSystem
             throw new InvalidOperationException("The native directory changed during preparation.");
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
+        try
         {
-            throw new InvalidOperationException("The native directory changed after preparation committed; capture a new proof.");
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
+            {
+                throw new InvalidOperationException("The native directory changed after preparation committed; capture a new proof.");
+            }
+        }
+        catch (CloudDirectoryEvidenceUnavailableException exception) when (remoteMove is not null)
+        {
+            // The preparation may already be durable. Keep the batch at this entry so
+            // replay can authenticate it rather than recording a preparation conflict.
+            throw new IOException("Replay the original remote move after the directory preparation commit was attempted.", exception);
         }
 
         return proof;

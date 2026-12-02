@@ -225,8 +225,12 @@ public sealed partial class CloudFileSystem
                 directoryProof = await PrepareDirectoryMoveCoreAsync(managedDirectory, (CloudDirectory)movedItem,
                     operation, cancellationToken, remoteDirectoryMove).ConfigureAwait(false);
             }
-            catch (CloudDirectoryEvidenceUnavailableException) when (remoteDirectoryMove is null)
+            catch (CloudDirectoryEvidenceUnavailableException)
             {
+                if (remoteDirectoryMove is not null)
+                {
+                    throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable);
+                }
                 // Additive recovery evidence cannot remove ordinary native move availability
                 // on storage without complete IDs or beyond the bounded preparation capacity.
             }

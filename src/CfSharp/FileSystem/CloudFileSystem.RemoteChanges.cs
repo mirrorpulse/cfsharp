@@ -280,6 +280,7 @@ public sealed partial class CloudFileSystem
     /// outcome cannot be verified, reconcile the root before dismissing the conflict.
     /// Calls serialize on this file-system instance; no ownership of caller resources changes.
     /// Delete and metadata reconciliation conflicts remain Conflict for every decision.
+    /// Directory moves with unavailable recovery evidence also remain Conflict.
     /// Explicit dismissal closes these records after application reconciliation.
     /// </remarks>
     /// <exception cref="KeyNotFoundException">The conflict no longer exists.</exception>
@@ -326,9 +327,10 @@ public sealed partial class CloudFileSystem
         (CloudRemoteConflict conflict, CloudConflictState durableState) =
             await ReadRemoteConflictAsync(conflictId, cancellationToken).ConfigureAwait(false);
         if (conflict.Reason is CloudRemoteConflictReason.LocalDeleteReconciliationRequired or
-            CloudRemoteConflictReason.RemoteMetadataReconciliationRequired)
+            CloudRemoteConflictReason.RemoteMetadataReconciliationRequired or
+            CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable)
         {
-            // Delayed conflict resolution cannot re-execute an uncertain native operation.
+            // These conflicts require application reconciliation before new native work.
             return new(conflict.Change.ChangeId, CloudRemoteApplyEntryStatus.Conflict, conflict);
         }
         if (resolution.Decision is CloudRemoteConflictDecision.Defer or
@@ -1990,7 +1992,7 @@ public sealed partial class CloudFileSystem
         reason switch
         {
             CloudRemoteConflictReason.Content => CloudStateConflictKind.Content,
-            CloudRemoteConflictReason.Move => CloudStateConflictKind.Move,
+            CloudRemoteConflictReason.Move or CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable => CloudStateConflictKind.Move,
             CloudRemoteConflictReason.Delete or CloudRemoteConflictReason.LocalDeleteReconciliationRequired => CloudStateConflictKind.Delete,
             _ => CloudStateConflictKind.Metadata,
         };
