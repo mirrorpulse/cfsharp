@@ -127,7 +127,7 @@ public sealed partial class CloudDirectoryMoveTests
         await using (ICloudStateTransaction read = await root.Store.BeginTransactionAsync())
         {
             CloudStateCheckpoint retained = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(preparationName));
-            Assert.Equal(binding, CloudDirectoryMoveProof.Decode(retained.Value.Span).ExpectedBinding);
+            Assert.Equal(binding, RemoteDirectoryMoveIntent.Decode(retained.Value.Span).Proof.ExpectedBinding);
         }
 
         await root.RestartAsync();

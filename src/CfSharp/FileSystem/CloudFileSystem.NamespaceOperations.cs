@@ -361,7 +361,7 @@ public sealed partial class CloudFileSystem
         WindowsFileMetadata.Rename(handle, destination);
     }
 
-    private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, string? PreparationName)
+    private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, RemoteChangeRequest? Request, bool ForceApply = false)
     {
         internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
     }

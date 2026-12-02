@@ -157,3 +157,37 @@ internal sealed record RemoteMoveIntent(
     private static string ReadText(BinaryReader reader) => CloudDirectoryEvidenceCodec.ReadText(reader);
 
 }
+
+internal sealed record RemoteDirectoryMoveIntent(CloudDirectoryMoveProof Proof, bool PreserveContent, bool ForceApply)
+{
+    private const byte Version = 1;
+    private const int HeaderLength = 3;
+
+    internal byte[] Encode()
+    {
+        byte[] proof = Proof.Encode();
+        byte[] value = new byte[HeaderLength + proof.Length];
+        value[0] = Version;
+        value[1] = PreserveContent ? (byte)1 : (byte)0;
+        value[2] = ForceApply ? (byte)1 : (byte)0;
+        proof.CopyTo(value.AsSpan(HeaderLength));
+        return value;
+    }
+
+    internal static RemoteDirectoryMoveIntent Decode(ReadOnlySpan<byte> value)
+    {
+        if (value.IsEmpty || value[0] != Version)
+        {
+            // An earlier preparation or a conflict holds only the canonical directory proof.
+            // Bare batch proofs establish no authorization to bypass local preservation.
+            return new(CloudDirectoryMoveProof.Decode(value), PreserveContent: true, ForceApply: false);
+        }
+
+        if (value.Length <= HeaderLength || value[1] > 1 || value[2] > 1)
+        {
+            throw new InvalidDataException("The remote directory move preparation policy is malformed.");
+        }
+
+        return new(CloudDirectoryMoveProof.Decode(value[HeaderLength..]), value[1] == 1, value[2] == 1);
+    }
+}

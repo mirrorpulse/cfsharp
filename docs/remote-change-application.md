@@ -504,8 +504,10 @@ ID leave it unresolved. Reconcile the observed paths before issuing a fresh move
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
-Directory preparation retains the original proof for the batch entry. Replay uses that proof
-across restarts, even if another preparation for the same path pair was made in the meantime.
+Directory preparation retains the original proof, preservation option, and any inline `KeepRemote`
+authorization for that batch entry. Replay rejects a changed preservation option before moving
+the directory or advancing the cursor. A legacy preparation containing only a proof supports
+protected replay. A newer preparation for the same path pair leaves the original batch proof intact.
 A distinct directory with the same cloud identity cannot satisfy the original native binding.
 When the original directory is still at its exact source and has lost in-sync status, a
 protected move records a `Move` conflict and advances the batch, including when the feed
