@@ -322,10 +322,13 @@ public sealed partial class CloudContentConfirmationTests
         Assert.NotNull(await verify.Operations.GetAsync(observation.OperationId, token));
     }
 
-    private sealed class KeepRemoteMoveResolver : ICloudRemoteConflictResolver
+    private sealed class KeepRemoteMoveResolver(Action<CloudRemoteConflict>? beforeDecision = null) : ICloudRemoteConflictResolver
     {
-        public ValueTask<CloudRemoteConflictResolution> ResolveAsync(CloudRemoteConflict conflict, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(new CloudRemoteConflictResolution(CloudRemoteConflictDecision.KeepRemote));
+        public ValueTask<CloudRemoteConflictResolution> ResolveAsync(CloudRemoteConflict conflict, CancellationToken cancellationToken)
+        {
+            beforeDecision?.Invoke(conflict);
+            return ValueTask.FromResult(new CloudRemoteConflictResolution(CloudRemoteConflictDecision.KeepRemote));
+        }
     }
 
     [Trait("Category", "AccessJournal")]
@@ -792,11 +795,14 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(CloudRemoteChangeKind.FileUpsert, CloudItemKind.File)]
-    [InlineData(CloudRemoteChangeKind.DirectoryUpsert, CloudItemKind.Directory)]
-    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.File)]
-    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.Directory)]
-    public async Task UnboundSizeObservationProtectsTargetBeforeRemotePreparation(CloudRemoteChangeKind kind, CloudItemKind itemKind)
+    [InlineData(CloudRemoteChangeKind.FileUpsert, CloudItemKind.File, false)]
+    [InlineData(CloudRemoteChangeKind.DirectoryUpsert, CloudItemKind.Directory, false)]
+    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.File, false)]
+    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.Directory, false)]
+    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.File, true)]
+    [InlineData(CloudRemoteChangeKind.Move, CloudItemKind.Directory, true)]
+    public async Task UnboundSizeObservationProtectsTargetBeforeRemotePreparation(CloudRemoteChangeKind kind, CloudItemKind itemKind,
+        bool replaceDuringResolution)
     {
         AccessJournalFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
@@ -809,9 +815,10 @@ public sealed partial class CloudContentConfirmationTests
         bool directory = itemKind == CloudItemKind.Directory;
         CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "size-before-remote", "revision-1");
         CloudLocalFileBinding? originalBinding = null;
+        CloudPlaceholderSpec? spec = null;
         if (move)
         {
-            CloudPlaceholderSpec spec = directory
+            spec = directory
                 ? CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build()
                 : CloudFilePlaceholderSpec.CreateBuilder(original, identity, 0).WithInSyncState(true).Build();
             (await fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token)).ThrowIfAnyFailed();
@@ -839,8 +846,25 @@ public sealed partial class CloudContentConfirmationTests
             length: kind == CloudRemoteChangeKind.FileUpsert ? 0 : null,
             metadata: move ? null : directory ? CloudPlaceholderMetadata.CreateDirectoryBuilder().Build() :
                 CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        const string relocated = "relocated-source";
+        string relocatedPath = Path.Combine(fixture.Root, relocated);
+        bool resolverCalled = false;
+        CloudRemoteApplyOptions options = CloudRemoteApplyOptions.Default with
+        {
+            ConflictResolver = replaceDuringResolution ? new KeepRemoteMoveResolver(conflict =>
+            {
+                Assert.Equal(CloudRemoteConflictReason.Metadata, conflict.Reason);
+                string sourcePath = Path.Combine(fixture.Root, original);
+                if (directory) { Directory.Move(sourcePath, relocatedPath); }
+                else { File.Move(sourcePath, relocatedPath); }
+                CloudPlaceholderNativeBatchResult replacement = CloudPlaceholderPlatform.CreatePlaceholders(fixture.Root, [spec!], stopOnFirstFailure: true);
+                Assert.Equal(0, replacement.HResult);
+                Assert.Equal(0, Assert.Single(replacement.Entries).HResult);
+                resolverCalled = true;
+            }) : null,
+        };
         CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(
-            new("size-before-remote", new byte[] { 7 }, [change], new byte[] { 8 }), cancellationToken: token);
+            new("size-before-remote", new byte[] { 7 }, [change], new byte[] { 8 }), options, token);
         Assert.False(Path.Exists(targetPath));
         CloudRemoteApplyEntryResult blocked = Assert.Single(result.Entries);
         Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
@@ -852,8 +876,23 @@ public sealed partial class CloudContentConfirmationTests
         {
             CloudItem sourceItem = directory ? fixture.System.GetDirectory(original) : fixture.File;
             CloudItemSnapshot retained = await sourceItem.InspectAsync(token);
-            Assert.Equal(originalBinding, retained.LocalBinding);
             Assert.Equal(identity.Encode(), retained.PlaceholderIdentity.ToArray());
+            if (replaceDuringResolution)
+            {
+                Assert.True(resolverCalled);
+                Assert.NotNull(retained.LocalBinding);
+                Assert.NotEqual(originalBinding, retained.LocalBinding);
+                CloudItem originalItem = directory ? fixture.System.GetDirectory(relocated) : fixture.System.GetFile(relocated);
+                Assert.Equal(originalBinding, (await originalItem.InspectAsync(token)).LocalBinding);
+                CloudRemoteApplyEntryResult unresolved = await fixture.System.ResolveRemoteConflictAsync(conflictId,
+                    new(CloudRemoteConflictDecision.KeepRemote), token);
+                Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, unresolved.Status);
+                Assert.False(Path.Exists(targetPath));
+            }
+            else
+            {
+                Assert.Equal(originalBinding, retained.LocalBinding);
+            }
         }
         await using (ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token))
         {

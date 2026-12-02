@@ -626,6 +626,13 @@ public sealed partial class CloudFileSystem
             return outcome;
         }
 
+        // Prepared move conflicts already defer to resolution by conflict ID. A metadata
+        // conflict before preparation has no original native binding to authorize a retry.
+        if (change.Kind == CloudRemoteChangeKind.Move && outcome.Conflict.Reason == CloudRemoteConflictReason.Metadata)
+        {
+            return outcome;
+        }
+
         CloudRemoteChange retry = resolution.Decision is CloudRemoteConflictDecision.KeepBoth
             ? CreateConflictCopyChange(change, resolution.KeepBothRelativePath!)
             : CreateForceApplyChange(change);

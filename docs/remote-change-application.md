@@ -498,6 +498,9 @@ still reports in sync.
 After directory preparation, the first native move rechecks protection under the same lock the
 feed uses to publish observations. A pending observation leaves the directory at the source and
 records a `Metadata` conflict.
+If a pending observation blocks a file or directory move before preparation, the `Metadata`
+conflict has no original native binding. Both an inline `KeepRemote` and resolution by conflict
+ID leave it unresolved. Reconcile the observed paths before issuing a fresh move.
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
