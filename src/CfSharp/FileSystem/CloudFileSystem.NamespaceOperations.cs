@@ -1,3 +1,9 @@
+using System.ComponentModel;
+
+using CfSharp.Native;
+
+using Microsoft.Win32.SafeHandles;
+
 namespace CfSharp;
 
 public sealed partial class CloudFileSystem
@@ -8,7 +14,8 @@ public sealed partial class CloudFileSystem
         string name,
         CloudMoveOptions options,
         CancellationToken cancellationToken) =>
-        (await MoveCoreAsync(item, destination, name, options, remoteProtection: null, cancellationToken).ConfigureAwait(false))!;
+        (await MoveCoreAsync(item, destination, name, options, remoteProtection: null, remoteDirectorySource: null,
+            cancellationToken).ConfigureAwait(false))!;
 
     private async ValueTask<CloudItemMoveResult?> MoveCoreAsync(
         CloudItem item,
@@ -16,6 +23,7 @@ public sealed partial class CloudFileSystem
         string name,
         CloudMoveOptions options,
         (CloudItemState Source, Guid? EchoSuppressionId)? remoteProtection,
+        CloudItemSnapshot? remoteDirectorySource,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -247,10 +255,19 @@ public sealed partial class CloudFileSystem
                 {
                     File.Move(item.FullPath, movedItem.FullPath, options.ReplaceExisting);
                 }
+                else if (remoteDirectorySource is not null)
+                {
+                    RenameRemoteDirectory(nativeSourcePath, movedItem.FullPath, remoteDirectorySource, directoryProof, cancellationToken);
+                }
                 else
                 {
                     Directory.Move(nativeSourcePath, movedItem.FullPath);
                 }
+            }
+            catch (Win32Exception exception)
+            {
+                throw CloudFilesException.FromHResult("CloudItem.Move", item.FullPath,
+                    unchecked((int)(0x80070000u | (uint)exception.NativeErrorCode)));
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
@@ -302,6 +319,27 @@ public sealed partial class CloudFileSystem
             movedItem,
             snapshot,
             statePlan.SourceEntries.Count);
+    }
+
+    private void RenameRemoteDirectory(string source, string destination, CloudItemSnapshot original,
+        CloudDirectoryMoveProof? proof, CancellationToken cancellationToken)
+    {
+        CloudLocalFileBinding binding = original.LocalBinding ??
+            throw new IOException("The native binding of the original remote move directory is unavailable.");
+        // Bind the final checks and rename to the same directory object. Opening the source
+        // again by name after validation could move a replacement into the remote target.
+        using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
+        nint handle = rename.DangerousGetHandle();
+        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath);
+        if (actual.Binding != binding || !actual.Identity.AsSpan().SequenceEqual(original.PlaceholderIdentity.Span) ||
+            !string.Equals(actual.ActualPath, source, StringComparison.OrdinalIgnoreCase) ||
+            (proof is not null && (!CloudDirectoryNativeValidation.MatchesProof(actual, proof) ||
+                Path.GetRelativePath(SyncRootPath, actual.ActualPath) != proof.SourceRelativePath)))
+        {
+            throw new IOException("The remote move directory no longer matches the original native source.");
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        WindowsFileMetadata.Rename(handle, destination);
     }
 
     private static bool HasManagedDirectoryRoot(LocalCloudItemInspection native,

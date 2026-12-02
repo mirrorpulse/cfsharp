@@ -970,6 +970,12 @@ public sealed partial class CloudFileSystem
                 localState,
                 CloudRemoteConflictReason.Move));
         }
+        bool directoryMove = change.ItemKind == CloudItemKind.Directory;
+        if (directoryMove && (!CloudPlaceholderIdentity.TryDecode(snapshot.PlaceholderIdentity.Span, out CloudPlaceholderIdentity? identity) ||
+            identity.ItemId != localState.ItemId || identity.RemoteId != localState.RemoteId))
+        {
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Move));
+        }
 
         string destinationParentPath = Path.GetDirectoryName(change.RelativePath) ?? string.Empty;
         CloudDirectory destination = GetDirectory(destinationParentPath);
@@ -1009,7 +1015,8 @@ public sealed partial class CloudFileSystem
         try
         {
             CloudItemMoveResult? moved = await MoveCoreAsync(source, destination, destinationName, CloudMoveOptions.Default,
-                options.PreserveUnsynchronizedLocalContent ? (localState, suppressionId) : null, cancellationToken).ConfigureAwait(false);
+                options.PreserveUnsynchronizedLocalContent ? (localState, suppressionId) : null,
+                directoryMove ? snapshot : null, cancellationToken).ConfigureAwait(false);
             if (moved is null)
             {
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));

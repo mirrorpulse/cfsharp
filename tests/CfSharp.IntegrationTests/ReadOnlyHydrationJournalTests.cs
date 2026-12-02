@@ -243,6 +243,83 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task PreparedRemoteDirectoryMoveDoesNotRenameReplacementSource()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "directory-move-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string original = PreparedDirectoryMoveSource;
+        const string target = PreparedDirectoryMoveTarget;
+        const string relocated = "locally-relocated";
+        string sourcePath = Path.Combine(fixture.Root, original);
+        string targetPath = Path.Combine(fixture.Root, target);
+        string relocatedPath = Path.Combine(fixture.Root, relocated);
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "directory-move-source", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>(
+            (await fixture.System.GetDirectory(original).InspectAsync(token)).LocalBinding);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.Directory, target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            previousRelativePath: original);
+        CloudRemoteChangeBatch batch = new("directory-move-replacement", new byte[] { 7 }, [change], new byte[] { 8 });
+        factory!.Armed = true;
+        Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask();
+        const string marker = "local-marker.txt";
+        const string contents = "replacement directory content";
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            factory.PauseNextTransaction();
+            factory.ResumeOutcome.TrySetResult();
+            await factory.TransactionPaused.Task.WaitAsync(token);
+            // The preparation has closed its source handle and the final state check is pending.
+            Directory.Move(sourcePath, relocatedPath);
+            Directory.CreateDirectory(sourcePath);
+            await File.WriteAllTextAsync(Path.Combine(sourcePath, marker), contents, token);
+        }
+        finally
+        {
+            factory.ResumeOutcome.TrySetResult();
+            factory.ResumeTransaction.TrySetResult();
+        }
+
+        CloudRemoteApplyResult failed = await apply;
+        Assert.False(Path.Exists(targetPath));
+        Assert.Equal(contents, await File.ReadAllTextAsync(Path.Combine(sourcePath, marker), token));
+        Assert.Equal(CloudRemoteApplyEntryStatus.Failed, Assert.Single(failed.Entries).Status);
+        Assert.True(failed.RequiresRetry);
+        Assert.Equal(new byte[] { 7 }, failed.SafeCursor.ToArray());
+        Assert.Empty(failed.ConflictIds);
+        CloudItemSnapshot retained = await fixture.System.GetDirectory(relocated).InspectAsync(token);
+        Assert.Equal(binding, retained.LocalBinding);
+        Assert.Equal(identity.Encode(), retained.PlaceholderIdentity.ToArray());
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Empty(await read.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow, token));
+            Assert.Null(await read.Items.GetByRelativePathAsync(target, token));
+            CloudItemState owner = Assert.IsType<CloudItemState>(await read.Items.GetByItemIdAsync(identity.ItemId, token));
+            Assert.Equal((original, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
+        }
+
+        string replacementPath = Path.Combine(fixture.Root, "replacement-kept");
+        Directory.Move(sourcePath, replacementPath);
+        Directory.Move(relocatedPath, sourcePath);
+        CloudDirectory restored = fixture.System.GetDirectory(original);
+        Assert.Equal(binding, (await restored.InspectAsync(token)).LocalBinding);
+        // Restore the original sync state after the two external renames.
+        await restored.SetInSyncAsync(true, cancellationToken: token);
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(replay.Entries).Status);
+        Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
+        Assert.Equal(binding, (await fixture.System.GetDirectory(target).InspectAsync(token)).LocalBinding);
+        Assert.Equal(contents, await File.ReadAllTextAsync(Path.Combine(replacementPath, marker), token));
+    }
+
+    [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(CloudRemoteChangeKind.FileUpsert, CloudItemKind.File)]
     [InlineData(CloudRemoteChangeKind.DirectoryUpsert, CloudItemKind.Directory)]
