@@ -359,11 +359,14 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task PreparedRemoteFileMoveReplayRecordsConflictAfterLocalContentGrowth(bool caseOnly)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PreparedRemoteFileMoveReplayRecordsConflictAfterLocalWrite(bool caseOnly, bool sameLength)
     {
         byte[] bytes = "original bytes"u8.ToArray();
+        byte[] edited = sameLength ? "modified bytes"u8.ToArray() : [.. bytes, (byte)42];
         MetadataFaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "file-move-prepared"),
             hydrationContent: bytes);
@@ -384,7 +387,7 @@ public sealed partial class CloudContentConfirmationTests
         CloudRemoteChangeBatch batch = new("file-move-written", new byte[] { 7 }, [change], new byte[] { 8 });
 
         ControlledMetadataSource source = new();
-        CloudOperationJournalEntry observation;
+        IReadOnlyList<CloudOperationJournalEntry> observations;
         await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
         {
             await feed.StartAsync(token);
@@ -394,10 +397,21 @@ public sealed partial class CloudContentConfirmationTests
             try
             {
                 await factory.OutcomePaused.Task.WaitAsync(token);
-                await source.EmitAsync(await CaptureContentGrowthAsync(fixture.Root, original, file.FullPath, 42, token));
-                observation = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
-                Assert.Equal(CloudStateOperationKind.ContentUpdate, observation.Kind);
-                Assert.Null(observation.ItemId);
+                LocalChangeSourceEvent notification = sameLength
+                    ? await CaptureNativeModificationAsync(fixture.Root, original, async () =>
+                    {
+                        await using FileStream writer = new(file.FullPath, FileMode.Open, FileAccess.Write, FileShare.Read);
+                        await writer.WriteAsync(edited, token);
+                    }, token)
+                    : await CaptureContentGrowthAsync(fixture.Root, original, file.FullPath, 42, token);
+                Assert.Equal(sameLength ? LocalChangeSourceAction.Modified : LocalChangeSourceAction.SizeModified, notification.Action);
+                await source.EmitAsync(notification);
+                await WaitForMetadataRescanMarkerAsync(factory.Store!, token);
+                await using ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token);
+                Assert.Empty(await read.Checkpoints.ListAsync(RemoteMetadataIntent.FileTimeObservationName(original), token));
+                Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
+                Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationItemName(identity.ItemId), token));
+                observations = await read.Operations.ListAsync(10, token);
             }
             finally
             {
@@ -419,7 +433,10 @@ public sealed partial class CloudContentConfirmationTests
         CloudItemSnapshot retained = await fixture.File.InspectAsync(token);
         Assert.Equal(binding, retained.LocalBinding);
         Assert.Equal(identity.Encode(), retained.PlaceholderIdentity.ToArray());
-        Assert.Equal([.. bytes, (byte)42], await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        Assert.Equal(edited, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        CloudOperationJournalEntry observation = Assert.Single(observations);
+        Assert.Equal(CloudStateOperationKind.ContentUpdate, observation.Kind);
+        Assert.Null(observation.ItemId);
         await using (ICloudStateTransaction transaction = await factory.Store!.BeginTransactionAsync(token))
         {
             Assert.NotNull(await transaction.Conflicts.GetAsync(Assert.Single(replay.ConflictIds), token));

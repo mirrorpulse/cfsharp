@@ -135,6 +135,11 @@ Replay authenticates the preparation **before** applying ordinary stale-revision
 | Outcome committed, reply lost | Read the original committed prefix and return `AlreadyApplied`. |
 | Object, ancestry, state, or local work changed | Return `Failed` with `Error`, `RequiresRetry=true`, and the unchanged safe prefix. Retain evidence for reconciliation; do not manufacture a stale conflict. |
 
+A content notification at either endpoint of a pending file move retains an unbound journal
+entry and reconciliation protection. This includes an equal-length write reported only through
+LastWrite. Replay can then settle a protected move as a conflict once it verifies that the
+original file is still at the source.
+
 Mismatched policy, store/root, or corrupted preparation is rejected with `InvalidDataException`
 before normalizing progress. A changed batch fingerprint is rejected with `ArgumentException`.
 

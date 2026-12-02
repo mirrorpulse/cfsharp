@@ -1092,12 +1092,15 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             // Do not assign or relocate a local identity while native remote work is pending. Retain
             // the observation durably and require reconciliation after remote replay; its
             // origin cannot be proved solely from a path, timestamp, or notification kind.
-            bool directoryObservation = !uncertainFileContent && (uncertainDirectory ?? (securityObservation is { } security
+            // An equal-length write can arrive only as a LastWrite notification. Retain
+            // the same protection as for Size while a file move is prepared.
+            bool unboundContent = uncertainFileContent || (pendingMove && kind == CloudLocalChangeKind.ContentUpdate);
+            bool directoryObservation = !unboundContent && (uncertainDirectory ?? (securityObservation is { } security
                     ? security.SecurityIdentity?.IsDirectory ?? current?.Kind == CloudItemKind.Directory
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
             Guid? originalItemId = null;
-            if (uncertainFileContent)
+            if (unboundContent)
             {
                 originalItemId = await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken, CloudStateOperationKind.ContentUpdate).ConfigureAwait(false);
@@ -1107,7 +1110,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken).ConfigureAwait(false);
             }
-            if (uncertainFileContent || ambiguousDirectoryGeneration)
+            if (unboundContent || ambiguousDirectoryGeneration)
             {
                 await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
                     observedAt, cancellationToken).ConfigureAwait(false);
