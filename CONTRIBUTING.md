@@ -123,6 +123,12 @@ Offline placeholder reference tests also run in the Content partition and under 
 non-administrator account on both architectures. Their observer runs in a separate process after
 the provider has disposed, uses its own SQLite database, and restores placeholder compatibility mode.
 
+Installed consumer qualification allocates an expandable image on the runner's `D:` drive and
+mounts it as a separate NTFS volume. The workflow enables a USN journal on that volume and uses
+it for the temporary directory and test sync roots. The installed Host retains its packaged
+private data location. The workflow collects evidence from the workspace and then dismounts
+and deletes the image, including after a failed test.
+
 The local full-suite command above still runs every ordinary test. To reproduce CI after building:
 
 ```powershell
