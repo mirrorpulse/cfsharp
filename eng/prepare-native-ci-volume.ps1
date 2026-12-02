@@ -59,5 +59,5 @@ if ($LASTEXITCODE -ne 0) { throw 'The isolated NTFS test volume has no usable US
 
 $temp = Join-Path $root 'temp'
 [void][IO.Directory]::CreateDirectory($temp)
-@("CFSHARP_NATIVE_TEST_ROOT=$root", "TEMP=$temp", "TMP=$temp") >> $env:GITHUB_ENV
+@("CFSHARP_NATIVE_TEST_ROOT=$root", "CFSHARP_NATIVE_TEST_TEMP=$temp") >> $env:GITHUB_ENV
 Write-Output "Native fixtures use $root (NTFS). The image is stored on D:."

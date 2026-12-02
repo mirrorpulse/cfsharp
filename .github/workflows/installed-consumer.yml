@@ -72,6 +72,8 @@ jobs:
         env:
           GITHUB_SHA: 12fadb56299e8c10ce3b141e2149ef7601c86807
         run: |
+          $env:TEMP = $env:CFSHARP_NATIVE_TEST_TEMP
+          $env:TMP = $env:CFSHARP_NATIVE_TEST_TEMP
           $env:MIRRORPULSE_SYNC_ROOT = Join-Path $env:CFSHARP_NATIVE_TEST_ROOT 'installed-sync'
           ./library/eng/verify-installed-consumer.ps1 -ConsumerRoot ./consumer
 
