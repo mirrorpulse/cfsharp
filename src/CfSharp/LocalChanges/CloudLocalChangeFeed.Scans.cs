@@ -202,19 +202,25 @@ public sealed partial class CloudLocalChangeFeed
     private async ValueTask<bool> RequiresScanReconciliationAsync(ICloudStateTransaction transaction,
         CancellationToken cancellationToken) =>
         (await ReadCheckpointAsync(transaction, cancellationToken).ConfigureAwait(false)).RequiresFullRescan ||
-        await RequiresCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
+        await RequiresNamespaceReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
         await RequiresMetadataReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
 
-    private static async ValueTask<bool> RequiresCreationReconciliationAsync(ICloudStateTransaction transaction,
+    private static async ValueTask<bool> RequiresNamespaceReconciliationAsync(ICloudStateTransaction transaction,
         CancellationToken cancellationToken) =>
         (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.ObservationsPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
         (await transaction.Checkpoints.ListAsync(NamespaceObservationsPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
+        await HasPendingRemoteNamespaceRecoveryAsync(transaction, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<bool> HasPendingRemoteNamespaceRecoveryAsync(ICloudStateTransaction transaction,
+        CancellationToken cancellationToken) =>
+        (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken)
+            .ConfigureAwait(false)).Count != 0 ||
         (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
-        (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken)
+        (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
-        (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken)
+        (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0;
 }

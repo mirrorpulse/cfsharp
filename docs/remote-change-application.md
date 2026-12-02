@@ -185,7 +185,8 @@ feed observations at either pending path are durably retained and require a full
 first native rename, a protected move checks the source item and both paths within the rename transaction.
 If new protection was recorded after preparation, the resulting `Metadata` conflict is available for
 explicit resolution after publication. Replay first, reconcile the root, then acknowledge the rescan.
-Acknowledgement cannot discard a pending move. Existing journal rows are never acknowledged by
+An unfinished file or directory move requires reconciliation in the feed and prevents rescan
+acknowledgement until replay settles the entry. Existing journal rows are never acknowledged by
 recovery. A changed journal or dirty object leaves the operation unresolved. An explicit force policy
 may retain its original pending
 operations while moving, but recovery rejects later operations. This fix conservatively refuses

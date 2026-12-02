@@ -193,7 +193,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken)
                 .ConfigureAwait(false);
-            bool recovery = await RequiresCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
+            bool recovery = await RequiresNamespaceReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
                 await RequiresMetadataReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<CloudOperationJournalEntry> operations = await transaction.Operations
                 .ListAsync(_options.BatchSize, cancellationToken).ConfigureAwait(false);
@@ -402,11 +402,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         {
             throw new InvalidOperationException("Capture a boundary with BeginFullRescan before reconciling pending remote metadata.");
         }
-        IReadOnlyList<CloudStateCheckpoint> creations = await transaction.Checkpoints
-            .ListAsync(RemoteCreationIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        if (creations.Count != 0 ||
-            (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false)).Count != 0 ||
-            (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false)).Count != 0)
+        if (await HasPendingRemoteNamespaceRecoveryAsync(transaction, cancellationToken).ConfigureAwait(false))
         {
             throw new InvalidOperationException("Replay pending remote creations, moves and deletions before acknowledging reconciliation.");
         }

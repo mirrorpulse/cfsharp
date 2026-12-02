@@ -12,11 +12,11 @@ internal sealed record RemoteMoveIntent(
     long? ProjectedAtTicks, bool RequireInSync, byte[] LocalOperationsFingerprint, long? ProjectedUsn)
 {
     internal const string Prefix = "cfsharp/remote-move/v1/";
+    internal const string DirectoryPrefix = "cfsharp/remote-directory-move/v1/";
 
     internal static string Name(string batchId, int index) => Prefix + EntryKey(batchId, index);
 
-    internal static string DirectoryName(string batchId, int index) =>
-        "cfsharp/remote-directory-move/v1/" + EntryKey(batchId, index);
+    internal static string DirectoryName(string batchId, int index) => DirectoryPrefix + EntryKey(batchId, index);
 
     internal static string DirectoryConflictName(Guid conflictId) =>
         $"cfsharp/remote-directory-move/conflicts/v1/{conflictId:N}";
