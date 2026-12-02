@@ -497,6 +497,10 @@ and path, the entry remains retryable at the previous safe cursor.
 Directory preparation retains the original proof for the batch entry. Replay uses that proof
 across restarts, even if another preparation for the same path pair was made in the meantime.
 A distinct directory with the same cloud identity cannot satisfy the original native binding.
+When the original directory is still at its exact source and has lost in-sync status, a
+protected move records a `Move` conflict and advances the batch, including when the feed
+is stopped. The conflict retains the original proof. An explicit `KeepRemote` uses it to
+verify the original directory before moving it.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.

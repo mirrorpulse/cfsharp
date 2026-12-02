@@ -339,11 +339,15 @@ public sealed partial class CloudFileSystem
         // again by name after validation could move a replacement into the remote target.
         using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
         nint handle = rename.DangerousGetHandle();
-        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath, requireInSync);
+        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath);
         if (!CloudDirectoryNativeValidation.MatchesProof(actual, proof) ||
             Path.GetRelativePath(SyncRootPath, actual.ActualPath) != proof.SourceRelativePath)
         {
             throw new IOException("The remote move directory no longer matches the original native source.");
+        }
+        if (requireInSync && !actual.InSync)
+        {
+            throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Move, proof);
         }
         cancellationToken.ThrowIfCancellationRequested();
         WindowsFileMetadata.Rename(handle, destination);
@@ -352,6 +356,12 @@ public sealed partial class CloudFileSystem
     private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, string? PreparationName)
     {
         internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
+    }
+
+    private sealed class RemoteDirectoryMoveConflictException(CloudRemoteConflictReason reason, CloudDirectoryMoveProof? proof = null) : Exception
+    {
+        internal CloudRemoteConflictReason Reason { get; } = reason;
+        internal CloudDirectoryMoveProof? Proof { get; } = proof;
     }
 
     private static bool HasManagedDirectoryRoot(LocalCloudItemInspection native,

@@ -244,7 +244,7 @@ internal static class CloudDirectoryMoveEvidence
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    internal static DirectoryNativeObservation Capture(nint handle, string syncRootPath, bool requireInSync = false)
+    internal static DirectoryNativeObservation Capture(nint handle, string syncRootPath)
     {
         NativeFileMetadata metadata;
         try
@@ -260,11 +260,6 @@ internal static class CloudDirectoryMoveEvidence
         {
             throw new InvalidOperationException($"Directory recovery requires a live managed placeholder directory (directory={metadata.Directory}, deletePending={metadata.DeletePending}, state={metadata.PlaceholderState}).");
         }
-        if (requireInSync && !metadata.InSync)
-        {
-            throw new IOException("The prepared remote move source is no longer in sync.");
-        }
-
         _ = CloudPlaceholderIdentity.Decode(metadata.PlaceholderIdentity);
         CloudLocalFileBinding binding;
         try
@@ -276,7 +271,7 @@ internal static class CloudDirectoryMoveEvidence
             throw new CloudDirectoryEvidenceUnavailableException("Storage cannot supply a complete directory binding.", exception);
         }
 
-        return new DirectoryNativeObservation(binding, metadata.PlaceholderIdentity, WindowsFileMetadata.ReadFinalPath(handle));
+        return new DirectoryNativeObservation(binding, metadata.PlaceholderIdentity, WindowsFileMetadata.ReadFinalPath(handle), metadata.InSync);
     }
 
     internal static async ValueTask PrepareAsync(ICloudStateTransaction transaction, CloudDirectoryMoveProof proof,
@@ -342,7 +337,7 @@ internal sealed record CloudDirectoryMember(Guid ItemId, CloudItemKind Kind, str
 internal sealed class CloudDirectoryEvidenceUnavailableException(string message, Exception? innerException = null)
     : NotSupportedException(message, innerException);
 
-internal sealed record DirectoryNativeObservation(CloudLocalFileBinding Binding, byte[] Identity, string ActualPath)
+internal sealed record DirectoryNativeObservation(CloudLocalFileBinding Binding, byte[] Identity, string ActualPath, bool InSync)
 {
     internal bool Matches(DirectoryNativeObservation other) => Binding == other.Binding &&
         Identity.AsSpan().SequenceEqual(other.Identity) && string.Equals(ActualPath, other.ActualPath, StringComparison.Ordinal);

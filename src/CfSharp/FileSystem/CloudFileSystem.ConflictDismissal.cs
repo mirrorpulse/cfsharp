@@ -66,6 +66,10 @@ public sealed partial class CloudFileSystem
             {
                 await DismissRemoteMetadataEvidenceAsync(transaction.Checkpoints, conflictId, cancellationToken).ConfigureAwait(false);
             }
+            if (remote.Change is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory })
+            {
+                await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+            }
             await transaction.Checkpoints.UpsertAsync(
                 new CloudStateCheckpoint(receiptName, new byte[] { 1 }, DateTimeOffset.UtcNow), cancellationToken)
                 .ConfigureAwait(false);
