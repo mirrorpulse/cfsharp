@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/CfSharp.Storage.Sqlite/**'
       - '.github/workflows/installed-consumer.yml'
+      - 'eng/prepare-native-ci-volume.ps1'
       - 'eng/*installed-consumer.ps1'
       - 'eng/verify-unpackaged-consumer.ps1'
       - 'eng/loader-trace/**'
@@ -61,14 +62,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Pinned adapter SDK restore failed.' }
           dotnet restore MirrorPulse.sln --locked-mode
           if ($LASTEXITCODE -ne 0) { throw 'Locked consumer restore failed.' }
-          pwsh ./eng/prepare-native-ci-volume.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Disposable native volume preparation failed.' }
+
+      - name: Mount an isolated native test volume
+        shell: pwsh
+        run: ./library/eng/prepare-native-ci-volume.ps1
 
       - name: Verify installed alias Host and Shell with external loader tracing
         shell: pwsh
         env:
           GITHUB_SHA: 12fadb56299e8c10ce3b141e2149ef7601c86807
-        run: ./library/eng/verify-installed-consumer.ps1 -ConsumerRoot ./consumer
+        run: |
+          $env:MIRRORPULSE_SYNC_ROOT = Join-Path $env:CFSHARP_NATIVE_TEST_ROOT 'installed-sync'
+          ./library/eng/verify-installed-consumer.ps1 -ConsumerRoot ./consumer
 
       - name: Preserve qualification evidence
         if: always()
@@ -80,3 +85,8 @@ jobs:
             library/artifacts/installed-consumer/inputs.json
             library/artifacts/installed-consumer/loader.json
           if-no-files-found: error
+
+      - name: Dismount the native test volume
+        if: always()
+        shell: pwsh
+        run: ./library/eng/prepare-native-ci-volume.ps1 -Cleanup

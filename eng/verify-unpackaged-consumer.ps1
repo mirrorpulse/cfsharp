@@ -40,8 +40,9 @@ $inputs = @(foreach ($name in @('CfSharp', 'CfSharp.Native', 'CfSharp.Storage.Sq
     Copy-Item -LiteralPath $assembly -Destination (Join-Path $hostDirectory ($name + '.dll')) -Force
     [ordered]@{ name = $name; version = $version; sha256 = (Get-FileHash -LiteralPath $assembly).Hash }
 })
-$dataRoot = Join-Path $output 'data'
-$syncRoot = Join-Path $output 'sync'
+$fixtureRoot = Join-Path $env:CFSHARP_NATIVE_TEST_ROOT 'unpackaged'
+$dataRoot = Join-Path $fixtureRoot 'data'
+$syncRoot = Join-Path $fixtureRoot 'sync'
 $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $hostDirectory 'MirrorPulse.Host.exe'))
 $start.UseShellExecute = $false
 $start.CreateNoWindow = $true

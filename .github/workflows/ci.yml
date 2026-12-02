@@ -260,6 +260,10 @@ jobs:
       - name: Build integration tests
         run: dotnet build tests/CfSharp.IntegrationTests/CfSharp.IntegrationTests.csproj --configuration Release --no-restore --disable-build-servers -m:1
 
+      - name: Mount an isolated native test volume
+        shell: pwsh
+        run: ./eng/prepare-native-ci-volume.ps1
+
       - name: Test complete native partition
         shell: pwsh
         run: ./eng/test-integration-partition.ps1 -Partition '${{ matrix.partition }}' -CollectCoverage:('${{ matrix.architecture }}' -eq 'x64')
@@ -303,6 +307,11 @@ jobs:
             artifacts/integration-plan.json
             artifacts/ordinary-user-*/**
           if-no-files-found: error
+
+      - name: Dismount the native test volume
+        if: always()
+        shell: pwsh
+        run: ./eng/prepare-native-ci-volume.ps1 -Cleanup
 
   native-abi-x64:
     runs-on: windows-2022
@@ -386,6 +395,10 @@ jobs:
       - name: Restore
         run: dotnet restore CfSharp.sln
 
+      - name: Mount an isolated native test volume
+        shell: pwsh
+        run: ./eng/prepare-native-ci-volume.ps1
+
       - name: Run bounded soak
         shell: pwsh
         run: ./eng/run-soak.ps1 -DurationMinutes ([int]'${{ inputs.duration_minutes }}')
@@ -400,3 +413,8 @@ jobs:
             artifacts/soak/*.trx
             artifacts/soak/*.log
           if-no-files-found: error
+
+      - name: Dismount the native test volume
+        if: always()
+        shell: pwsh
+        run: ./eng/prepare-native-ci-volume.ps1 -Cleanup

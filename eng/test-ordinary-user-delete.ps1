@@ -22,7 +22,8 @@ if ($env:RUNNER_ARCH -notin @('X64', 'ARM64')) {
 $repository = Split-Path -Parent $PSScriptRoot
 $id = [Guid]::NewGuid().ToString('N')
 $userName = 'CfSharp-' + $id.Substring(0, 8)
-$executionRoot = Join-Path $env:PUBLIC "CfSharpOrdinaryTests/$id"
+if (!$env:CFSHARP_NATIVE_TEST_ROOT) { throw 'Fresh-user tests require the isolated native test volume.' }
+$executionRoot = Join-Path $env:CFSHARP_NATIVE_TEST_ROOT "ordinary-user/$id"
 $suiteName = $Suite.ToLowerInvariant()
 $filter = if ($Suite -eq 'Delete') { 'FullyQualifiedName~OriginalDeleteRecoversItsOwnReceiptsAcrossOfficialStoreReopen' }
     elseif ($Suite -eq 'AccessJournal') {
@@ -120,10 +121,13 @@ if (-not [IO.Path]::IsPathFullyQualified($profilePath)) { throw 'The new user pr
 $env:USERPROFILE = $profilePath
 $env:LOCALAPPDATA = Join-Path $profilePath 'AppData/Local'
 $env:APPDATA = Join-Path $profilePath 'AppData/Roaming'
-$temporary = Join-Path $env:LOCALAPPDATA 'Temp'
+$temporary = Join-Path $PSScriptRoot 'temp'
 New-Item -ItemType Directory -Path $temporary -Force | Out-Null
 $env:TEMP = $temporary
 $env:TMP = $temporary
+if ([IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -ine $temporary) {
+    throw 'The fresh ordinary user did not select the provisioned test fixture directory.'
+}
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:CFSHARP_EXPECTED_TEST_SID = $ExpectedSid
 $env:CFSHARP_EXPECTED_TEST_ARCHITECTURE = $ExpectedArchitecture
@@ -212,6 +216,6 @@ finally {
     }
     if ($null -ne $account) { Remove-LocalUser -SID $account.SID }
     if ($null -ne $password) { $password.Dispose() }
-    # The disposable runner reclaims the unloaded profile and public execution copy. Retaining
-    # those paths on failure also avoids hiding original native/SQLite evidence during diagnosis.
+    # The runner reclaims the unloaded profile. Keep the execution copy on the disposable
+    # volume until the workflow has collected the original native and SQLite evidence.
 }
