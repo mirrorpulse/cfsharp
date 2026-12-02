@@ -13,7 +13,12 @@ internal sealed record RemoteMoveIntent(
 {
     internal const string Prefix = "cfsharp/remote-move/v1/";
 
-    internal static string Name(string batchId, int index) => Prefix +
+    internal static string Name(string batchId, int index) => Prefix + EntryKey(batchId, index);
+
+    internal static string DirectoryName(string batchId, int index) =>
+        "cfsharp/remote-directory-move/v1/" + EntryKey(batchId, index);
+
+    private static string EntryKey(string batchId, int index) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(batchId))) + "/" +
         index.ToString(System.Globalization.CultureInfo.InvariantCulture);
 

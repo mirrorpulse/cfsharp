@@ -1755,6 +1755,8 @@ public sealed partial class CloudContentConfirmationTests
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
                         "directory-move-prepared" => await Checkpoints.GetAsync(
                             CloudDirectoryMoveEvidence.IntentName(PreparedDirectoryMoveSource, PreparedDirectoryMoveTarget), cancellationToken) is not null,
+                        "directory-move-outcome-before" =>
+                            (await RemoteBatches.GetAsync(DirectoryMoveOutcomeBatchId, cancellationToken))?.AppliedEntryCount == 1,
                         "remote-creation-prepared" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteCreationIntent.Decode(checkpoint.Value).CreatedObject is null),
                         "size-publication-committed" => (await Operations.ListAsync(2, cancellationToken))
@@ -1809,7 +1811,8 @@ public sealed partial class CloudContentConfirmationTests
                     conflict.Cancellation.Cancel();
                     cancellationToken.ThrowIfCancellationRequested();
                 }
-                if (owner._boundary is not ("outcome-before" or "passthrough-confirmation-before" or "projection-before" or "native-completion-before"))
+                if (owner._boundary is not ("outcome-before" or "passthrough-confirmation-before" or "projection-before" or
+                    "native-completion-before" or "directory-move-outcome-before"))
                 { await inner.CommitAsync(cancellationToken); }
                 if (staged is not null)
                 { owner.Staged.TrySetResult(Guid.ParseExact(staged.Name[CloudLocalChangeFeed.SecurityValidationPrefix.Length..], "N")); }

@@ -70,9 +70,9 @@ public sealed partial class CloudFileSystem
     /// An entry that encounters a local journal association awaiting identity validation
     /// fails with a retryable outcome and retains the prior safe cursor.
     /// Cancellation after native success finishes item projection without cancellation and may
-    /// leave outcome publication for replay. This protocol covers file moves submitted through
-    /// this method; it cannot authenticate historical file moves without original evidence or
-    /// settle a directory move's missing remote-batch outcome. Use one active file-system owner
+    /// leave outcome publication for replay. Directory move preparation also binds the original
+    /// native directory to its batch entry. Replay reuses that proof across restarts and verifies
+    /// the original object before resuming the move. Use one active file-system owner
     /// per root/store; calls on that owner serialize and disposal drains admitted work.
     /// </remarks>
     public async ValueTask<CloudRemoteApplyResult> ApplyRemoteChangesAsync(
@@ -897,6 +897,32 @@ public sealed partial class CloudFileSystem
         CancellationToken cancellationToken)
     {
         CloudItemState? localState = context.LocalState;
+        bool directoryMove = change.ItemKind == CloudItemKind.Directory;
+        string? directoryPreparationName = request is not null && directoryMove
+            ? RemoteMoveIntent.DirectoryName(request.Batch.BatchId, request.EntryIndex) : null;
+        if (directoryPreparationName is not null)
+        {
+            CloudDirectoryMoveProof? retained = await ReadRemoteDirectoryMoveProofAsync(directoryPreparationName, change,
+                cancellationToken).ConfigureAwait(false);
+            if (retained is not null)
+            {
+                if (localState is null || localState.IsTombstone || localState.Kind != CloudItemKind.Directory ||
+                    localState.ItemId != retained.RootItemId || localState.RemoteId != change.RemoteId ||
+                    (!CloudDirectoryStateProjection.SamePath(localState.RelativePath, retained.SourceRelativePath) &&
+                     !CloudDirectoryStateProjection.SamePath(localState.RelativePath, retained.DestinationRelativePath)))
+                {
+                    throw new IOException("The remote directory move no longer has its original durable owner.");
+                }
+                if (change.PreviousRemoteRevision is { } previous && localState.RemoteRevision != previous &&
+                    (localState.RemoteRevision != change.RemoteRevision ||
+                     !CloudDirectoryStateProjection.SamePath(localState.RelativePath, retained.DestinationRelativePath)))
+                {
+                    throw new IOException("The durable revision changed while the remote directory move was pending.");
+                }
+                return await MoveTrackedRemoteItemAsync(change, localState, options, new(retained),
+                    new(null, directoryPreparationName), cancellationToken).ConfigureAwait(false);
+            }
+        }
         if (localState is null)
         {
             return RemoteEntryOutcome.ConflictResult(CreateConflict(
@@ -970,16 +996,13 @@ public sealed partial class CloudFileSystem
                 localState,
                 CloudRemoteConflictReason.Move));
         }
-        bool directoryMove = change.ItemKind == CloudItemKind.Directory;
         if (directoryMove && (!CloudPlaceholderIdentity.TryDecode(snapshot.PlaceholderIdentity.Span, out CloudPlaceholderIdentity? identity) ||
-            identity.ItemId != localState.ItemId || identity.RemoteId != localState.RemoteId))
+            identity.ItemId != localState.ItemId || identity.RemoteId != localState.RemoteId ||
+            (change.ItemId.HasValue && change.ItemId != localState.ItemId)))
         {
             return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Move));
         }
 
-        string destinationParentPath = Path.GetDirectoryName(change.RelativePath) ?? string.Empty;
-        CloudDirectory destination = GetDirectory(destinationParentPath);
-        string destinationName = Path.GetFileName(change.RelativePath);
         if (request is not null && change.ItemKind == CloudItemKind.File)
         {
             RemoteMoveIntent? intent = await PrepareRemoteFileMoveAsync(change, localState, options, request,
@@ -1000,23 +1023,36 @@ public sealed partial class CloudFileSystem
             }
         }
 
+        return await MoveTrackedRemoteItemAsync(change, localState, options, CloudMoveOptions.Default,
+            directoryMove ? new(snapshot, directoryPreparationName) : null, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<RemoteEntryOutcome> MoveTrackedRemoteItemAsync(CloudRemoteChange change, CloudItemState localState,
+        CloudRemoteApplyOptions options, CloudMoveOptions moveOptions, RemoteDirectoryMove? directoryMove,
+        CancellationToken cancellationToken)
+    {
+        CloudItem source = CreateItemReference(change.PreviousRelativePath!, change.ItemKind);
+        CloudDirectory destination = GetDirectory(Path.GetDirectoryName(change.RelativePath) ?? string.Empty);
+        string destinationName = Path.GetFileName(change.RelativePath);
         Guid? suppressionId = null;
         if (options.SuppressLocalEcho)
         {
-            suppressionId = await RegisterRemoteEchoSuppressionAsync(
-                    change,
-                    localState.ItemId,
-                    CloudStateOperationKind.Move,
-                    options,
-                    cancellationToken)
-                .ConfigureAwait(false);
+            if (directoryMove is not null && moveOptions.DirectoryMoveProof is not null)
+            {
+                // Replay can complete an already-issued rename without another native notification.
+                directoryMove = directoryMove with { RegisterEchoBeforeRename = RegisterMoveEchoAsync };
+            }
+            else
+            {
+                await RegisterMoveEchoAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
 
         try
         {
-            CloudItemMoveResult? moved = await MoveCoreAsync(source, destination, destinationName, CloudMoveOptions.Default,
+            CloudItemMoveResult? moved = await MoveCoreAsync(source, destination, destinationName, moveOptions,
                 options.PreserveUnsynchronizedLocalContent ? (localState, suppressionId) : null,
-                directoryMove ? snapshot : null, cancellationToken).ConfigureAwait(false);
+                directoryMove, cancellationToken).ConfigureAwait(false);
             if (moved is null)
             {
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Metadata));
@@ -1041,6 +1077,12 @@ public sealed partial class CloudFileSystem
                 cancellationToken)
             .ConfigureAwait(false);
         return RemoteEntryOutcome.AppliedResult;
+
+        async ValueTask RegisterMoveEchoAsync(CancellationToken token)
+        {
+            suppressionId = await RegisterRemoteEchoSuppressionAsync(change, localState.ItemId,
+                CloudStateOperationKind.Move, options, token).ConfigureAwait(false);
+        }
     }
 
     private async ValueTask<RemoteEntryContext> ReadRemoteEntryContextAsync(
@@ -1707,6 +1749,11 @@ public sealed partial class CloudFileSystem
             .ConfigureAwait(false);
         await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.Name(batch.BatchId, appliedEntryCount - 1), cancellationToken)
             .ConfigureAwait(false);
+        if (change is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory })
+        {
+            await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryName(batch.BatchId, appliedEntryCount - 1),
+                cancellationToken).ConfigureAwait(false);
+        }
         await transaction.Checkpoints.RemoveAsync(RemoteDeleteIntent.Name(batch.BatchId, appliedEntryCount - 1), cancellationToken)
             .ConfigureAwait(false);
         creation?.Validate();

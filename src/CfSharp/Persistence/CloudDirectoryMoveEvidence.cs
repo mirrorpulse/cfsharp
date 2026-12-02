@@ -244,7 +244,7 @@ internal static class CloudDirectoryMoveEvidence
     }
 
     [SupportedOSPlatform("windows10.0.16299")]
-    internal static DirectoryNativeObservation Capture(nint handle, string syncRootPath)
+    internal static DirectoryNativeObservation Capture(nint handle, string syncRootPath, bool requireInSync = false)
     {
         NativeFileMetadata metadata;
         try
@@ -259,6 +259,10 @@ internal static class CloudDirectoryMoveEvidence
             !metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder))
         {
             throw new InvalidOperationException($"Directory recovery requires a live managed placeholder directory (directory={metadata.Directory}, deletePending={metadata.DeletePending}, state={metadata.PlaceholderState}).");
+        }
+        if (requireInSync && !metadata.InSync)
+        {
+            throw new IOException("The prepared remote move source is no longer in sync.");
         }
 
         _ = CloudPlaceholderIdentity.Decode(metadata.PlaceholderIdentity);

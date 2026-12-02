@@ -489,6 +489,9 @@ records a `Metadata` conflict.
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
+Directory preparation retains the original proof for the batch entry. Replay uses that proof
+across restarts, even if another preparation for the same path pair was made in the meantime.
+A distinct directory with the same cloud identity cannot satisfy the original native binding.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.

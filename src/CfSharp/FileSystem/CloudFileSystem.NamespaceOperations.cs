@@ -14,7 +14,7 @@ public sealed partial class CloudFileSystem
         string name,
         CloudMoveOptions options,
         CancellationToken cancellationToken) =>
-        (await MoveCoreAsync(item, destination, name, options, remoteProtection: null, remoteDirectorySource: null,
+        (await MoveCoreAsync(item, destination, name, options, remoteProtection: null, remoteDirectoryMove: null,
             cancellationToken).ConfigureAwait(false))!;
 
     private async ValueTask<CloudItemMoveResult?> MoveCoreAsync(
@@ -23,7 +23,7 @@ public sealed partial class CloudFileSystem
         string name,
         CloudMoveOptions options,
         (CloudItemState Source, Guid? EchoSuppressionId)? remoteProtection,
-        CloudItemSnapshot? remoteDirectorySource,
+        RemoteDirectoryMove? remoteDirectoryMove,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -105,6 +105,10 @@ public sealed partial class CloudFileSystem
 
         if (item is CloudDirectory directory && (directoryProof is not null || !sourceState.Exists))
         {
+            if (directoryProof is null && remoteDirectoryMove is not null)
+            {
+                throw new FileNotFoundException("The remote directory source disappeared before its move was prepared.", item.FullPath);
+            }
             directoryProof ??= await CloudDirectoryMoveEvidence.ReadIntentAsync(operation.StateStore,
                 item.RelativePath, movedItem.RelativePath, cancellationToken).ConfigureAwait(false);
             if (directoryProof is null)
@@ -213,14 +217,15 @@ public sealed partial class CloudFileSystem
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (item is CloudDirectory managedDirectory && directoryProof is null && HasManagedDirectoryRoot(sourceState, statePlan.SourceEntries, item.RelativePath))
+        if (item is CloudDirectory managedDirectory && directoryProof is null &&
+            (remoteDirectoryMove is not null || HasManagedDirectoryRoot(sourceState, statePlan.SourceEntries, item.RelativePath)))
         {
             try
             {
                 directoryProof = await PrepareDirectoryMoveCoreAsync(managedDirectory, (CloudDirectory)movedItem,
-                    operation, cancellationToken).ConfigureAwait(false);
+                    operation, cancellationToken, remoteDirectoryMove).ConfigureAwait(false);
             }
-            catch (CloudDirectoryEvidenceUnavailableException)
+            catch (CloudDirectoryEvidenceUnavailableException) when (remoteDirectoryMove is null)
             {
                 // Additive recovery evidence cannot remove ordinary native move availability
                 // on storage without complete IDs or beyond the bounded preparation capacity.
@@ -237,7 +242,9 @@ public sealed partial class CloudFileSystem
                 await using ICloudStateTransaction transaction = await operation.StateStore.BeginTransactionAsync(cancellationToken)
                     .ConfigureAwait(false);
                 if (await HasPendingMoveObservationAsync(transaction, protection.Source, movedItem.RelativePath,
-                        cancellationToken).ConfigureAwait(false))
+                        cancellationToken).ConfigureAwait(false) ||
+                    (remoteDirectoryMove is not null && (await ReadValidatedRemoteLocalOperationsAsync(transaction,
+                        protection.Source.ItemId, 1, cancellationToken).ConfigureAwait(false)).Count != 0))
                 {
                     if (protection.EchoSuppressionId is Guid suppressionId)
                     {
@@ -249,15 +256,19 @@ public sealed partial class CloudFileSystem
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (remoteDirectoryMove?.RegisterEchoBeforeRename is { } registerEcho)
+            {
+                await registerEcho(cancellationToken).ConfigureAwait(false);
+            }
             try
             {
                 if (item.Kind is CloudItemKind.File)
                 {
                     File.Move(item.FullPath, movedItem.FullPath, options.ReplaceExisting);
                 }
-                else if (remoteDirectorySource is not null)
+                else if (remoteDirectoryMove is not null)
                 {
-                    RenameRemoteDirectory(nativeSourcePath, movedItem.FullPath, remoteDirectorySource, directoryProof, cancellationToken);
+                    RenameRemoteDirectory(nativeSourcePath, movedItem.FullPath, directoryProof!, remoteProtection.HasValue, cancellationToken);
                 }
                 else
                 {
@@ -321,25 +332,26 @@ public sealed partial class CloudFileSystem
             statePlan.SourceEntries.Count);
     }
 
-    private void RenameRemoteDirectory(string source, string destination, CloudItemSnapshot original,
-        CloudDirectoryMoveProof? proof, CancellationToken cancellationToken)
+    private void RenameRemoteDirectory(string source, string destination, CloudDirectoryMoveProof proof,
+        bool requireInSync, CancellationToken cancellationToken)
     {
-        CloudLocalFileBinding binding = original.LocalBinding ??
-            throw new IOException("The native binding of the original remote move directory is unavailable.");
         // Bind the final checks and rename to the same directory object. Opening the source
         // again by name after validation could move a replacement into the remote target.
         using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
         nint handle = rename.DangerousGetHandle();
-        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath);
-        if (actual.Binding != binding || !actual.Identity.AsSpan().SequenceEqual(original.PlaceholderIdentity.Span) ||
-            !string.Equals(actual.ActualPath, source, StringComparison.OrdinalIgnoreCase) ||
-            (proof is not null && (!CloudDirectoryNativeValidation.MatchesProof(actual, proof) ||
-                Path.GetRelativePath(SyncRootPath, actual.ActualPath) != proof.SourceRelativePath)))
+        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath, requireInSync);
+        if (!CloudDirectoryNativeValidation.MatchesProof(actual, proof) ||
+            Path.GetRelativePath(SyncRootPath, actual.ActualPath) != proof.SourceRelativePath)
         {
             throw new IOException("The remote move directory no longer matches the original native source.");
         }
         cancellationToken.ThrowIfCancellationRequested();
         WindowsFileMetadata.Rename(handle, destination);
+    }
+
+    private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, string? PreparationName)
+    {
+        internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
     }
 
     private static bool HasManagedDirectoryRoot(LocalCloudItemInspection native,

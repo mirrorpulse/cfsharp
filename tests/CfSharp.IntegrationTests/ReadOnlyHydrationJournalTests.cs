@@ -5,6 +5,7 @@ public sealed partial class CloudContentConfirmationTests
     private const string OriginalSizePath = "original.bin";
     private const string PreparedDirectoryMoveSource = "original-directory";
     private const string PreparedDirectoryMoveTarget = "remote-directory";
+    private const string DirectoryMoveOutcomeBatchId = "directory-move-outcome";
 
     [Trait("Category", "AccessJournal")]
     [Fact]
@@ -305,7 +306,39 @@ public sealed partial class CloudContentConfirmationTests
             Assert.Equal((original, identity.RemoteRevision), (owner.RelativePath, owner.RemoteRevision));
         }
 
-        string replacementPath = Path.Combine(fixture.Root, "replacement-kept");
+        string ordinaryReplacement = Path.Combine(fixture.Root, "ordinary-replacement-kept");
+        Directory.Move(sourcePath, ordinaryReplacement);
+        CloudPlaceholderNativeBatchResult copy = CloudPlaceholderPlatform.CreatePlaceholders(fixture.Root,
+            [CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build()], stopOnFirstFailure: true);
+        Assert.Equal(0, copy.HResult);
+        Assert.Equal(0, Assert.Single(copy.Entries).HResult);
+        await File.WriteAllTextAsync(Path.Combine(sourcePath, marker), contents, token);
+        CloudDirectory replacement = fixture.System.GetDirectory(original);
+        await replacement.SetInSyncAsync(true, cancellationToken: token);
+        CloudItemSnapshot replacementSnapshot = await replacement.InspectAsync(token);
+        Assert.NotEqual(binding, replacementSnapshot.LocalBinding);
+        Assert.Equal(identity.Encode(), replacementSnapshot.PlaceholderIdentity.ToArray());
+        Assert.Equal(CloudSynchronizationState.InSync, replacementSnapshot.SynchronizationState);
+        // The public path-pair index can now point at a newer preparation for these same paths.
+        CloudDirectoryMoveProof unrelated = await replacement.PrepareMoveAsync(fixture.System.Root, target, token);
+        Assert.Equal(replacementSnapshot.LocalBinding, unrelated.ExpectedBinding);
+
+        await fixture.RestartAsync();
+        CloudRemoteApplyResult mismatched = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.False(Path.Exists(targetPath), $"Replay moved a replacement with the original cloud identity: {Assert.Single(mismatched.Entries).Status}.");
+        Assert.Equal(CloudRemoteApplyEntryStatus.Failed, Assert.Single(mismatched.Entries).Status);
+        Assert.True(mismatched.RequiresRetry);
+        Assert.Equal(new byte[] { 7 }, mismatched.SafeCursor.ToArray());
+        Assert.Equal(replacementSnapshot.LocalBinding, (await fixture.System.GetDirectory(original).InspectAsync(token)).LocalBinding);
+        Assert.Equal(binding, (await fixture.System.GetDirectory(relocated).InspectAsync(token)).LocalBinding);
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            CloudStateCheckpoint originalPreparation = Assert.IsType<CloudStateCheckpoint>(
+                await read.Checkpoints.GetAsync(RemoteMoveIntent.DirectoryName(batch.BatchId, 0), token));
+            Assert.Equal(binding, CloudDirectoryMoveProof.Decode(originalPreparation.Value.Span).ExpectedBinding);
+        }
+
+        string replacementPath = Path.Combine(fixture.Root, "placeholder-replacement-kept");
         Directory.Move(sourcePath, replacementPath);
         Directory.Move(relocatedPath, sourcePath);
         CloudDirectory restored = fixture.System.GetDirectory(original);
@@ -316,7 +349,12 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(replay.Entries).Status);
         Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
         Assert.Equal(binding, (await fixture.System.GetDirectory(target).InspectAsync(token)).LocalBinding);
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMoveIntent.DirectoryName(batch.BatchId, 0), token));
+        }
         Assert.Equal(contents, await File.ReadAllTextAsync(Path.Combine(replacementPath, marker), token));
+        Assert.Equal(contents, await File.ReadAllTextAsync(Path.Combine(ordinaryReplacement, marker), token));
     }
 
     [Trait("Category", "AccessJournal")]
@@ -397,6 +435,51 @@ public sealed partial class CloudContentConfirmationTests
         CloudLocalChange journal = Assert.Single(page.Changes);
         Assert.Equal((observation.OperationId, observation.Sequence, original, (Guid?)null),
             (journal.OperationId, journal.Sequence, journal.RelativePath, journal.ItemId));
+    }
+
+    [Fact]
+    public async Task PreparedRemoteDirectoryMoveReplaysAfterOutcomeRollback()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "directory-move-outcome-before"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string original = PreparedDirectoryMoveSource;
+        const string target = PreparedDirectoryMoveTarget;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "directory-move-outcome", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>(
+            (await fixture.System.GetDirectory(original).InspectAsync(token)).LocalBinding);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.Directory, target, identity.ItemId, previousRemoteRevision: identity.RemoteRevision,
+            previousRelativePath: original);
+        CloudRemoteChangeBatch batch = new(DirectoryMoveOutcomeBatchId, new byte[] { 7 }, [change], new byte[] { 8 });
+
+        factory!.Armed = true;
+        await Assert.ThrowsAsync<IOException>(() => fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask());
+        Assert.False(Path.Exists(Path.Combine(fixture.Root, original)));
+        Assert.Equal(binding, (await fixture.System.GetDirectory(target).InspectAsync(token)).LocalBinding);
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMoveIntent.DirectoryName(batch.BatchId, 0), token));
+            CloudRemoteBatchState progress = Assert.IsType<CloudRemoteBatchState>(await read.RemoteBatches.GetAsync(batch.BatchId, token));
+            Assert.Equal(0, progress.AppliedEntryCount);
+            Assert.Equal(new byte[] { 7 }, progress.Cursor.ToArray());
+        }
+
+        await fixture.RestartAsync();
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(replay.Entries).Status);
+        Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
+        Assert.False(Path.Exists(Path.Combine(fixture.Root, original)));
+        Assert.Equal(binding, (await fixture.System.GetDirectory(target).InspectAsync(token)).LocalBinding);
+        await using ICloudStateTransaction verify = await factory.Store!.BeginTransactionAsync(token);
+        Assert.Null(await verify.Checkpoints.GetAsync(RemoteMoveIntent.DirectoryName(batch.BatchId, 0), token));
+        Assert.Single(await verify.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow, token));
+        CloudItemState projected = Assert.IsType<CloudItemState>(await verify.Items.GetByItemIdAsync(identity.ItemId, token));
+        Assert.Equal((target, change.RemoteRevision), (projected.RelativePath, projected.RemoteRevision));
     }
 
     [Trait("Category", "AccessJournal")]
