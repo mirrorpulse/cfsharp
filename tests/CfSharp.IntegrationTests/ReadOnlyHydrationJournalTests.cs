@@ -921,6 +921,64 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal((target, change.RemoteRevision), (projected.RelativePath, projected.RemoteRevision));
     }
 
+    [Fact]
+    public async Task PreparedRemoteFileMoveWithObservedOrdinaryTargetSettlesAsConflict()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "file-move-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        const string target = "ordinary-target.bin";
+        string targetPath = Path.Combine(fixture.Root, target);
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "file-move-ordinary-target", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, 0).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(token)).LocalBinding);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.File, target, identity.ItemId, previousRelativePath: file.RelativePath);
+        CloudRemoteChangeBatch batch = new("file-move-ordinary-target", new byte[] { 7 }, [change], new byte[] { 8 });
+        await InterruptPreparedMoveAsync(fixture, factory!, batch, token);
+        await File.WriteAllBytesAsync(targetPath, [11], token);
+        LocalChangeSourceEvent size = await CaptureContentGrowthAsync(fixture.Root, target, targetPath, 42, token);
+        Assert.False(size.SizeChange!.Value.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder));
+
+        await fixture.RestartAsync();
+        CloudRemoteApplyResult unobserved = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.True(unobserved.RequiresRetry);
+        Assert.Equal(new byte[] { 7 }, unobserved.SafeCursor.ToArray());
+        Assert.Empty(unobserved.ConflictIds);
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        await source.EmitAsync(size);
+        CloudOperationJournalEntry observation = await WaitForSingleMetadataJournalEntryAsync(factory!.Store!, token);
+        Assert.Null(observation.ItemId);
+
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        CloudRemoteApplyEntryResult outcome = Assert.Single(replay.Entries);
+        Assert.True(outcome.Status == CloudRemoteApplyEntryStatus.Conflict, $"Replay returned {outcome.Status}. {outcome.Error}");
+        Assert.Equal(CloudRemoteConflictReason.Metadata, outcome.Conflict!.Reason);
+        Assert.False(replay.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
+        Assert.Equal(binding, (await fixture.File.InspectAsync(token)).LocalBinding);
+        Assert.Equal(new byte[] { 11, 42 }, await File.ReadAllBytesAsync(targetPath, token));
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Guid conflictId = Assert.Single(replay.ConflictIds);
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMoveIntent.FileConflictName(conflictId), token));
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, token));
+        }
+
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange retained = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal((observation.OperationId, observation.Sequence, target, (Guid?)null),
+            (retained.OperationId, retained.Sequence, retained.RelativePath, retained.ItemId));
+    }
+
     [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(CloudRemoteChangeKind.FileUpsert, CloudItemKind.File, false)]

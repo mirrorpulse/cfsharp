@@ -186,20 +186,21 @@ public sealed partial class CloudFileSystem
         // file binding, placeholder identity, and content metadata.
         bool compareTargetCreationTime = checkpointName is null;
         using SafeFileHandle? sourceHandle = TryOpenRemoteNamespaceObject(source);
-        using SafeFileHandle? targetHandle = TryOpenRemoteNamespaceObject(target);
-        // Establish which namespace object is present before requiring unchanged content.
-        // A durable local observation can settle a still-unmoved, now-dirty source as a conflict.
         RemoteNamespaceObject? atSource = sourceHandle is null ? null :
             ObserveRemoteNamespaceObject(sourceHandle, false, requireInSync: false, preserveContent: false);
+        bool notMoved = atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
+            atSource.RelativePath == intent.Object.RelativePath;
+        // A proven source allows local observations to settle the move before examining
+        // an unrelated target. Only interpret the target as move evidence if the source
+        // cannot establish that the original file remains there.
+        using SafeFileHandle? targetHandle = notMoved ? null : TryOpenRemoteNamespaceObject(target);
         RemoteNamespaceObject? atTarget = targetHandle is null ? null :
             ObserveRemoteNamespaceObject(targetHandle, false, requireInSync: false, preserveContent: false);
         bool moved = atTarget is not null && SameRemoteNamespaceObject(intent.Object, atTarget, compareTargetCreationTime) &&
             atTarget.RelativePath == intent.TargetRelativePath;
-        bool notMoved = atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
-            atSource.RelativePath == intent.Object.RelativePath;
         bool samePath = CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, intent.TargetRelativePath);
         if ((!moved && !notMoved) || (!samePath && moved && atSource is not null) ||
-            (!samePath && notMoved && atTarget is not null) || (intent.ProjectedAtTicks.HasValue && !moved))
+            (intent.ProjectedAtTicks.HasValue && !moved))
         {
             throw RemoteMoveUnresolved(intent, "native observation");
         }
@@ -235,8 +236,7 @@ public sealed partial class CloudFileSystem
             ? new(intent.Original.ItemId, change.RemoteId, change.RelativePath, CloudItemKind.File,
                 change.RemoteRevision, intent.Original.LocalFileId, false, new DateTimeOffset(ticks, TimeSpan.Zero))
             : intent.Original;
-        CloudItemState? occupant = await transaction.Items.GetByRelativePathAsync(change.RelativePath, cancellationToken).ConfigureAwait(false);
-        if (!SameRemoteItemState(current, expected) || (occupant is not null && occupant.ItemId != expected.ItemId))
+        if (!SameRemoteItemState(current, expected))
         {
             throw RemoteMoveUnresolved(intent, "durable projection validation");
         }
@@ -257,6 +257,20 @@ public sealed partial class CloudFileSystem
                 DeferConflictResolution = true,
                 FileMoveIntent = intent,
             };
+        }
+
+        CloudItemState? occupant = await transaction.Items.GetByRelativePathAsync(change.RelativePath, cancellationToken).ConfigureAwait(false);
+        if (occupant is not null && occupant.ItemId != expected.ItemId)
+        {
+            throw RemoteMoveUnresolved(intent, "durable projection validation");
+        }
+        if (!moved && !samePath)
+        {
+            using SafeFileHandle? occupiedTarget = TryOpenRemoteNamespaceObject(target);
+            if (occupiedTarget is not null)
+            {
+                throw RemoteMoveUnresolved(intent, "target occupancy validation");
+            }
         }
 
         if (!RemoteNamespaceEvidence.FingerprintOperations(await ReadValidatedRemoteLocalOperationsAsync(transaction,

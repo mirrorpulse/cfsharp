@@ -138,7 +138,8 @@ Replay authenticates the preparation **before** applying ordinary stale-revision
 A content notification at either endpoint of a pending file move retains an unbound journal
 entry and reconciliation protection. This includes an equal-length write reported only through
 LastWrite. Replay can then settle a protected move as a conflict once it verifies that the
-original file is still at the source.
+original file is still at the source. This also applies when an ordinary object occupies the
+observed target. Replay preserves the target, the source, and the original journal entries.
 The original native binding transfers to a durable `Metadata` conflict when a prepared file
 or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
 binding before it can move the source. For a file, an authorized resolution retains its own
