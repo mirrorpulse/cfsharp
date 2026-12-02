@@ -10,18 +10,20 @@ public sealed partial class CloudFileSystem
     /// <returns>A durable dismissal, a previous dismissal, or an identifier not known to this API.</returns>
     /// <exception cref="ArgumentException">The identifier is empty.</exception>
     /// <exception cref="InvalidOperationException">The file system has not started.</exception>
-    /// <exception cref="InvalidDataException">The conflict envelope or dismissal receipt is unsupported or corrupt.</exception>
+    /// <exception cref="InvalidDataException">The conflict envelope, dismissal receipt, or directory move proof is unsupported or corrupt.</exception>
     /// <remarks>
     /// Requires a started Windows file system and a transactional state store. Safe for concurrent
-    /// callers; serialized with remote apply and resolution, and admitted against disposal. The
-    /// conflict removal and receipt commit atomically. Receipts persist across restart without
-    /// automatic expiry. Storage errors propagate and permit retry. No native mutation, upload,
+    /// callers. Dismissal is ordered with remote apply, resolution, and managed namespace changes,
+    /// and admitted against disposal. The conflict removal and receipt commit atomically. Receipts
+    /// persist across restart without automatic expiry. Storage errors propagate and permit retry. No native mutation, upload,
     /// batch-cursor advance, or local-operation acknowledgement occurs. KeepLocal retains its
     /// existing unresolved semantics. A later remote change may create a new conflict. NotFound
     /// does not claim that an unknown identifier was successfully resolved by some other action.
     /// Dismissing an interrupted metadata resolution closes its recovery evidence. Any pending
     /// local observations and their full reconciliation requirements are preserved.
     /// Dismissing an interrupted file move resolution leaves both paths protected until full reconciliation.
+    /// Dismissing a directory move conflict retires its unfinished path index when it still identifies
+    /// that conflict's preparation. Completed evidence and other preparations remain available.
     /// </remarks>
     public async ValueTask<CloudRemoteConflictDismissalStatus> DismissRemoteConflictAsync(
         Guid conflictId,
@@ -36,7 +38,11 @@ public sealed partial class CloudFileSystem
         await _remoteApplyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            using CloudFileSystemOperationLease operation = await AcquireStateOperationAsync(cancellationToken).ConfigureAwait(false);
+            // Directory preparations and their completion receipts can also be published by
+            // local namespace operations. Order dismissal with those writers and the feed.
+            using CloudFileSystemOperationLease operation = await AcquireOperationCoreAsync(
+                [CloudItemOperationScope.Subtree(SyncRootPath)], protectNamespace: false, cancellationToken: cancellationToken)
+                .ConfigureAwait(false);
             using IDisposable publication = await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
             await using ICloudStateTransaction transaction = await operation.StateStore
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -71,7 +77,7 @@ public sealed partial class CloudFileSystem
             {
                 if (remote.Change.ItemKind == CloudItemKind.Directory)
                 {
-                    await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+                    await DismissRemoteDirectoryMoveEvidenceAsync(transaction.Checkpoints, conflictId, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -89,6 +95,30 @@ public sealed partial class CloudFileSystem
         {
             _remoteApplyGate.Release();
         }
+    }
+
+    private static async ValueTask DismissRemoteDirectoryMoveEvidenceAsync(ICloudCheckpointRepository checkpoints,
+        Guid conflictId, CancellationToken cancellationToken)
+    {
+        string conflictName = RemoteMoveIntent.DirectoryConflictName(conflictId);
+        CloudStateCheckpoint? saved = await checkpoints.GetAsync(conflictName, cancellationToken).ConfigureAwait(false);
+        if (saved is null)
+        {
+            return;
+        }
+
+        CloudDirectoryMoveProof proof = CloudDirectoryMoveProof.Decode(saved.Value.Span);
+        string indexName = CloudDirectoryMoveEvidence.IntentName(proof.SourceRelativePath, proof.DestinationRelativePath);
+        CloudStateCheckpoint? indexed = await checkpoints.GetAsync(indexName, cancellationToken).ConfigureAwait(false);
+        // A completed move still needs its index for late rename notifications. A later
+        // preparation can also have replaced this index with its own independent proof.
+        if (indexed is not null && indexed.Value.Span.SequenceEqual(saved.Value.Span) &&
+            await checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId), cancellationToken).ConfigureAwait(false) is null)
+        {
+            await checkpoints.RemoveAsync(indexName, cancellationToken).ConfigureAwait(false);
+        }
+
+        await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask DismissRemoteFileMoveEvidenceAsync(ICloudStateTransaction transaction, Guid conflictId,

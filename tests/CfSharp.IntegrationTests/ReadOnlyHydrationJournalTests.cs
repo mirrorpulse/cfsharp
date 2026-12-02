@@ -329,8 +329,10 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
-    [Fact]
-    public async Task PreparedRemoteDirectoryMoveConflictsWithNewUnboundSizeObservation()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PreparedRemoteDirectoryMoveConflictsWithNewUnboundSizeObservation(bool prepareReplacement)
     {
         MetadataFaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "directory-move-prepared"));
@@ -398,6 +400,59 @@ public sealed partial class CloudContentConfirmationTests
         CloudLocalChange observation = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
         Assert.Equal((unbound.OperationId, unbound.Sequence, target, (Guid?)null),
             (observation.OperationId, observation.Sequence, observation.RelativePath, observation.ItemId));
+
+        string intentName = CloudDirectoryMoveEvidence.IntentName(original, target);
+        string conflictEvidence = RemoteMoveIntent.DirectoryConflictName(conflictId);
+        CloudDirectoryMoveProof originalProof;
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            CloudStateCheckpoint saved = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(conflictEvidence, token));
+            originalProof = CloudDirectoryMoveProof.Decode(saved.Value.Span);
+            Assert.Equal(saved.Value.ToArray(), (await read.Checkpoints.GetAsync(intentName, token))?.Value.ToArray());
+        }
+
+        await originalDirectory.MoveToAsync(fixture.System.Root, "relocated", cancellationToken: token);
+        CloudPlaceholderIdentity replacementIdentity = new(Guid.NewGuid(), "replacement-directory", "replacement-revision");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudDirectoryPlaceholderSpec.CreateBuilder(original, replacementIdentity).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudDirectoryMoveProof? replacementProof = prepareReplacement
+            ? await originalDirectory.PrepareMoveAsync(fixture.System.Root, target, token)
+            : null;
+
+        Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+        Assert.Equal(CloudRemoteConflictDismissalStatus.AlreadyDismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+        await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.Null(await read.Checkpoints.GetAsync(conflictEvidence, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ProofName(originalProof.ProofId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.MembersName(originalProof.ProofId), token));
+            Assert.Equal(replacementProof?.Encode(), (await read.Checkpoints.GetAsync(intentName, token))?.Value.ToArray());
+        }
+
+        Directory.Move(originalDirectory.FullPath, targetPath);
+        await source.EmitAsync(new(LocalChangeSourceAction.RenamedOldName, original));
+        await source.EmitAsync(new(LocalChangeSourceAction.RenamedNewName, target));
+        CloudLocalChange? move = null;
+        while (move is null)
+        {
+            CloudLocalChangeScan scan = await feed.BeginScanAsync(token);
+            Assert.False(scan.RequiresFullRescan);
+            CloudLocalChangePage page = await feed.ReadPageAsync(scan, 0, 10, token);
+            move = page.Changes.SingleOrDefault(change => change.Kind == CloudLocalChangeKind.Move);
+            if (move is null)
+            {
+                await Task.Delay(20, token);
+            }
+        }
+
+        Assert.Equal((replacementIdentity.ItemId, original, target, true),
+            (move.ItemId, move.PreviousRelativePath, move.RelativePath, move.IsDirectory));
+        Assert.True(move.Sequence > observation.Sequence);
+        await using ICloudStateTransaction final = await factory.Store!.BeginTransactionAsync(token);
+        Assert.Equal("relocated", (await final.Items.GetByItemIdAsync(identity.ItemId, token))?.RelativePath);
+        Assert.Equal(replacementIdentity.ItemId, (await final.Items.GetByRelativePathAsync(target, token))?.ItemId);
     }
 
     [Trait("Category", "AccessJournal")]

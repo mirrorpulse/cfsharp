@@ -508,6 +508,9 @@ When the original directory is still at its exact source and has lost in-sync st
 protected move records a `Move` conflict and advances the batch, including when the feed
 is stopped. The conflict retains the original proof. An explicit `KeepRemote` uses it to
 verify the original directory before moving it.
+Dismissal retires the path-pair index if it still selects the conflict's unfinished
+preparation. It preserves the immutable proof and any index for a completed move or
+another preparation, so later local renames can use the appropriate directory binding.
 If the directory preparation exceeds its encoding limits or the filesystem cannot provide
 recovery evidence, the batch records a `DirectoryMoveRecoveryUnavailable` conflict and
 continues. `KeepRemote` leaves this conflict unresolved. Reconcile the current native and
