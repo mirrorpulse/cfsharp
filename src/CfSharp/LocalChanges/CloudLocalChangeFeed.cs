@@ -997,6 +997,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, path.RelativePath) ||
             (previousPath is not null && (CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, previousPath.Value.RelativePath) ||
                 CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, previousPath.Value.RelativePath))));
+        bool pendingMoveCreation = kind == CloudLocalChangeKind.Create && (pendingMove ||
+            (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken).ConfigureAwait(false))
+                .Select(value => RemoteDirectoryMoveIntent.Decode(value.Value.Span).Proof)
+                .Any(proof => CloudDirectoryStateProjection.SamePath(proof.SourceRelativePath, path.RelativePath) ||
+                    CloudDirectoryStateProjection.SamePath(proof.DestinationRelativePath, path.RelativePath)));
+        pendingMove |= pendingMoveCreation;
         IReadOnlyList<CloudStateCheckpoint> deletes = await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false);
         bool pendingDelete = deletes.Select(value => RemoteDeleteIntent.Decode(value.Value)).Any(intent =>
             intent.Contains(path.RelativePath) || (previousPath is not null && intent.Contains(previousPath.Value.RelativePath)));
@@ -1096,7 +1102,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
             Guid? originalItemId = null;
-            if (unboundContent)
+            if (pendingMoveCreation)
+            {
+                await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
+                    uncertain.Encode(), observedAt), cancellationToken).ConfigureAwait(false);
+            }
+            else if (unboundContent)
             {
                 originalItemId = await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken, CloudStateOperationKind.ContentUpdate).ConfigureAwait(false);
@@ -1106,7 +1117,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken).ConfigureAwait(false);
             }
-            if (unboundContent || ambiguousDirectoryGeneration)
+            if (unboundContent || ambiguousDirectoryGeneration || pendingMoveCreation)
             {
                 await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
                     observedAt, cancellationToken).ConfigureAwait(false);

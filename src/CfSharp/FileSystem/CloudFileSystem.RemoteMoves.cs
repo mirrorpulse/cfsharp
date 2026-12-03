@@ -241,14 +241,22 @@ public sealed partial class CloudFileSystem
             throw RemoteMoveUnresolved(intent, "durable projection validation");
         }
 
-        if (!moved && intent.RequireInSync && await HasPendingMoveObservationAsync(transaction, expected,
-                change.RelativePath, cancellationToken).ConfigureAwait(false))
+        bool checkLocalObservations = !moved && intent.RequireInSync;
+        bool observed = checkLocalObservations && await HasPendingMoveObservationAsync(transaction, expected,
+            change.RelativePath, cancellationToken).ConfigureAwait(false);
+        bool restoredCreation = checkLocalObservations && !observed && Path.Exists(target) &&
+            await CloudLocalChangeFeed.RestoreLegacyMoveTargetCreationsAsync(transaction, change.RelativePath, cancellationToken).ConfigureAwait(false);
+        if (observed || restoredCreation)
         {
             using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
             RemoteNamespaceObject retainedSource = ObserveRemoteNamespaceObject(guard, false, requireInSync: false, preserveContent: false);
             if (!SameRemoteNamespaceBinding(intent.Object, retainedSource) || retainedSource.RelativePath != intent.Object.RelativePath)
             {
                 throw RemoteMoveUnresolved(intent, "unmoved source validation");
+            }
+            if (restoredCreation)
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }
             // Publish the conflict and transfer its original binding together. An explicit
             // resolution can then prepare a rename of the original file in its current state.

@@ -140,6 +140,10 @@ entry and reconciliation protection. This includes an equal-length write reporte
 LastWrite. Replay can then settle a protected move as a conflict once it verifies that the
 original file is still at the source. This also applies when an ordinary object occupies the
 observed target. Replay preserves the target, the source, and the original journal entries.
+A `Created` notification at either endpoint of a prepared file or directory move retains
+an unbound create entry and path protection, including for an empty file or directory. Replay
+can publish a `Metadata` conflict while the original source remains in place. Older file move
+checkpoints for an observed target creation can recover the unbound entry with the same operation ID.
 The original native binding transfers to a durable `Metadata` conflict when a prepared file
 or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
 binding before it can move the source. For a file, an authorized resolution retains its own

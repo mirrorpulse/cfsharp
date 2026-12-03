@@ -10,6 +10,38 @@ namespace CfSharp;
 public sealed partial class CloudLocalChangeFeed
 {
     internal const string NamespaceObservationsPrefix = "cfsharp/namespace/observations";
+    internal const string NamespaceCreationObservationsPrefix = NamespaceObservationsPrefix + "/Create/";
+
+    internal static async ValueTask<bool> RestoreLegacyMoveTargetCreationsAsync(ICloudStateTransaction transaction,
+        string targetPath, CancellationToken cancellationToken)
+    {
+        bool observed = false;
+        IReadOnlyList<CloudStateCheckpoint> checkpoints = await transaction.Checkpoints
+            .ListAsync(NamespaceCreationObservationsPrefix, cancellationToken).ConfigureAwait(false);
+        foreach (CloudStateCheckpoint checkpoint in checkpoints.OrderBy(value => value.UpdatedAt))
+        {
+            LocalChangePayload observation = LocalChangePayload.Decode(checkpoint.Value);
+            if (!CloudDirectoryStateProjection.SamePath(observation.RelativePath, targetPath))
+            {
+                continue;
+            }
+
+            // Earlier feeds retained the Create checkpoint but did not assign a journal sequence.
+            // Preserve its original operation ID when publishing the unbound row during replay.
+            if (!Guid.TryParseExact(checkpoint.Name.AsSpan(NamespaceCreationObservationsPrefix.Length), "N", out Guid operationId))
+            {
+                throw new InvalidDataException("A legacy namespace creation observation has an invalid operation ID.");
+            }
+            if (await transaction.Operations.GetAsync(operationId, cancellationToken).ConfigureAwait(false) is null)
+            {
+                await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
+                    checkpoint.Value.Span, observation.ObservedAt), cancellationToken).ConfigureAwait(false);
+            }
+            observed = true;
+        }
+
+        return observed;
+    }
 
     [SupportedOSPlatform("windows10.0.16299")]
     private async ValueTask<DirectoryFeedProjection> ProjectDirectoryObservationAsync(ICloudStateTransaction transaction,
