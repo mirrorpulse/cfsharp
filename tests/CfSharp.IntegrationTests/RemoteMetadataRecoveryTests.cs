@@ -122,13 +122,16 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Theory]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, false)]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, true)]
-    [InlineData(true, false, true)]
-    public async Task UnreceiptedRemoteCreateDoesNotRecreateAnObjectThatMoved(bool directory, bool preserve, bool legacyPreparation)
+    [InlineData(false, true, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, true)]
+    [InlineData(true, true, true, true)]
+    public async Task UnreceiptedRemoteCreateDoesNotRecreateAnObjectThatMoved(bool directory, bool preserve, bool legacyPreparation,
+        bool pendingPathObservation)
     {
         MetadataFaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "remote-creation-native-before"));
@@ -159,6 +162,10 @@ public sealed partial class CloudContentConfirmationTests
                 await write.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token));
             RemoteCreationIntent legacy = RemoteCreationIntent.Decode(prepared.Value) with { NativeCreateStarted = null };
             await write.Checkpoints.UpsertAsync(new(prepared.Name, legacy.Encode(), prepared.UpdatedAt), token);
+            if (pendingPathObservation)
+            {
+                await write.Checkpoints.UpsertAsync(new(RemoteMetadataIntent.PendingObservationPathName(target), [1], DateTimeOffset.UtcNow), token);
+            }
             await write.CommitAsync(token);
         }
 
@@ -171,6 +178,7 @@ public sealed partial class CloudContentConfirmationTests
         CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, options, token);
         Assert.False(Path.Exists(path));
         Assert.True(replay.RequiresRetry);
+        Assert.Equal(0, replay.AppliedEntryCount);
         Assert.Equal(new byte[] { 7 }, replay.SafeCursor.ToArray());
         Assert.Empty(replay.ConflictIds);
         Assert.Equal(original.LocalBinding, (await At(moved).InspectAsync(token)).LocalBinding);
@@ -178,6 +186,10 @@ public sealed partial class CloudContentConfirmationTests
         CloudStateCheckpoint retained = Assert.IsType<CloudStateCheckpoint>(
             await transaction.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token));
         Assert.Equal(legacyPreparation ? (bool?)null : true, RemoteCreationIntent.Decode(retained.Value).NativeCreateStarted);
+        if (pendingPathObservation)
+        {
+            Assert.NotNull(await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(target), token));
+        }
         Assert.Null(await transaction.Items.GetByItemIdAsync(itemId, token));
     }
 

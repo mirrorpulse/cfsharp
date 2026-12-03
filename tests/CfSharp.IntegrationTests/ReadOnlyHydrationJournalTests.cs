@@ -1810,6 +1810,15 @@ public sealed partial class CloudContentConfirmationTests
             }
         }
         CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        if (preparedByOlderVersion)
+        {
+            Assert.True(result.RequiresRetry);
+            Assert.Equal(new byte[] { 7 }, result.SafeCursor.ToArray());
+            Assert.Empty(result.ConflictIds);
+            // The fixture wrote the legacy preparation without issuing the native create.
+            Assert.True(await fixture.System.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+            result = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        }
         Assert.False(File.Exists(fixture.File.FullPath));
         Assert.False(result.RequiresRetry);
         Assert.Equal(new byte[] { 8 }, result.SafeCursor.ToArray());

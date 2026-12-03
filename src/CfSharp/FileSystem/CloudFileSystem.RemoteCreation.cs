@@ -193,6 +193,13 @@ public sealed partial class CloudFileSystem
         long? createUsn = null;
         if (intent.CreatedObject is null)
         {
+            // Local collision handling can retire the preparation. Establish that no
+            // native call was attempted before any path observation can settle it.
+            if (intent.NativeCreateStarted is null)
+            {
+                throw new IOException("The older preparation cannot establish the original native creation outcome. " +
+                    $"If the original creation did not occur, call {nameof(ConfirmLegacyRemoteCreationNotAppliedAsync)} before replay.");
+            }
             if (intent.NativeCreateStarted == true)
             {
                 throw new IOException("The original native creation may have completed without a receipt; replay cannot create another generation.");
@@ -355,11 +362,6 @@ public sealed partial class CloudFileSystem
         }
         if (conflict is null)
         {
-            if (!intent.NativeCreateStarted.HasValue)
-            {
-                throw new IOException("The older preparation cannot establish the original native creation outcome. " +
-                    $"If the original creation did not occur, call {nameof(ConfirmLegacyRemoteCreationNotAppliedAsync)} before replay.");
-            }
             // An ordinary occupant after a crash can represent a previous native creation
             // that lost its receipt. Persist the attempt boundary before calling Windows.
             await transaction.Checkpoints.UpsertAsync(new(name, (intent with { NativeCreateStarted = true }).Encode(), DateTimeOffset.UtcNow),

@@ -562,7 +562,8 @@ call `ConfirmLegacyRemoteCreationNotAppliedAsync` with the unchanged original ch
 the original batch or conflict resolution. The confirmation only restores a replayable
 preparation; the replay still verifies the original parent, target and local work. An empty
 target alone is insufficient because the original object may have been moved. Full rescan
-acknowledgement remains fenced until the replay settles the preparation.
+acknowledgement remains fenced until the replay settles the preparation. Local observations
+alone cannot settle a creation whose native outcome is still unknown.
 An empty path with a live row for the requested identity records a `Move` conflict, including when
 replaying a preparation written by an older producer.
 Conflict publication retires the preparation and preserves any journaled local observations.
