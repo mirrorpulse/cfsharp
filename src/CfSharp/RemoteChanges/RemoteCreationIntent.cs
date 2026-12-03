@@ -160,7 +160,7 @@ internal sealed record RemoteCreationIntent(
             }
             // An older intent without a receipt carries no proof that native creation never started.
             byte? attempt = version == 5 ? reader.ReadByte() : null;
-            if (attempt > 1 || (attempt == 0 && (!preserve || committed || created is not null)))
+            if (attempt > 1 || (attempt == 0 && (committed || created is not null)))
             {
                 throw new InvalidDataException("The creation attempt state is invalid.");
             }

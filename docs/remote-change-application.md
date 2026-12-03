@@ -546,13 +546,17 @@ Before native creation, a versioned intent retains the complete original change 
 requested identity, root/store scope, parent object bindings and preservation policy.
 The first protected native creation checks the target again for local observations that committed
 after preparation. A pending observation at an empty target records a `Metadata` conflict.
-Protected preparation records when the native call may start. Before the first attempt, a
-`Created` notification at the prepared path retains an unbound `Create` and path protection.
+Before the first protected attempt, a `Created` notification at the prepared path retains an
+unbound `Create` and path protection. A rename arriving at the target also retains an unbound
+`Move`, with both historical paths and the original operation ID.
 A verified ordinary file or directory at an observed target also records a `Metadata` conflict.
-The local object and journal remain available and the batch advances. Replay can restore an older
-`Created` observation that was stored only as a checkpoint with its original operation ID.
-An occupant after an attempt without its original
-receipt, including one with an older preparation that lacks this state, still requires reconciliation.
+The local object and journal remain available and the batch advances. Replay can restore older
+`Created` and rename observations that were stored only as checkpoints.
+Creation preparation records when the native call may start under either preservation policy.
+If this attempt marker persists without the original native receipt, replay keeps the cursor at
+the entry even when the target is empty. The object may have moved or been removed after creation.
+An older preparation without an attempt marker or original receipt also leaves native creation
+unresolved. Such a record cannot establish that Windows was never called.
 An empty path with a live row for the requested identity records a `Move` conflict, including when
 replaying a preparation written by an older producer.
 Conflict publication retires the preparation and preserves any journaled local observations.
@@ -575,7 +579,9 @@ native object and public projection inside the transaction before consuming the 
 advancing progress. These operations do not read provider content.
 Namespace read guards do not require DELETE permission on a newly created file or directory.
 
-Cancellation before native mutation leaves no successful prefix. After native success, receipt
+Cancellation before native mutation leaves no successful prefix. When a running call can establish
+that it never invoked Windows, it can undo its own attempt marker before returning the error.
+After native success, receipt
 and projection commits ignore cancellation; the caller may need to replay outcome publication.
 Native creation and the state store are separate resources. A hard kill or lost native-receipt
 commit can leave a placeholder without durable original-object proof. That gap remains unresolved,

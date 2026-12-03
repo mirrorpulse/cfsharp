@@ -72,7 +72,7 @@ public sealed partial class CloudFileSystem
                 SyncRootPath, parents.Parents, PreserveContent: options.PreserveUnsynchronizedLocalContent, Resolution: resolution,
                 LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations(
                     await ReadValidatedRemoteLocalOperationsAsync(preparation, itemId, int.MaxValue, cancellationToken).ConfigureAwait(false)),
-                NativeCreateStarted: options.PreserveUnsynchronizedLocalContent ? false : null);
+                NativeCreateStarted: false);
             await preparation.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
             await preparation.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -128,60 +128,24 @@ public sealed partial class CloudFileSystem
         // including when the store allows transactions to overlap.
         using IDisposable? publication = intent.PreserveContent && intent.CreatedObject is null
             ? await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null;
-        bool firstAttempt = intent.NativeCreateStarted == false;
-        if (firstAttempt)
-        {
-            CloudRemoteConflict? conflict = await AuthorizeFirstNativeCreationAsync(change, intent, name, fullPath, cancellationToken)
-                .ConfigureAwait(false);
-            if (conflict is not null)
-            {
-                return (null, conflict);
-            }
-            intent = intent with { NativeCreateStarted = true };
-        }
-
-        await using ICloudStateTransaction transaction = await _stateStore!
-            .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        if (await HasRemoteCreationCollisionAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
-        {
-            throw new IOException("The original creation is blocked by incompatible live ownership or pending local work; retain its preparation.");
-        }
         long? createUsn = null;
         if (intent.CreatedObject is null)
         {
-            using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
-            if (occupant is not null)
+            if (intent.NativeCreateStarted == true)
             {
-                if (firstAttempt)
-                {
-                    // This call reserved the first attempt but never issued the native create.
-                    await PersistNativeCreationAttemptAsync(transaction, name, intent, started: false, cancellationToken).ConfigureAwait(false);
-                }
-                throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
+                throw new IOException("The original native creation may have completed without a receipt; replay cannot create another generation.");
             }
-            // Older producers could prepare a protected birth for an empty path whose
-            // original item was still live. Recheck before the first native mutation.
-            if (intent.PreserveContent && await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId,
-                    cancellationToken).ConfigureAwait(false) is { } conflict)
-            {
-                return (null, conflict);
-            }
-            string parent = Path.GetDirectoryName(fullPath)!;
-            string leaf = Path.GetFileName(fullPath);
-            CloudPlaceholderSpec spec = change.ItemKind is CloudItemKind.Directory
-                ? CloudDirectoryPlaceholderSpec.CreateBuilder(leaf, intent.Identity).WithMetadata(change.Metadata!).WithInSyncState(true).Build()
-                : CloudFilePlaceholderSpec.CreateBuilder(leaf, intent.Identity, change.Length!.Value).WithMetadata(change.Metadata!).WithInSyncState(true).Build();
-            cancellationToken.ThrowIfCancellationRequested();
-            CloudPlaceholderNativeBatchResult result = CloudPlaceholderPlatform.CreatePlaceholders(parent, [spec], true);
-            int error = result.HResult < 0 ? result.HResult : result.EntriesProcessed == 1
-                ? result.Entries[0].HResult : unchecked((int)0x80004005);
-            if (error < 0) { throw CloudFilesException.FromHResult("CloudFileSystem.CreateRemotePlaceholder", fullPath, error); }
-            createUsn = result.Entries[0].CreateUsn;
+            (long? usn, CloudRemoteConflict? conflict) = await CreateNativeRemotePlaceholderAsync(change, intent, name, fullPath,
+                cancellationToken).ConfigureAwait(false);
+            if (conflict is not null) { return (null, conflict); }
+            createUsn = usn;
+            intent = intent with { NativeCreateStarted = true };
         }
         else if (!CloudItemInspector.Inspect(fullPath, change.ItemKind).Exists)
         {
             throw new IOException("The originally created native object is absent; replay cannot create another generation.");
         }
+
         SafeFileHandle handle = WindowsFileMetadata.OpenNamespaceGuard(fullPath);
         try
         {
@@ -192,6 +156,12 @@ public sealed partial class CloudFileSystem
                 WindowsFileUsn.Read(fullPath, change.ItemKind == CloudItemKind.Directory) != createUsn))
             {
                 throw new IOException("The native object changed before original creation acceptance; retain its preparation.");
+            }
+            CancellationToken acceptanceToken = createUsn.HasValue ? CancellationToken.None : cancellationToken;
+            await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(acceptanceToken).ConfigureAwait(false);
+            if (await HasRemoteCreationCollisionAsync(transaction, change, intent, acceptanceToken).ConfigureAwait(false))
+            {
+                throw new IOException("The original creation is blocked by incompatible live ownership or pending local work; retain its preparation.");
             }
             if (intent.CreatedObject is null)
             {
@@ -220,17 +190,68 @@ public sealed partial class CloudFileSystem
         }
     }
 
+    private async ValueTask<(long? Usn, CloudRemoteConflict? Conflict)> CreateNativeRemotePlaceholderAsync(
+        CloudRemoteChange change, RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
+    {
+        string parent = Path.GetDirectoryName(fullPath)!;
+        string leaf = Path.GetFileName(fullPath);
+        CloudPlaceholderSpec spec = change.ItemKind is CloudItemKind.Directory
+            ? CloudDirectoryPlaceholderSpec.CreateBuilder(leaf, intent.Identity).WithMetadata(change.Metadata!).WithInSyncState(true).Build()
+            : CloudFilePlaceholderSpec.CreateBuilder(leaf, intent.Identity, change.Length!.Value).WithMetadata(change.Metadata!).WithInSyncState(true).Build();
+        try
+        {
+            CloudRemoteConflict? conflict = await AuthorizeFirstNativeCreationAsync(change, intent, name, fullPath, cancellationToken)
+                .ConfigureAwait(false);
+            if (conflict is not null) { return (null, conflict); }
+            using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
+            if (occupant is not null)
+            {
+                throw new IOException("The target became occupied before native creation.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (Exception exception)
+        {
+            // This process can prove it has not called Windows. Recover an attempt marker
+            // that might have committed before the store reported failure.
+            try
+            {
+                await using ICloudStateTransaction cleanup = await _stateStore!.BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+                byte[] attempt = (intent with { NativeCreateStarted = true }).Encode();
+                CloudStateCheckpoint? retained = await cleanup.Checkpoints.GetAsync(name, CancellationToken.None).ConfigureAwait(false);
+                if (retained is not null && retained.Value.Span.SequenceEqual(attempt))
+                {
+                    await cleanup.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+                    await cleanup.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch (Exception cleanupError)
+            {
+                exception.Data["RemoteCreationAttemptCleanup"] = cleanupError;
+            }
+            throw;
+        }
+
+        CloudPlaceholderNativeBatchResult result = CloudPlaceholderPlatform.CreatePlaceholders(parent, [spec], true);
+        int error = result.HResult < 0 ? result.HResult : result.EntriesProcessed == 1
+            ? result.Entries[0].HResult : unchecked((int)0x80004005);
+        if (error < 0) { throw CloudFilesException.FromHResult("CloudFileSystem.CreateRemotePlaceholder", fullPath, error); }
+        return (result.Entries[0].CreateUsn, null);
+    }
+
     private async ValueTask<CloudRemoteConflict?> AuthorizeFirstNativeCreationAsync(CloudRemoteChange change,
         RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        CloudRemoteConflict? conflict = await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId,
-            cancellationToken).ConfigureAwait(false);
+        CloudRemoteConflict? conflict = intent.PreserveContent
+            ? await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId, cancellationToken).ConfigureAwait(false)
+            : null;
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
         if (occupant is not null)
         {
             NativeFileMetadata metadata = WindowsFileMetadata.Read(occupant.DangerousGetHandle());
-            if (!metadata.DeletePending && metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
+            if (intent.PreserveContent && intent.NativeCreateStarted == false &&
+                !metadata.DeletePending && metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
                 CloudDirectoryStateProjection.SamePath(fullPath, WindowsFileMetadata.ReadFinalPath(occupant.DangerousGetHandle())))
             {
                 if (await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction, RemoteCreationIntent.ObservationsPrefix,
@@ -253,19 +274,17 @@ public sealed partial class CloudFileSystem
         }
         if (conflict is null)
         {
+            if (!intent.NativeCreateStarted.HasValue)
+            {
+                throw new IOException("The older creation preparation cannot prove the original native call was never issued.");
+            }
             // An ordinary occupant after a crash can represent a previous native creation
             // that lost its receipt. Persist the attempt boundary before calling Windows.
-            await PersistNativeCreationAttemptAsync(transaction, name, intent, started: true, cancellationToken).ConfigureAwait(false);
+            await transaction.Checkpoints.UpsertAsync(new(name, (intent with { NativeCreateStarted = true }).Encode(), DateTimeOffset.UtcNow),
+                cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return conflict;
-    }
-
-    private static async ValueTask PersistNativeCreationAttemptAsync(ICloudStateTransaction transaction, string name,
-        RemoteCreationIntent intent, bool started, CancellationToken cancellationToken)
-    {
-        await transaction.Checkpoints.UpsertAsync(new(name, (intent with { NativeCreateStarted = started }).Encode(), DateTimeOffset.UtcNow),
-            cancellationToken).ConfigureAwait(false);
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
