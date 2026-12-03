@@ -7,7 +7,8 @@ internal sealed record RemoteCreationIntent(
     string RelativePath, CloudItemKind Kind, CloudPlaceholderIdentity Identity, byte[] Fingerprint, bool Committed,
     Guid StoreScope = default, string? RootPath = null, IReadOnlyList<RemoteNamespaceObject>? Parents = null,
     RemoteNamespaceObject? CreatedObject = null, bool PreserveContent = true,
-    CloudRemoteConflictDecision? Resolution = null, uint? Attributes = null, byte[]? LocalOperationsFingerprint = null)
+    CloudRemoteConflictDecision? Resolution = null, uint? Attributes = null, byte[]? LocalOperationsFingerprint = null,
+    bool? NativeCreateStarted = null)
 {
     internal const string Prefix = "cfsharp/remote-creation/v1";
     internal const string ObservationsPrefix = "cfsharp/remote-creation-observations/v1";
@@ -35,7 +36,7 @@ internal sealed record RemoteCreationIntent(
     {
         using MemoryStream stream = new();
         using BinaryWriter writer = new(stream, CloudDirectoryEvidenceCodec.Utf8, leaveOpen: true);
-        writer.Write(Parents is null ? 1 : 4);
+        writer.Write(Parents is null ? 1 : NativeCreateStarted.HasValue ? 5 : 4);
         writer.Write(RelativePath);
         writer.Write((int)Kind);
         writer.Write(Committed);
@@ -60,6 +61,7 @@ internal sealed record RemoteCreationIntent(
             writer.Write(Resolution is null ? -1 : (int)Resolution.Value);
             if (LocalOperationsFingerprint is not { Length: 32 }) { throw new InvalidDataException("The creation preparation lacks its local journal binding."); }
             writer.Write(LocalOperationsFingerprint);
+            if (NativeCreateStarted is bool started) { writer.Write(started); }
         }
         long preparedLength = stream.Length;
         if (Parents is not null && CreatedObject is null)
@@ -89,7 +91,7 @@ internal sealed record RemoteCreationIntent(
             using MemoryStream stream = new(bytes.ToArray(), writable: false);
             using BinaryReader reader = new(stream, CloudDirectoryEvidenceCodec.Utf8);
             int version = reader.ReadInt32();
-            if (version is < 1 or > 4)
+            if (version is < 1 or > 5)
             {
                 throw new InvalidDataException("Unsupported remote creation intent version.");
             }
@@ -155,11 +157,19 @@ internal sealed record RemoteCreationIntent(
                 operations = reader.ReadBytes(32);
                 if (operations.Length != 32) { throw new InvalidDataException("Invalid creation journal binding length."); }
             }
+            // An older intent without a receipt carries no proof that native creation never started.
+            byte? attempt = version == 5 ? reader.ReadByte() : null;
+            if (attempt > 1 || (attempt == 0 && (!preserve || committed || created is not null)))
+            {
+                throw new InvalidDataException("The creation attempt state is invalid.");
+            }
+            bool? nativeCreateStarted = attempt.HasValue ? attempt == 1 : null;
             if (stream.Position != stream.Length || fingerprint.Length != 32)
             {
                 throw new InvalidDataException("Invalid creation evidence boundary.");
             }
-            return new(path, kind, identity, fingerprint, committed, scope, root, parents, created, preserve, resolution, attributes, operations);
+            return new(path, kind, identity, fingerprint, committed, scope, root, parents, created, preserve, resolution, attributes, operations,
+                nativeCreateStarted);
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or NotSupportedException or FormatException)
         {
