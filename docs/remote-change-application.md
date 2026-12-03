@@ -556,7 +556,13 @@ Creation preparation records when the native call may start under either preserv
 If this attempt marker persists without the original native receipt, replay keeps the cursor at
 the entry even when the target is empty. The object may have moved or been removed after creation.
 An older preparation without an attempt marker or original receipt also leaves native creation
-unresolved. Such a record cannot establish that Windows was never called.
+unresolved. Such a record cannot establish that Windows was never called. If the application
+has independent evidence that the original native call was rejected before creating the object,
+call `ConfirmLegacyRemoteCreationNotAppliedAsync` with the unchanged original change and replay
+the original batch or conflict resolution. The confirmation only restores a replayable
+preparation; the replay still verifies the original parent, target and local work. An empty
+target alone is insufficient because the original object may have been moved. Full rescan
+acknowledgement remains fenced until the replay settles the preparation.
 An empty path with a live row for the requested identity records a `Move` conflict, including when
 replaying a preparation written by an older producer.
 Conflict publication retires the preparation and preserves any journaled local observations.

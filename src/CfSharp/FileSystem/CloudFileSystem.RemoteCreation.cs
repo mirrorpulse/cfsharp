@@ -9,6 +9,65 @@ public sealed partial class CloudFileSystem
     private const int AccessDeniedHResult = unchecked((int)0x80070005);
     private const int CloudFileAccessDeniedHResult = unchecked((int)0x8007018B);
 
+    /// <summary>Confirms that a legacy remote creation did not create its native object and makes its original preparation replayable.</summary>
+    /// <param name="change">The unchanged original file or directory upsert, including its original identity and cursor.</param>
+    /// <param name="cancellationToken">Cancels admission or the transaction before it commits.</param>
+    /// <returns><see langword="true"/> when the matching preparation is available for ordinary replay, including
+    /// on a repeated confirmation. <see langword="false"/> when no preparation remains for this change.</returns>
+    /// <exception cref="ArgumentNullException">The change is null.</exception>
+    /// <exception cref="ArgumentException">The change is not an upsert or differs from the original request.</exception>
+    /// <exception cref="InvalidDataException">The retained creation evidence is invalid or incompatible with this owner.</exception>
+    /// <exception cref="InvalidOperationException">The owner is not started or a native attempt or receipt is already recorded.</exception>
+    /// <exception cref="ObjectDisposedException">The owner is stopping or disposed.</exception>
+    /// <exception cref="OperationCanceledException">Cancellation was observed before commit.</exception>
+    /// <remarks>
+    /// Call only after independently verifying that the original native creation did not occur.
+    /// An empty target cannot establish this because a created object may have been moved. For a
+    /// conflict resolution, verify the outcome at the effective target and pass the original
+    /// conflict change. This Windows-only operation requires a started owner with a state store.
+    /// It serializes with remote application and resolution, changes only the matching preparation,
+    /// and performs no native work or provider callbacks. Replay the unchanged batch or conflict
+    /// resolution to perform the usual ancestry, collision and local protection checks. The
+    /// batch cursor and full-rescan fence advance through ordinary replay and acknowledgment.
+    /// </remarks>
+    public async ValueTask<bool> ConfirmLegacyRemoteCreationNotAppliedAsync(CloudRemoteChange change,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        if (change.Kind is not (CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert))
+        {
+            throw new ArgumentException("Only an original remote upsert can confirm a legacy creation.", nameof(change));
+        }
+
+        EnsureStarted();
+        await _remoteApplyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using CloudFileSystemOperationLease operation = await AcquireStateOperationAsync(cancellationToken).ConfigureAwait(false);
+            using IDisposable publication = await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
+            await using ICloudStateTransaction transaction = await operation.StateStore.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
+            if (intent is null) { return false; }
+            if (intent.CreatedObject is not null || intent.NativeCreateStarted == true)
+            {
+                throw new InvalidOperationException("The creation already has a recorded native attempt or receipt.");
+            }
+
+            if (intent.NativeCreateStarted is null)
+            {
+                RemoteCreationIntent prepared = intent with { NativeCreateStarted = false };
+                await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.Name(change), prepared.Encode(), DateTimeOffset.UtcNow),
+                    cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            return true;
+        }
+        finally
+        {
+            _remoteApplyGate.Release();
+        }
+    }
+
     private async ValueTask<RemoteCreationIntent?> ReadRemoteCreationIntentAsync(
         CloudRemoteChange change, CancellationToken cancellationToken)
     {
@@ -298,7 +357,8 @@ public sealed partial class CloudFileSystem
         {
             if (!intent.NativeCreateStarted.HasValue)
             {
-                throw new IOException("The older creation preparation cannot prove the original native call was never issued.");
+                throw new IOException("The older preparation cannot establish the original native creation outcome. " +
+                    $"If the original creation did not occur, call {nameof(ConfirmLegacyRemoteCreationNotAppliedAsync)} before replay.");
             }
             // An ordinary occupant after a crash can represent a previous native creation
             // that lost its receipt. Persist the attempt boundary before calling Windows.

@@ -163,6 +163,11 @@ public sealed partial class CloudContentConfirmationTests
         }
 
         await fixture.RestartAsync();
+        if (!legacyPreparation)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.System
+                .ConfirmLegacyRemoteCreationNotAppliedAsync(change, token).AsTask());
+        }
         CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, options, token);
         Assert.False(Path.Exists(path));
         Assert.True(replay.RequiresRetry);

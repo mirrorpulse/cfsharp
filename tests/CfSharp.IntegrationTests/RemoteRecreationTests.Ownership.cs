@@ -36,18 +36,21 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    public async Task ReplaysTheSameBirthAfterWindowsDeniesCreation(bool directory, bool preserveContent)
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public async Task ReplaysTheSameBirthAfterWindowsDeniesCreation(bool directory, bool preserveContent, bool legacyPreparation)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
         CancellationToken token = deadline.Token;
         CloudRemoteChangeBatch batch = root.SuccessorBatch;
         CloudRemoteApplyOptions options = new() { PreserveUnsynchronizedLocalContent = preserveContent };
-        string checkpointName = RemoteCreationIntent.Name(Assert.Single(batch.Changes));
+        CloudRemoteChange change = Assert.Single(batch.Changes);
+        string checkpointName = RemoteCreationIntent.Name(change);
         DirectoryInfo parent = new(Path.Combine(root.FileSystem.SyncRootPath, "Docs"));
         DirectorySecurity restricted = parent.GetAccessControl(AccessControlSections.Access);
         RawAcl original = new RawSecurityDescriptor(restricted.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl!;
@@ -79,6 +82,13 @@ public sealed partial class RemoteRecreationTests
             RemoteCreationIntent retained = RemoteCreationIntent.Decode(pending.Value);
             Assert.False(retained.NativeCreateStarted);
             Assert.Null(retained.CreatedObject);
+            if (legacyPreparation)
+            {
+                // Before v5, an explicit rejection left the original preparation with no attempt flag.
+                RemoteCreationIntent legacy = retained with { NativeCreateStarted = null };
+                await state.Checkpoints.UpsertAsync(new(checkpointName, legacy.Encode(), pending.UpdatedAt), token);
+                await state.CommitAsync(token);
+            }
         }
         finally
         {
@@ -86,6 +96,23 @@ public sealed partial class RemoteRecreationTests
         }
 
         await root.RestartAsync();
+        if (legacyPreparation)
+        {
+            CloudRemoteApplyResult uncertain = await root.FileSystem.ApplyRemoteChangesAsync(batch, options, token);
+            Assert.True(uncertain.RequiresRetry);
+            Assert.Equal(batch.InitialCursor.ToArray(), uncertain.SafeCursor.ToArray());
+            Assert.IsType<IOException>(Assert.Single(uncertain.Entries).Error);
+            CloudRemoteChange different = Assert.Single(root.Birth("successor", root.SuccessorId,
+                "successor-remote", "different", 7, 2, 3).Changes);
+            await Assert.ThrowsAsync<ArgumentException>(() => root.FileSystem
+                .ConfirmLegacyRemoteCreationNotAppliedAsync(different, token).AsTask());
+
+            // The original Windows access-denied result was verified before the owner reopened.
+            Assert.True(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+            Assert.True(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+            Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, root.Target)));
+            await root.RestartAsync();
+        }
         await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
         await feed.StartAsync(token);
         await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
@@ -95,6 +122,7 @@ public sealed partial class RemoteRecreationTests
         AssertApplied(replay, batch);
         await root.AssertGenerationsAsync();
         await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        Assert.False(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
     }
 
     [Theory]
