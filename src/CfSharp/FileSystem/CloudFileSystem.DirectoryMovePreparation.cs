@@ -86,7 +86,7 @@ public sealed partial class CloudFileSystem
 
     private async ValueTask<CloudDirectoryMoveProof> PrepareDirectoryMoveCoreAsync(CloudDirectory source,
         CloudDirectory target, CloudFileSystemOperationLease operation, CancellationToken cancellationToken,
-        RemoteDirectoryMove? remoteMove = null)
+        RemoteDirectoryMove? remoteMove = null, RemoteDirectoryMoveParent? targetParent = null)
     {
         // A metadata-only no-delete guard stabilizes this object during preparation. It does not
         // freeze descendant writes or placeholder identity changes and is never CFAPI protection.
@@ -132,7 +132,8 @@ public sealed partial class CloudFileSystem
             {
                 throw new InvalidOperationException("A remote directory move must reuse its original preparation.");
             }
-            RemoteDirectoryMoveIntent intent = new(proof, request.Options.PreserveUnsynchronizedLocalContent, remoteMove.ForceApply);
+            RemoteDirectoryMoveIntent intent = new(proof, request.Options.PreserveUnsynchronizedLocalContent, remoteMove.ForceApply,
+                targetParent ?? throw new InvalidOperationException("A remote directory move requires target parent evidence."));
             await transaction.Checkpoints.UpsertAsync(new(remoteName, intent.Encode(), DateTimeOffset.UtcNow),
                 cancellationToken).ConfigureAwait(false);
         }

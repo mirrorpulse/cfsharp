@@ -82,6 +82,24 @@ public sealed partial class CloudFileSystem
             operation.EstablishContext();
         }
 
+        // Keep the authenticated parent open without delete sharing through native rename
+        // and projection. The operation lease also guards each ancestor of this path.
+        using SafeFileHandle? targetParentGuard = remoteDirectoryMove is null ? null : WindowsFileMetadata.OpenDirectoryGuard(destination.FullPath);
+        RemoteDirectoryMoveParent? targetParent;
+        try
+        {
+            targetParent = targetParentGuard is null ? null : ObserveRemoteDirectoryMoveParent(targetParentGuard, destination);
+        }
+        catch (Exception exception) when (directoryProof is null &&
+            exception is NotSupportedException or Win32Exception { NativeErrorCode: 1 or 50 or 87 })
+        {
+            throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable);
+        }
+        if (remoteDirectoryMove?.OriginalTargetParent is { } originalTargetParent && originalTargetParent != targetParent)
+        {
+            throw new IOException("The remote directory move destination parent no longer matches its preparation.");
+        }
+
         LocalCloudItemInspection sourceState = CloudItemInspector.Inspect(item.FullPath, item.Kind);
         LocalCloudItemInspection destinationDirectoryState = CloudItemInspector.Inspect(
             destination.FullPath,
@@ -126,6 +144,20 @@ public sealed partial class CloudFileSystem
             if (recovery.Outcome != CloudDirectoryMoveReconciliationOutcome.NotMoved || recovery.RequiresFullRescan)
             {
                 ThrowDirectoryRecoveryFailure(item, movedItem, recovery, nativeMoveIssued: false, cancellationToken);
+            }
+
+            if (remoteDirectoryMove is { OriginalTargetParent: null })
+            {
+                if (destination.RelativePath.Length != 0)
+                {
+                    throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable, directoryProof);
+                }
+                CloudLocalFileBinding root = new(directoryProof.ExpectedBinding.VolumeSerialNumber,
+                    directoryProof.ExpectedBinding.SyncRootFileId, directoryProof.ExpectedBinding.SyncRootFileId);
+                if (targetParent!.Binding != root)
+                {
+                    throw new IOException("The legacy remote directory move destination is outside its original sync root.");
+                }
             }
 
             sourceState = CloudItemInspector.Inspect(item.FullPath, item.Kind);
@@ -223,7 +255,7 @@ public sealed partial class CloudFileSystem
             try
             {
                 directoryProof = await PrepareDirectoryMoveCoreAsync(managedDirectory, (CloudDirectory)movedItem,
-                    operation, cancellationToken, remoteDirectoryMove).ConfigureAwait(false);
+                    operation, cancellationToken, remoteDirectoryMove, targetParent).ConfigureAwait(false);
             }
             catch (CloudDirectoryEvidenceUnavailableException)
             {
@@ -252,7 +284,9 @@ public sealed partial class CloudFileSystem
                 {
                     if (remoteDirectoryMove is not null)
                     {
-                        throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Metadata, directoryProof);
+                        using SafeFileHandle retainedSource = WindowsFileMetadata.Open(nativeSourcePath, preventDelete: true);
+                        ValidateRemoteDirectoryMoveSource(retainedSource, directoryProof!);
+                        throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Metadata, directoryProof, targetParent);
                     }
                     if (protection.EchoSuppressionId is Guid suppressionId)
                     {
@@ -276,7 +310,12 @@ public sealed partial class CloudFileSystem
                 }
                 else if (remoteDirectoryMove is not null)
                 {
-                    RenameRemoteDirectory(nativeSourcePath, movedItem.FullPath, directoryProof!, remoteProtection.HasValue, cancellationToken);
+                    if (ObserveRemoteDirectoryMoveParent(targetParentGuard!, destination) != targetParent)
+                    {
+                        throw new IOException("The remote directory move destination parent changed before rename.");
+                    }
+                    RenameRemoteDirectory(nativeSourcePath, movedItem.FullPath, directoryProof!, targetParent!,
+                        remoteProtection.HasValue, cancellationToken);
                 }
                 else
                 {
@@ -340,36 +379,54 @@ public sealed partial class CloudFileSystem
             statePlan.SourceEntries.Count);
     }
 
-    private void RenameRemoteDirectory(string source, string destination, CloudDirectoryMoveProof proof,
+    private RemoteDirectoryMoveParent ObserveRemoteDirectoryMoveParent(SafeFileHandle guard, CloudDirectory destination)
+    {
+        RemoteNamespaceObject parent = ObserveRemoteNamespaceObject(guard, directory: true, requireInSync: false);
+        if (!CloudDirectoryStateProjection.SamePath(parent.RelativePath, destination.RelativePath))
+        {
+            throw new IOException("The remote directory move destination parent is outside the requested path.");
+        }
+        return new(parent.Binding, parent.CreationTime);
+    }
+
+    private void RenameRemoteDirectory(string source, string destination, CloudDirectoryMoveProof proof, RemoteDirectoryMoveParent targetParent,
         bool requireInSync, CancellationToken cancellationToken)
     {
         // Bind the final checks and rename to the same directory object. Opening the source
         // again by name after validation could move a replacement into the remote target.
         using SafeFileHandle rename = WindowsFileMetadata.OpenForRename(source);
-        nint handle = rename.DangerousGetHandle();
-        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(handle, SyncRootPath);
+        DirectoryNativeObservation actual = ValidateRemoteDirectoryMoveSource(rename, proof);
+        if (requireInSync && !actual.InSync)
+        {
+            throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Move, proof, targetParent);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        WindowsFileMetadata.Rename(rename.DangerousGetHandle(), destination);
+    }
+
+    private DirectoryNativeObservation ValidateRemoteDirectoryMoveSource(SafeFileHandle source, CloudDirectoryMoveProof proof)
+    {
+        DirectoryNativeObservation actual = CloudDirectoryMoveEvidence.Capture(source.DangerousGetHandle(), SyncRootPath);
         if (!CloudDirectoryNativeValidation.MatchesProof(actual, proof) ||
             Path.GetRelativePath(SyncRootPath, actual.ActualPath) != proof.SourceRelativePath)
         {
             throw new IOException("The remote move directory no longer matches the original native source.");
         }
-        if (requireInSync && !actual.InSync)
-        {
-            throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Move, proof);
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        WindowsFileMetadata.Rename(handle, destination);
+        return actual;
     }
 
     private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, RemoteChangeRequest? Request, bool ForceApply = false)
     {
+        internal RemoteDirectoryMoveParent? OriginalTargetParent { get; init; }
         internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
     }
 
-    private sealed class RemoteDirectoryMoveConflictException(CloudRemoteConflictReason reason, CloudDirectoryMoveProof? proof = null) : Exception
+    private sealed class RemoteDirectoryMoveConflictException(CloudRemoteConflictReason reason, CloudDirectoryMoveProof? proof = null,
+        RemoteDirectoryMoveParent? targetParent = null) : Exception
     {
         internal CloudRemoteConflictReason Reason { get; } = reason;
         internal CloudDirectoryMoveProof? Proof { get; } = proof;
+        internal RemoteDirectoryMoveParent? TargetParent { get; } = targetParent;
     }
 
     private static bool HasManagedDirectoryRoot(LocalCloudItemInspection native,

@@ -158,36 +158,70 @@ internal sealed record RemoteMoveIntent(
 
 }
 
-internal sealed record RemoteDirectoryMoveIntent(CloudDirectoryMoveProof Proof, bool PreserveContent, bool ForceApply)
+internal sealed record RemoteDirectoryMoveParent(CloudLocalFileBinding Binding, long CreationTime);
+
+internal sealed record RemoteDirectoryMoveIntent(CloudDirectoryMoveProof Proof, bool PreserveContent, bool ForceApply,
+    RemoteDirectoryMoveParent? TargetParent)
 {
-    private const byte Version = 1;
-    private const int HeaderLength = 3;
+    private const byte PolicyVersion = 1;
+    private const byte ParentVersion = 2;
+    private const int PolicyHeaderLength = 3;
+    private const int ParentEvidenceLength = sizeof(ulong) + 16 + 16 + sizeof(long);
 
     internal byte[] Encode()
     {
-        byte[] proof = Proof.Encode();
-        byte[] value = new byte[HeaderLength + proof.Length];
-        value[0] = Version;
-        value[1] = PreserveContent ? (byte)1 : (byte)0;
-        value[2] = ForceApply ? (byte)1 : (byte)0;
-        proof.CopyTo(value.AsSpan(HeaderLength));
-        return value;
+        using MemoryStream stream = new();
+        using BinaryWriter writer = new(stream, CloudDirectoryEvidenceCodec.Utf8, leaveOpen: true);
+        writer.Write(TargetParent is null ? PolicyVersion : ParentVersion);
+        writer.Write(PreserveContent);
+        writer.Write(ForceApply);
+        if (TargetParent is { } parent)
+        {
+            writer.Write(parent.Binding.VolumeSerialNumber);
+            writer.Write(parent.Binding.SyncRootFileId.ToByteArray());
+            writer.Write(parent.Binding.LocalFileId.ToByteArray());
+            writer.Write(parent.CreationTime);
+        }
+        writer.Write(Proof.Encode());
+        return stream.ToArray();
     }
 
     internal static RemoteDirectoryMoveIntent Decode(ReadOnlySpan<byte> value)
     {
-        if (value.IsEmpty || value[0] != Version)
+        if (value.IsEmpty || value[0] is not (PolicyVersion or ParentVersion))
         {
             // An earlier preparation or a conflict holds only the canonical directory proof.
             // Bare batch proofs establish no authorization to bypass local preservation.
-            return new(CloudDirectoryMoveProof.Decode(value), PreserveContent: true, ForceApply: false);
+            return new(CloudDirectoryMoveProof.Decode(value), PreserveContent: true, ForceApply: false, TargetParent: null);
         }
 
-        if (value.Length <= HeaderLength || value[1] > 1 || value[2] > 1)
+        if (value.Length <= PolicyHeaderLength || value[1] > 1 || value[2] > 1)
         {
             throw new InvalidDataException("The remote directory move preparation policy is malformed.");
         }
 
-        return new(CloudDirectoryMoveProof.Decode(value[HeaderLength..]), value[1] == 1, value[2] == 1);
+        if (value[0] == PolicyVersion)
+        {
+            return new(CloudDirectoryMoveProof.Decode(value[PolicyHeaderLength..]), value[1] == 1, value[2] == 1, TargetParent: null);
+        }
+
+        int proofOffset = PolicyHeaderLength + ParentEvidenceLength;
+        if (value.Length <= proofOffset)
+        {
+            throw new InvalidDataException("The remote directory move parent evidence is missing or truncated.");
+        }
+        try
+        {
+            using MemoryStream stream = new(value[PolicyHeaderLength..proofOffset].ToArray(), writable: false);
+            using BinaryReader reader = new(stream, CloudDirectoryEvidenceCodec.Utf8);
+            CloudLocalFileBinding binding = new(reader.ReadUInt64(), CloudDirectoryEvidenceCodec.ReadGuid(reader),
+                CloudDirectoryEvidenceCodec.ReadGuid(reader));
+            RemoteDirectoryMoveParent parent = new(binding, reader.ReadInt64());
+            return new(CloudDirectoryMoveProof.Decode(value[proofOffset..]), value[1] == 1, value[2] == 1, parent);
+        }
+        catch (Exception exception) when (exception is ArgumentException or EndOfStreamException)
+        {
+            throw new InvalidDataException("The remote directory move parent evidence is malformed.", exception);
+        }
     }
 }

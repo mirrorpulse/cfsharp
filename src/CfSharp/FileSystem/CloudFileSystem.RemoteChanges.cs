@@ -182,7 +182,7 @@ public sealed partial class CloudFileSystem
                         PreserveUnsynchronizedLocalContent = pendingDirectoryMove.PreserveContent && !pendingDirectoryMove.ForceApply,
                     };
                     outcome = await CompletePreparedRemoteDirectoryMoveAsync(preparedChange, preparedOptions,
-                        pendingDirectoryMove.Proof, cancellationToken).ConfigureAwait(false);
+                        pendingDirectoryMove, cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -382,16 +382,16 @@ public sealed partial class CloudFileSystem
             : null;
         string? metadataProjectionName = retry.Kind == CloudRemoteChangeKind.MetadataUpdate
             ? RemoteMetadataProjection.ConflictName(conflictId) : null;
-        CloudDirectoryMoveProof? directoryMoveProof = retry is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory }
-            ? (await ReadRemoteDirectoryMoveIntentAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), retry,
-                preserveContent: null, cancellationToken).ConfigureAwait(false))?.Proof
+        RemoteDirectoryMoveIntent? directoryMoveIntent = retry is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory }
+            ? await ReadRemoteDirectoryMoveIntentAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), retry,
+                preserveContent: null, cancellationToken).ConfigureAwait(false)
             : null;
         bool metadataMove = retry.Kind == CloudRemoteChangeKind.Move && conflict.Reason == CloudRemoteConflictReason.Metadata;
         bool resolveFileMove = metadataMove && retry.ItemKind == CloudItemKind.File;
         RemoteEntryOutcome outcome;
-        if (directoryMoveProof is not null)
+        if (directoryMoveIntent is not null)
         {
-            outcome = await CompletePreparedRemoteDirectoryMoveAsync(retry, resolutionOptions, directoryMoveProof,
+            outcome = await CompletePreparedRemoteDirectoryMoveAsync(retry, resolutionOptions, directoryMoveIntent,
                 cancellationToken).ConfigureAwait(false);
         }
         else if (resolveFileMove)
@@ -450,7 +450,7 @@ public sealed partial class CloudFileSystem
             {
                 await transaction.Checkpoints.RemoveAsync(metadataProjectionName, cancellationToken).ConfigureAwait(false);
             }
-            if (directoryMoveProof is not null)
+            if (directoryMoveIntent is not null)
             {
                 await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
             }
@@ -1063,8 +1063,9 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<RemoteEntryOutcome> CompletePreparedRemoteDirectoryMoveAsync(CloudRemoteChange change,
-        CloudRemoteApplyOptions options, CloudDirectoryMoveProof proof, CancellationToken cancellationToken)
+        CloudRemoteApplyOptions options, RemoteDirectoryMoveIntent intent, CancellationToken cancellationToken)
     {
+        CloudDirectoryMoveProof proof = intent.Proof;
         CloudItemState? localState = (await ReadRemoteEntryContextAsync(change, cancellationToken).ConfigureAwait(false)).LocalState;
         if (localState is null || localState.IsTombstone || localState.Kind != CloudItemKind.Directory ||
             localState.ItemId != proof.RootItemId || localState.RemoteId != change.RemoteId ||
@@ -1081,7 +1082,7 @@ public sealed partial class CloudFileSystem
         }
 
         return await MoveTrackedRemoteItemAsync(change, localState, options, new(proof),
-            new(null, null), cancellationToken).ConfigureAwait(false);
+            new(null, null) { OriginalTargetParent = intent.TargetParent }, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<RemoteEntryOutcome> MoveTrackedRemoteItemAsync(CloudRemoteChange change, CloudItemState localState,
@@ -1127,7 +1128,8 @@ public sealed partial class CloudFileSystem
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, conflict.Reason)) with
                 {
                     DeferConflictResolution = true,
-                    DirectoryMoveProof = conflict.Proof,
+                    DirectoryMoveIntent = conflict.Proof is { } proof
+                        ? new(proof, PreserveContent: true, ForceApply: false, conflict.TargetParent) : null,
                 };
             }
             throw;
@@ -1779,10 +1781,10 @@ public sealed partial class CloudFileSystem
                     EncodeConflict(outcome.Conflict),
                     outcome.Conflict.DetectedAt),
                 cancellationToken).ConfigureAwait(false);
-            if (outcome.DirectoryMoveProof is { } directoryMoveProof)
+            if (outcome.DirectoryMoveIntent is { } directoryMoveIntent)
             {
                 await transaction.Checkpoints.UpsertAsync(new(RemoteMoveIntent.DirectoryConflictName(id),
-                    directoryMoveProof.Encode(), outcome.Conflict.DetectedAt), cancellationToken).ConfigureAwait(false);
+                    directoryMoveIntent.Encode(), outcome.Conflict.DetectedAt), cancellationToken).ConfigureAwait(false);
             }
             if (outcome.FileMoveIntent is { } fileMoveIntent)
             {
@@ -2084,7 +2086,7 @@ public sealed partial class CloudFileSystem
         CloudRemoteConflict? Conflict)
     {
         internal bool DeferConflictResolution { get; init; }
-        internal CloudDirectoryMoveProof? DirectoryMoveProof { get; init; }
+        internal RemoteDirectoryMoveIntent? DirectoryMoveIntent { get; init; }
         internal RemoteMoveIntent? FileMoveIntent { get; init; }
         internal RemoteMetadataIntent? MetadataIntent { get; init; }
         internal RemoteMetadataProjection? RecoveredMetadataProjection { get; init; }

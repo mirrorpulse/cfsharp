@@ -1760,8 +1760,7 @@ public sealed partial class CloudContentConfirmationTests
                         "staging-after" or "staging-paused-after" => staged is not null,
                         "file-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
-                        "directory-move-prepared" => await Checkpoints.GetAsync(
-                            CloudDirectoryMoveEvidence.IntentName(PreparedDirectoryMoveSource, PreparedDirectoryMoveTarget), cancellationToken) is not null,
+                        "directory-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
                         "directory-move-outcome-before" =>
                             (await RemoteBatches.GetAsync(DirectoryMoveOutcomeBatchId, cancellationToken))?.AppliedEntryCount == 1,
                         "remote-creation-prepared" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))

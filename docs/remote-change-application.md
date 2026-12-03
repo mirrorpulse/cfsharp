@@ -506,6 +506,12 @@ ID leave it unresolved. Reconcile the observed paths before issuing a fresh move
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
+Directory preparation also retains the destination parent's native identity. Replay checks it
+before recovery and holds the parent through rename and projection. The same parent evidence
+is used for explicit resolution if the move becomes a conflict. A legacy preparation without
+parent evidence can finish an already-proven rename, or issue a pending rename into its proven
+sync root. A still-unmoved legacy entry targeting a nested directory records a
+`DirectoryMoveRecoveryUnavailable` conflict, which the application can reconcile and dismiss.
 Directory preparation retains the original proof, preservation option, and any inline `KeepRemote`
 authorization for that batch entry. Replay rejects a changed preservation option before moving
 the directory or advancing the cursor. A legacy preparation containing only a proof supports

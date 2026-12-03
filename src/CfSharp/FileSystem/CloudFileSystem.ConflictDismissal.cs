@@ -107,12 +107,12 @@ public sealed partial class CloudFileSystem
             return;
         }
 
-        CloudDirectoryMoveProof proof = CloudDirectoryMoveProof.Decode(saved.Value.Span);
+        CloudDirectoryMoveProof proof = RemoteDirectoryMoveIntent.Decode(saved.Value.Span).Proof;
         string indexName = CloudDirectoryMoveEvidence.IntentName(proof.SourceRelativePath, proof.DestinationRelativePath);
         CloudStateCheckpoint? indexed = await checkpoints.GetAsync(indexName, cancellationToken).ConfigureAwait(false);
         // A completed move still needs its index for late rename notifications. A later
         // preparation can also have replaced this index with its own independent proof.
-        if (indexed is not null && indexed.Value.Span.SequenceEqual(saved.Value.Span) &&
+        if (indexed is not null && indexed.Value.Span.SequenceEqual(proof.Encode()) &&
             await checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId), cancellationToken).ConfigureAwait(false) is null)
         {
             await checkpoints.RemoveAsync(indexName, cancellationToken).ConfigureAwait(false);
