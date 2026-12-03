@@ -8,7 +8,7 @@ internal sealed record RemoteCreationIntent(
     Guid StoreScope = default, string? RootPath = null, IReadOnlyList<RemoteNamespaceObject>? Parents = null,
     RemoteNamespaceObject? CreatedObject = null, bool PreserveContent = true,
     CloudRemoteConflictDecision? Resolution = null, uint? Attributes = null, byte[]? LocalOperationsFingerprint = null,
-    bool? NativeCreateStarted = null)
+    bool? NativeCreateStarted = null, Guid? ResolutionConflictId = null)
 {
     internal const string Prefix = "cfsharp/remote-creation/v1";
     internal const string ObservationsPrefix = "cfsharp/remote-creation-observations/v1";
@@ -43,9 +43,15 @@ internal sealed record RemoteCreationIntent(
 
     internal byte[] Encode()
     {
+        // A zero ID identifies an inline resolver. Null means an older record carried
+        // no provenance, or no resolver was involved.
+        if (ResolutionConflictId.HasValue && (Resolution is null || !NativeCreateStarted.HasValue || Parents is null))
+        {
+            throw new InvalidDataException("The creation lacks a resolution to bind to this conflict.");
+        }
         using MemoryStream stream = new();
         using BinaryWriter writer = new(stream, CloudDirectoryEvidenceCodec.Utf8, leaveOpen: true);
-        writer.Write(Parents is null ? 1 : NativeCreateStarted.HasValue ? 5 : 4);
+        writer.Write(Parents is null ? 1 : ResolutionConflictId.HasValue ? 6 : NativeCreateStarted.HasValue ? 5 : 4);
         writer.Write(RelativePath);
         writer.Write((int)Kind);
         writer.Write(Committed);
@@ -71,6 +77,7 @@ internal sealed record RemoteCreationIntent(
             if (LocalOperationsFingerprint is not { Length: 32 }) { throw new InvalidDataException("The creation preparation lacks its local journal binding."); }
             writer.Write(LocalOperationsFingerprint);
             if (NativeCreateStarted is bool started) { writer.Write(started); }
+            if (ResolutionConflictId is Guid conflictId) { writer.Write(conflictId.ToByteArray()); }
         }
         long preparedLength = stream.Length;
         if (Parents is not null && CreatedObject is null)
@@ -100,7 +107,7 @@ internal sealed record RemoteCreationIntent(
             using MemoryStream stream = new(bytes.ToArray(), writable: false);
             using BinaryReader reader = new(stream, CloudDirectoryEvidenceCodec.Utf8);
             int version = reader.ReadInt32();
-            if (version is < 1 or > 5)
+            if (version is < 1 or > 6)
             {
                 throw new InvalidDataException("Unsupported remote creation intent version.");
             }
@@ -167,18 +174,21 @@ internal sealed record RemoteCreationIntent(
                 if (operations.Length != 32) { throw new InvalidDataException("Invalid creation journal binding length."); }
             }
             // An older intent without a receipt carries no proof that native creation never started.
-            byte? attempt = version == 5 ? reader.ReadByte() : null;
+            byte? attempt = version >= 5 ? reader.ReadByte() : null;
             if (attempt > 1 || (attempt == 0 && (committed || created is not null)))
             {
                 throw new InvalidDataException("The creation attempt state is invalid.");
             }
             bool? nativeCreateStarted = attempt.HasValue ? attempt == 1 : null;
+            Guid? conflictId = version >= 6 ? new Guid(reader.ReadBytes(16)) : null;
+            if (conflictId.HasValue && resolution is null)
+            { throw new InvalidDataException("The creation conflict has no original resolution."); }
             if (stream.Position != stream.Length || fingerprint.Length != 32)
             {
                 throw new InvalidDataException("Invalid creation evidence boundary.");
             }
             return new(path, kind, identity, fingerprint, committed, scope, root, parents, created, preserve, resolution, attributes, operations,
-                nativeCreateStarted);
+                nativeCreateStarted, conflictId);
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or NotSupportedException or FormatException)
         {

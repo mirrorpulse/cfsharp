@@ -411,7 +411,7 @@ public sealed partial class CloudFileSystem
                 resolutionOptions,
                 cancellationToken,
                 deleteRequest,
-                new(conflict.Change, resolution.Decision),
+                new(conflict.Change, resolution.Decision, conflictId),
                 metadataProjectionName).ConfigureAwait(false);
         }
         if (outcome.Status is not CloudRemoteApplyEntryStatus.Applied)
@@ -697,17 +697,28 @@ public sealed partial class CloudFileSystem
         if (change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert)
         {
             CloudRemoteChange original = creationResolution?.Original ?? change;
-            RemoteCreationIntent? pending = await ReadRemoteCreationIntentAsync(original, cancellationToken)
+            (RemoteCreationIntent? pending, bool reconciled) = await ReadRemoteCreationReplayAsync(original, cancellationToken)
                 .ConfigureAwait(false);
+            if (reconciled)
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(original, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired)) with
+                {
+                    DeferConflictResolution = true,
+                };
+            }
             if (pending is not null)
             {
+                if (pending.ResolutionConflictId is Guid owner && owner != (creationResolution?.ConflictId ?? Guid.Empty))
+                {
+                    throw new IOException("The pending creation belongs to another conflict resolution or its original batch.");
+                }
                 if (creationResolution is not null && (pending.Resolution != creationResolution.Decision ||
                     (pending.Resolution == CloudRemoteConflictDecision.KeepBoth && pending.RelativePath != change.RelativePath)))
                 {
                     throw new InvalidDataException("The requested conflict decision differs from the original retained creation authorization.");
                 }
                 return await CreateRemotePlaceholderCoordinatedAsync(pending.EffectiveChange(original), pending.Identity.ItemId,
-                    options, pending, original, pending.Resolution, cancellationToken).ConfigureAwait(false);
+                    options, pending, original, pending.Resolution, pending.ResolutionConflictId, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -870,7 +881,8 @@ public sealed partial class CloudFileSystem
         if (upsert && (context.LocalState is null || !localExists))
         {
             return await CreateRemotePlaceholderCoordinatedAsync(change, itemId, options, pending: null,
-                creationResolution?.Original ?? change, creationResolution?.Decision, cancellationToken).ConfigureAwait(false);
+                creationResolution?.Original ?? change, creationResolution?.Decision, creationResolution?.ConflictId,
+                cancellationToken).ConfigureAwait(false);
         }
 
         // Register suppression only after all conflict checks that can return
@@ -2080,7 +2092,7 @@ public sealed partial class CloudFileSystem
         CloudItemState? ByPreviousPath,
         IReadOnlyList<CloudOperationJournalEntry> LocalOperations);
 
-    private sealed record RemoteCreationResolution(CloudRemoteChange Original, CloudRemoteConflictDecision Decision);
+    private sealed record RemoteCreationResolution(CloudRemoteChange Original, CloudRemoteConflictDecision Decision, Guid? ConflictId = null);
 
     private sealed record RemoteEntryOutcome(
         CloudRemoteApplyEntryStatus Status,

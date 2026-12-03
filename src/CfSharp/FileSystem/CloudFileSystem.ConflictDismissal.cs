@@ -21,6 +21,9 @@ public sealed partial class CloudFileSystem
     /// does not claim that an unknown identifier was successfully resolved by some other action.
     /// Dismissing an interrupted metadata resolution closes its recovery evidence. Any pending
     /// local observations and their full reconciliation requirements are preserved.
+    /// Dismissing an interrupted standalone creation retires its preparation for this conflict.
+    /// If native creation may have run, the evidence and creation identity protections persist
+    /// and the feed requires a new full rescan.
     /// Dismissing an interrupted file move resolution leaves both paths protected until full reconciliation.
     /// Dismissing a directory move conflict retires its unfinished path index when it still identifies
     /// that conflict's preparation. Completed evidence and other preparations remain available.
@@ -69,6 +72,8 @@ public sealed partial class CloudFileSystem
             // Only dismiss a valid remote envelope. Arbitrary custom/local conflict payloads
             // must not be silently removed by a remote-only API.
             CloudRemoteConflict remote = await DecodeRemoteConflictAsync(conflict, transaction, cancellationToken).ConfigureAwait(false);
+            bool retiredCreation = remote.Change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert &&
+                await DismissRemoteCreationResolutionAsync(transaction, remote.Change, conflictId, cancellationToken).ConfigureAwait(false);
             if (remote.Change.Kind == CloudRemoteChangeKind.MetadataUpdate)
             {
                 await DismissRemoteMetadataEvidenceAsync(transaction.Checkpoints, conflictId, cancellationToken).ConfigureAwait(false);
@@ -88,7 +93,14 @@ public sealed partial class CloudFileSystem
                 new CloudStateCheckpoint(receiptName, new byte[] { 1 }, DateTimeOffset.UtcNow), cancellationToken)
                 .ConfigureAwait(false);
             await transaction.Conflicts.RemoveAsync(conflictId, cancellationToken).ConfigureAwait(false);
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            if (retiredCreation)
+            {
+                await CommitRemoteCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
             return CloudRemoteConflictDismissalStatus.Dismissed;
         }
         finally

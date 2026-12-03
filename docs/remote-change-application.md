@@ -607,6 +607,14 @@ intact. The preparation is archived outside the active recovery fence. The origi
 remote ID remain protected from another native birth, including after conflict dismissal.
 Repeat the unchanged call to read the durable prefix after an uncertain commit. Start a fresh
 full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
+For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use
+`DismissRemoteConflictAsync` with the original conflict ID. Dismissal closes the creation
+preparation and conflict together. It keeps any native object, archives evidence of a possible
+creation, and retains the chosen identity and original request against another birth.
+For a preparation from an older owner that already dismissed the conflict, call
+`ReconcileRemoteCreationAsync` with the exact original batch and entry. It closes the retained
+resolution without advancing the already processed cursor. Both paths require a fresh full
+rescan before resuming local journal delivery.
 The guards authenticate namespace objects; they do not claim atomic exclusion of arbitrary future
 external metadata writes. Late path-only Delete notifications with a present successor require
 reconciliation instead of tombstoning the successor. Old journal and ACK identities remain bound

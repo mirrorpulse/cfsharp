@@ -257,6 +257,113 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public async Task DismissingStandaloneCreationWithoutReceiptReleasesLocalJournal(bool directory, bool keepBoth,
+        bool dismissedByOlderVersion)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(35));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChange original = root.SuccessorBatch.Changes[0];
+        CloudRemoteChange change = new(original.ChangeId, original.Kind, original.RemoteId, original.RemoteRevision,
+            original.ItemKind, original.RelativePath, original.ItemId, previousRemoteRevision: "missing-revision",
+            length: original.Length, metadata: original.Metadata);
+        CloudRemoteChangeBatch batch = new("successor", new byte[] { 2 }, [change], new byte[] { 3 });
+        CloudRemoteApplyResult initial = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Guid conflictId = Assert.Single(initial.ConflictIds);
+        Assert.Equal(batch.FinalCursor.ToArray(), initial.SafeCursor.ToArray());
+        string actualPath = keepBoth ? "kept-copy" : root.Target;
+        CloudRemoteConflictResolution resolution = keepBoth ? new(CloudRemoteConflictDecision.KeepBoth, actualPath) :
+            new(CloudRemoteConflictDecision.KeepRemote);
+        CloudItem AtTarget() => directory ? root.FileSystem.GetDirectory(actualPath) : root.FileSystem.GetFile(actualPath);
+        root.Factory.Boundary = "native-before";
+        Assert.Same(root.Factory.Error, await Assert.ThrowsAsync<IOException>(() =>
+            root.FileSystem.ResolveRemoteConflictAsync(conflictId, resolution, token).AsTask()));
+        CloudItemSnapshot before = await AtTarget().InspectAsync(token);
+        Assert.True(before.Exists);
+        CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(before.PlaceholderIdentity.Span);
+        Guid operationId = Guid.NewGuid();
+        Guid otherConflictId = Guid.NewGuid();
+        await using (ICloudStateTransaction seed = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            await seed.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
+                new LocalChangePayload("local-pending.bin", null, false, now).Encode(), now), token);
+            string name = RemoteCreationIntent.Name(change);
+            CloudStateCheckpoint checkpoint = Assert.IsType<CloudStateCheckpoint>(await seed.Checkpoints.GetAsync(name, token));
+            RemoteCreationIntent intent = RemoteCreationIntent.Decode(checkpoint.Value);
+            Assert.Equal(conflictId, intent.ResolutionConflictId);
+            Assert.Null(intent.CreatedObject);
+            if (dismissedByOlderVersion)
+            {
+                // An older dismissal could remove the conflict while leaving its unscoped v5 creation pending.
+                await seed.Checkpoints.UpsertAsync(new(name, (intent with { ResolutionConflictId = null }).Encode(), now), token);
+                await seed.Checkpoints.UpsertAsync(new("cfsharp/remote-conflict-dismissals/v1/" + conflictId.ToString("N"), [1], now), token);
+                await seed.Conflicts.RemoveAsync(conflictId, token);
+            }
+            else
+            {
+                CloudConflictState existing = Assert.IsType<CloudConflictState>(await seed.Conflicts.GetAsync(conflictId, token));
+                await seed.Conflicts.UpsertAsync(new(otherConflictId, existing.ItemId, existing.Kind, existing.Payload.Span, now), token);
+            }
+            await seed.CommitAsync(token);
+        }
+
+        await root.RestartAsync();
+        if (!dismissedByOlderVersion)
+        {
+            IOException lost = await Assert.ThrowsAsync<IOException>(() => root.FileSystem.ResolveRemoteConflictAsync(conflictId, resolution, token).AsTask());
+            Assert.Contains(nameof(CloudFileSystem.DismissRemoteConflictAsync), lost.Message);
+            Assert.Contains(conflictId.ToString(), lost.Message);
+            await Assert.ThrowsAsync<IOException>(() => root.FileSystem.ResolveRemoteConflictAsync(otherConflictId, resolution, token).AsTask());
+            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(otherConflictId, token));
+            CloudRemoteApplyResult processed = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
+            Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, Assert.Single(processed.Entries).Status);
+        }
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        CloudLocalChangeRescan stale = feed.BeginFullRescan();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());
+        if (dismissedByOlderVersion)
+        {
+            CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
+            Assert.Equal(batch.FinalCursor.ToArray(), closed.SafeCursor.ToArray());
+            Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(closed.Entries).Conflict!.Reason);
+            Assert.Single(closed.ConflictIds);
+        }
+        else
+        {
+            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+        }
+        Assert.Equal(CloudRemoteConflictDismissalStatus.AlreadyDismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange retained = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
+        Assert.Equal(operationId, retained.OperationId);
+        CloudItemSnapshot after = await AtTarget().InspectAsync(token);
+        Assert.Equal(before.LocalBinding, after.LocalBinding);
+        Assert.Equal(identity, CloudPlaceholderIdentity.Decode(after.PlaceholderIdentity.Span));
+        await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Empty(await verify.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, token));
+            Assert.NotNull(await verify.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledName(change), token));
+            Assert.Null(await verify.Items.GetByItemIdAsync(identity.ItemId, token));
+        }
+
+        CloudRemoteChangeBatch originalAgain = new("original-again", new byte[] { 3 }, [change], new byte[] { 4 });
+        CloudRemoteApplyResult originalReplay = await root.FileSystem.ApplyRemoteChangesAsync(originalAgain, cancellationToken: token);
+        Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(originalReplay.Entries).Conflict!.Reason);
+        CloudRemoteApplyResult effectiveReplay = await root.FileSystem.ApplyRemoteChangesAsync(
+            root.Birth("effective-again", identity.ItemId, identity.RemoteId, "v4", 7, 4, 5, "another-path"), cancellationToken: token);
+        Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(effectiveReplay.Entries).Conflict!.Reason);
+        Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, "another-path")));
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

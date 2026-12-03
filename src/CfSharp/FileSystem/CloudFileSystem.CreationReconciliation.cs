@@ -24,6 +24,9 @@ public sealed partial class CloudFileSystem
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
     /// Complete a new full-rescan boundary and acknowledge it before resuming local journal delivery.
+    /// Dismiss a standalone resolution using its original conflict ID. For an older unscoped resolution whose
+    /// original batch entry has already been processed, this method can close a matching attempt without a receipt
+    /// without advancing the batch again. This also works if an older owner already dismissed the original conflict.
     /// </remarks>
     public async ValueTask<CloudRemoteApplyResult> ReconcileRemoteCreationAsync(CloudRemoteChangeBatch batch,
         int entryIndex, CancellationToken cancellationToken = default)
@@ -51,45 +54,98 @@ public sealed partial class CloudFileSystem
             ValidateReconciliationProgress(batch, progress);
             await ValidateAcceptedRemoteIdentitiesAsync(transaction, batch, progress.AppliedEntryCount, cancellationToken).ConfigureAwait(false);
             if (progress.AppliedEntryCount > entryIndex)
-            { return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null); }
+            {
+                RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
+                    ignoreMismatchedChange: true).ConfigureAwait(false);
+                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null, NativeCreateStarted: not false })
+                {
+                    return await CloseUncertainRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null);
+            }
             if (progress.AppliedEntryCount != entryIndex)
             { throw new InvalidOperationException("The creation is not the next entry in the original batch."); }
 
             RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
             if (intent is null || intent.CreatedObject is not null || intent.NativeCreateStarted == false)
             { throw new InvalidOperationException("The upsert has no uncertain creation without a native receipt. Use ordinary replay."); }
+            if (intent.ResolutionConflictId is Guid ownerId && ownerId != Guid.Empty)
+            {
+                throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
+            }
 
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
-            CloudRemoteConflict conflict = new(change, owner, CloudRemoteConflictReason.RemoteCreationReconciliationRequired, now);
-            Guid conflictId = Guid.NewGuid();
-            await transaction.Conflicts.UpsertAsync(new(conflictId, owner?.ItemId, ToDurableConflictKind(conflict.Reason),
-                EncodeConflict(conflict), now), cancellationToken).ConfigureAwait(false);
+            return await CloseUncertainRemoteCreationAsync(transaction, batch, progress, entryIndex, intent, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally { _remoteApplyGate.Release(); }
+    }
+
+    private async ValueTask<CloudRemoteApplyResult> CloseUncertainRemoteCreationAsync(ICloudStateTransaction transaction,
+        CloudRemoteChangeBatch batch, CloudRemoteBatchState progress, int entryIndex, RemoteCreationIntent intent, CancellationToken cancellationToken)
+    {
+        CloudRemoteChange change = batch.Changes[entryIndex];
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
+        CloudRemoteConflict conflict = new(change, owner, CloudRemoteConflictReason.RemoteCreationReconciliationRequired, now);
+        Guid conflictId = Guid.NewGuid();
+        await transaction.Conflicts.UpsertAsync(new(conflictId, owner?.ItemId, ToDurableConflictKind(conflict.Reason),
+            EncodeConflict(conflict), now), cancellationToken).ConfigureAwait(false);
+        if (progress.AppliedEntryCount == entryIndex)
+        {
             if (change.ItemId.HasValue)
             {
                 await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.IdentityConflictName(batch.BatchId, entryIndex),
                     batch.Fingerprint.Span, now), cancellationToken).ConfigureAwait(false);
             }
-
             int prefix = entryIndex + 1;
-            CloudRemoteBatchState next = new(batch.BatchId, ReconciliationCursor(batch, prefix).Span, prefix, batch.Changes.Count,
+            progress = new(batch.BatchId, ReconciliationCursor(batch, prefix).Span, prefix, batch.Changes.Count,
                 prefix == batch.Changes.Count ? CloudRemoteBatchStatus.Applied : CloudRemoteBatchStatus.Applying,
                 progress.Payload.Span, now, batch.Fingerprint, change.ChangeId);
-            await transaction.RemoteBatches.UpsertAsync(next, cancellationToken).ConfigureAwait(false);
-            await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledName(change), intent.Encode(), now),
-                cancellationToken).ConfigureAwait(false);
-            await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledItemName(intent.Identity.ItemId), [1], now),
-                cancellationToken).ConfigureAwait(false);
-            await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledRemoteName(intent.Identity.RemoteId), [1], now),
-                cancellationToken).ConfigureAwait(false);
-            await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
-            await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
-            _metadataEchoAuthority.TrackReconciliationChange();
-            try { await transaction.CommitAsync(cancellationToken).ConfigureAwait(false); }
-            finally { Volatile.Read(ref _localChangeFeed)?.SignalAvailable(); }
-            return CreateReconciliationApplyResult(batch, next, entryIndex, conflict, conflictId);
+            await transaction.RemoteBatches.UpsertAsync(progress, cancellationToken).ConfigureAwait(false);
         }
-        finally { _remoteApplyGate.Release(); }
+        await ArchiveUncertainRemoteCreationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false);
+        await CommitRemoteCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
+        return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict, conflictId);
+    }
+
+    private async ValueTask<bool> DismissRemoteCreationResolutionAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+        Guid conflictId, CancellationToken cancellationToken)
+    {
+        RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
+            ignoreMismatchedChange: true).ConfigureAwait(false);
+        if (intent?.Resolution is null || (intent.ResolutionConflictId is Guid owner && owner != conflictId))
+        { return false; }
+
+        if (intent.NativeCreateStarted == false)
+        {
+            await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await ArchiveUncertainRemoteCreationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+        }
+        return true;
+    }
+
+    private async ValueTask ArchiveUncertainRemoteCreationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+        RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledName(change), intent.Encode(), now),
+            cancellationToken).ConfigureAwait(false);
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledItemName(intent.Identity.ItemId), [1], now),
+            cancellationToken).ConfigureAwait(false);
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledRemoteName(intent.Identity.RemoteId), [1], now),
+            cancellationToken).ConfigureAwait(false);
+        await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
+        await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
+        _metadataEchoAuthority.TrackReconciliationChange();
+    }
+
+    private async ValueTask CommitRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CancellationToken cancellationToken)
+    {
+        try { await transaction.CommitAsync(cancellationToken).ConfigureAwait(false); }
+        finally { Volatile.Read(ref _localChangeFeed)?.SignalAvailable(); }
     }
 
     private static async ValueTask<bool> RequiresRemoteCreationReconciliationAsync(ICloudStateTransaction transaction,

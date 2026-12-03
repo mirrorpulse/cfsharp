@@ -68,16 +68,18 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private async ValueTask<RemoteCreationIntent?> ReadRemoteCreationIntentAsync(
+    private async ValueTask<(RemoteCreationIntent? Pending, bool Reconciled)> ReadRemoteCreationReplayAsync(
         CloudRemoteChange change, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        return await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
+        RemoteCreationIntent? pending = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
+        return (pending, pending is null && await transaction.Checkpoints.GetAsync(
+            RemoteCreationIntent.ReconciledName(change), cancellationToken).ConfigureAwait(false) is not null);
     }
 
     private async ValueTask<RemoteCreationIntent?> ReadRemoteCreationIntentCoreAsync(
-        ICloudStateTransaction transaction, CloudRemoteChange change, CancellationToken cancellationToken)
+        ICloudStateTransaction transaction, CloudRemoteChange change, CancellationToken cancellationToken, bool ignoreMismatchedChange = false)
     {
         CloudStateCheckpoint? checkpoint = await transaction.Checkpoints
             .GetAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
@@ -85,6 +87,7 @@ public sealed partial class CloudFileSystem
         RemoteCreationIntent intent = RemoteCreationIntent.Decode(checkpoint.Value);
         if (!intent.Fingerprint.AsSpan().SequenceEqual(RemoteCreationIntent.GetFingerprint(change)))
         {
+            if (ignoreMismatchedChange) { return null; }
             throw new ArgumentException("The remote change differs from its pending creation intent.", nameof(change));
         }
         bool copy = intent.Resolution == CloudRemoteConflictDecision.KeepBoth;
@@ -104,7 +107,7 @@ public sealed partial class CloudFileSystem
     private async ValueTask<RemoteEntryOutcome> CreateRemotePlaceholderCoordinatedAsync(
         CloudRemoteChange change, Guid itemId, CloudRemoteApplyOptions options,
         RemoteCreationIntent? pending, CloudRemoteChange original,
-        CloudRemoteConflictDecision? resolution, CancellationToken cancellationToken)
+        CloudRemoteConflictDecision? resolution, Guid? resolutionConflictId, CancellationToken cancellationToken)
     {
         string fullPath = ToFullPath(change.RelativePath);
         using CloudFileSystemOperationLease operation = await AcquireOperationAsync(
@@ -141,7 +144,8 @@ public sealed partial class CloudFileSystem
                 SyncRootPath, parents.Parents, PreserveContent: options.PreserveUnsynchronizedLocalContent, Resolution: resolution,
                 LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations(
                     await ReadValidatedRemoteLocalOperationsAsync(preparation, itemId, int.MaxValue, cancellationToken).ConfigureAwait(false)),
-                NativeCreateStarted: false);
+                NativeCreateStarted: false,
+                ResolutionConflictId: resolution is null ? null : resolutionConflictId ?? Guid.Empty);
             await preparation.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
             await preparation.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -210,8 +214,10 @@ public sealed partial class CloudFileSystem
             }
             if (intent.NativeCreateStarted == true)
             {
-                throw new IOException("The original native creation may have completed without a receipt. " +
-                    $"Call {nameof(ReconcileRemoteCreationAsync)} to close the batch entry without creating another object.");
+                string recovery = intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty
+                    ? $"Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution."
+                    : $"Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.";
+                throw new IOException("The original native creation may have completed without a receipt. " + recovery);
             }
             (long? usn, CloudRemoteConflict? conflict) = await CreateNativeRemotePlaceholderAsync(change, intent, name, fullPath,
                 cancellationToken).ConfigureAwait(false);
