@@ -105,7 +105,7 @@ public sealed partial class CloudFileSystem
             await transaction.RemoteBatches.UpsertAsync(progress, cancellationToken).ConfigureAwait(false);
         }
         await ArchiveUncertainRemoteCreationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false);
-        await CommitRemoteCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
+        await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
         return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict, conflictId);
     }
 
@@ -142,7 +142,7 @@ public sealed partial class CloudFileSystem
         _metadataEchoAuthority.TrackReconciliationChange();
     }
 
-    private async ValueTask CommitRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CancellationToken cancellationToken)
+    private async ValueTask CommitAndSignalLocalChangeFeedAsync(ICloudStateTransaction transaction, CancellationToken cancellationToken)
     {
         try { await transaction.CommitAsync(cancellationToken).ConfigureAwait(false); }
         finally { Volatile.Read(ref _localChangeFeed)?.SignalAvailable(); }

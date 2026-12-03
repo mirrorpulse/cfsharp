@@ -167,12 +167,13 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, false)]
-    [InlineData(false, false, true)]
-    public async Task KeepRemoteAfterPreparedMoveConflictRejectsReplacementSource(bool directory, bool legacy, bool dismiss)
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(false, false, true, true)]
+    public async Task KeepRemoteAfterPreparedMoveConflictRejectsReplacementSource(bool directory, bool legacy, bool dismiss, bool waitForDismissal)
     {
         MetadataFaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path,
@@ -284,17 +285,41 @@ public sealed partial class CloudContentConfirmationTests
                     owner.RemoteRevision, owner.LocalFileId, owner.IsTombstone, owner.UpdatedAt.AddSeconds(1)), token);
                 await write.CommitAsync(token);
             }
+            await using CloudLocalChangeFeed? waitingFeed = waitForDismissal
+                ? fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource())
+                : null;
+            Task<CloudLocalChangeBatch>? waiting = null;
+            if (waitingFeed is not null)
+            {
+                await waitingFeed.StartAsync(token);
+                await waitingFeed.AcknowledgeAsync([observation.OperationId], token);
+                Assert.False((await waitingFeed.BeginScanAsync(token)).RequiresFullRescan);
+                waiting = waitingFeed.ReadBatchAsync(token).AsTask();
+                Assert.False(waiting.IsCompleted);
+            }
+
             factory.FailFileMoveConflictRemoval = conflictId;
             IOException interrupted = await Assert.ThrowsAsync<IOException>(() =>
                 fixture.System.ResolveRemoteConflictAsync(conflictId, keepRemote, token).AsTask());
             Assert.Equal("Injected file move conflict outcome failure.", interrupted.Message);
             Assert.Equal(originalBinding, (await fixture.System.GetFile(target).InspectAsync(token)).LocalBinding);
+            if (waiting is not null)
+            {
+                Assert.False(waiting.IsCompleted);
+                Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+                CloudLocalChangeBatch notice = await waiting.WaitAsync(TimeSpan.FromSeconds(5), token);
+                Assert.True(notice.RequiresFullRescan);
+                Assert.Empty(notice.Changes);
+            }
             await fixture.RestartAsync();
         }
 
         if (dismiss)
         {
-            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+            if (!waitForDismissal)
+            {
+                Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await fixture.System.DismissRemoteConflictAsync(conflictId, token));
+            }
             await using (ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token))
             {
                 Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(original), token));
@@ -319,7 +344,7 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Null(await verify.Conflicts.GetAsync(conflictId, token));
         Assert.Null(await verify.Checkpoints.GetAsync(conflictEvidence, token));
         Assert.Null(await verify.Checkpoints.GetAsync(RemoteMoveIntent.FileResolutionName(conflictId), token));
-        Assert.NotNull(await verify.Operations.GetAsync(observation.OperationId, token));
+        Assert.Equal(!waitForDismissal, await verify.Operations.GetAsync(observation.OperationId, token) is not null);
     }
 
     private sealed class KeepRemoteMoveResolver(Action<CloudRemoteConflict>? beforeDecision = null) : ICloudRemoteConflictResolver

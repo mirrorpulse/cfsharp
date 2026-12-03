@@ -72,7 +72,7 @@ public sealed partial class CloudFileSystem
             // Only dismiss a valid remote envelope. Arbitrary custom/local conflict payloads
             // must not be silently removed by a remote-only API.
             CloudRemoteConflict remote = await DecodeRemoteConflictAsync(conflict, transaction, cancellationToken).ConfigureAwait(false);
-            bool retiredCreation = remote.Change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert &&
+            bool signalFeed = remote.Change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert &&
                 await DismissRemoteCreationResolutionAsync(transaction, remote.Change, conflictId, cancellationToken).ConfigureAwait(false);
             if (remote.Change.Kind == CloudRemoteChangeKind.MetadataUpdate)
             {
@@ -86,16 +86,16 @@ public sealed partial class CloudFileSystem
                 }
                 else
                 {
-                    await DismissRemoteFileMoveEvidenceAsync(transaction, conflictId, cancellationToken).ConfigureAwait(false);
+                    signalFeed = await DismissRemoteFileMoveEvidenceAsync(transaction, conflictId, cancellationToken).ConfigureAwait(false);
                 }
             }
             await transaction.Checkpoints.UpsertAsync(
                 new CloudStateCheckpoint(receiptName, new byte[] { 1 }, DateTimeOffset.UtcNow), cancellationToken)
                 .ConfigureAwait(false);
             await transaction.Conflicts.RemoveAsync(conflictId, cancellationToken).ConfigureAwait(false);
-            if (retiredCreation)
+            if (signalFeed)
             {
-                await CommitRemoteCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
+                await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
             }
             else
             {
@@ -133,7 +133,7 @@ public sealed partial class CloudFileSystem
         await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask DismissRemoteFileMoveEvidenceAsync(ICloudStateTransaction transaction, Guid conflictId,
+    private async ValueTask<bool> DismissRemoteFileMoveEvidenceAsync(ICloudStateTransaction transaction, Guid conflictId,
         CancellationToken cancellationToken)
     {
         string resolutionName = RemoteMoveIntent.FileResolutionName(conflictId);
@@ -154,5 +154,6 @@ public sealed partial class CloudFileSystem
             await transaction.Checkpoints.RemoveAsync(resolutionName, cancellationToken).ConfigureAwait(false);
         }
         await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.FileConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+        return resolution is not null;
     }
 }
