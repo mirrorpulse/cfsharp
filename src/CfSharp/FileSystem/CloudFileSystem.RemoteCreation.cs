@@ -6,6 +6,9 @@ namespace CfSharp;
 
 public sealed partial class CloudFileSystem
 {
+    private const int AccessDeniedHResult = unchecked((int)0x80070005);
+    private const int CloudFileAccessDeniedHResult = unchecked((int)0x8007018B);
+
     private async ValueTask<RemoteCreationIntent?> ReadRemoteCreationIntentAsync(
         CloudRemoteChange change, CancellationToken cancellationToken)
     {
@@ -214,29 +217,48 @@ public sealed partial class CloudFileSystem
         {
             // This process can prove it has not called Windows. Recover an attempt marker
             // that might have committed before the store reported failure.
-            try
-            {
-                await using ICloudStateTransaction cleanup = await _stateStore!.BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-                byte[] attempt = (intent with { NativeCreateStarted = true }).Encode();
-                CloudStateCheckpoint? retained = await cleanup.Checkpoints.GetAsync(name, CancellationToken.None).ConfigureAwait(false);
-                if (retained is not null && retained.Value.Span.SequenceEqual(attempt))
-                {
-                    await cleanup.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
-                    await cleanup.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (Exception cleanupError)
-            {
-                exception.Data["RemoteCreationAttemptCleanup"] = cleanupError;
-            }
+            await RestoreRemoteCreationPreparationAsync(intent, name, exception).ConfigureAwait(false);
             throw;
         }
 
         CloudPlaceholderNativeBatchResult result = CloudPlaceholderPlatform.CreatePlaceholders(parent, [spec], true);
+        CloudPlaceholderNativeEntryResult entry = result.Entries[0];
         int error = result.HResult < 0 ? result.HResult : result.EntriesProcessed == 1
-            ? result.Entries[0].HResult : unchecked((int)0x80004005);
-        if (error < 0) { throw CloudFilesException.FromHResult("CloudFileSystem.CreateRemotePlaceholder", fullPath, error); }
-        return (result.Entries[0].CreateUsn, null);
+            ? entry.HResult : unchecked((int)0x80004005);
+        if (error < 0)
+        {
+            CloudFilesException exception = CloudFilesException.FromHResult("CloudFileSystem.CreateRemotePlaceholder", fullPath, error);
+            // A failed entry has a reported outcome. Access denied before processing any
+            // entries is the documented base-directory permission check, with no birth.
+            bool entryRejected = result.EntriesProcessed == 1 && entry.HResult < 0;
+            bool parentAccessDenied = result.EntriesProcessed == 0 && entry.HResult == 0 &&
+                result.HResult is AccessDeniedHResult or CloudFileAccessDeniedHResult;
+            if (entry.CreateUsn == 0 && (entryRejected || parentAccessDenied))
+            {
+                await RestoreRemoteCreationPreparationAsync(intent, name, exception).ConfigureAwait(false);
+            }
+            throw exception;
+        }
+        return (entry.CreateUsn, null);
+    }
+
+    private async ValueTask RestoreRemoteCreationPreparationAsync(RemoteCreationIntent intent, string name, Exception exception)
+    {
+        try
+        {
+            await using ICloudStateTransaction cleanup = await _stateStore!.BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+            byte[] attempt = (intent with { NativeCreateStarted = true }).Encode();
+            CloudStateCheckpoint? retained = await cleanup.Checkpoints.GetAsync(name, CancellationToken.None).ConfigureAwait(false);
+            if (retained is not null && retained.Value.Span.SequenceEqual(attempt))
+            {
+                await cleanup.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), CancellationToken.None).ConfigureAwait(false);
+                await cleanup.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception cleanupError)
+        {
+            exception.Data["RemoteCreationAttemptCleanup"] = cleanupError;
+        }
     }
 
     private async ValueTask<CloudRemoteConflict?> AuthorizeFirstNativeCreationAsync(CloudRemoteChange change,

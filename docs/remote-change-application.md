@@ -581,6 +581,9 @@ Namespace read guards do not require DELETE permission on a newly created file o
 
 Cancellation before native mutation leaves no successful prefix. When a running call can establish
 that it never invoked Windows, it can undo its own attempt marker before returning the error.
+The same preparation remains replayable if Windows explicitly rejected creation without a create
+USN, including a base-directory permission failure before processing any entry. The call still
+reports the original native error and retains the preceding safe cursor.
 After native success, receipt
 and projection commits ignore cancellation; the caller may need to replay outcome publication.
 Native creation and the state store are separate resources. A hard kill or lost native-receipt
