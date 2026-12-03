@@ -519,6 +519,10 @@ is used for explicit resolution if the move becomes a conflict. A legacy prepara
 parent evidence can finish an already-proven rename, or issue a pending rename into its proven
 sync root. A still-unmoved legacy entry targeting a nested directory records a
 `DirectoryMoveRecoveryUnavailable` conflict, which the application can reconcile and dismiss.
+If the prepared destination parent is missing or has been replaced, replay can settle the
+entry as `PathCollision` once it verifies the original directory is still at its source and
+its move has no completion receipt. The conflict retains the original parent evidence for
+`KeepRemote`. The batch advances and no longer blocks full-rescan acknowledgement.
 Directory preparation retains the original proof, preservation option, and any inline `KeepRemote`
 authorization for that batch entry. Replay rejects a changed preservation option before moving
 the directory or advancing the cursor. A legacy preparation containing only a proof supports

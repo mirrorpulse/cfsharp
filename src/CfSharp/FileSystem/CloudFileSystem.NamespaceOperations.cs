@@ -84,7 +84,8 @@ public sealed partial class CloudFileSystem
 
         // Keep the authenticated parent open without delete sharing through native rename
         // and projection. The operation lease also guards each ancestor of this path.
-        using SafeFileHandle? targetParentGuard = remoteDirectoryMove is null ? null : WindowsFileMetadata.OpenDirectoryGuard(destination.FullPath);
+        using SafeFileHandle? targetParentGuard = remoteDirectoryMove is null ? null : OpenRemoteDirectoryMoveTargetParent(
+            destination.FullPath, allowMissing: remoteDirectoryMove.OriginalTargetParent is not null);
         RemoteDirectoryMoveParent? targetParent;
         try
         {
@@ -97,7 +98,9 @@ public sealed partial class CloudFileSystem
         }
         if (remoteDirectoryMove?.OriginalTargetParent is { } originalTargetParent && originalTargetParent != targetParent)
         {
-            throw new IOException("The remote directory move destination parent no longer matches its preparation.");
+            await VerifyUnmovedRemoteDirectoryForParentConflictAsync(item, directoryProof!, operation.StateStore, cancellationToken)
+                .ConfigureAwait(false);
+            throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.PathCollision, directoryProof, originalTargetParent);
         }
 
         LocalCloudItemInspection sourceState = CloudItemInspector.Inspect(item.FullPath, item.Kind);
@@ -396,6 +399,29 @@ public sealed partial class CloudFileSystem
             throw new IOException("The remote directory move destination parent is outside the requested path.");
         }
         return new(parent.Binding, parent.CreationTime);
+    }
+
+    private static SafeFileHandle? OpenRemoteDirectoryMoveTargetParent(string path, bool allowMissing)
+    {
+        try { return WindowsFileMetadata.OpenDirectoryGuard(path); }
+        catch (Win32Exception exception) when (allowMissing && exception.NativeErrorCode is 2 or 3) { return null; }
+    }
+
+    private async ValueTask VerifyUnmovedRemoteDirectoryForParentConflictAsync(CloudItem source, CloudDirectoryMoveProof proof,
+        ICloudStateStore stateStore, CancellationToken cancellationToken)
+    {
+        await using ICloudStateTransaction transaction = await stateStore.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        CloudItemState? owner = await transaction.Items.GetByItemIdAsync(proof.RootItemId, cancellationToken).ConfigureAwait(false);
+        if (owner is not { IsTombstone: false, Kind: CloudItemKind.Directory } ||
+            !CloudDirectoryStateProjection.SamePath(owner.RelativePath, proof.SourceRelativePath) ||
+            await transaction.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId), cancellationToken).ConfigureAwait(false) is not null ||
+            await CloudDirectoryMoveEvidence.AuthenticateAsync(transaction, proof, cancellationToken).ConfigureAwait(false) is null)
+        {
+            throw new IOException("The remote directory move has no proof of an unmoved source with its original durable owner.");
+        }
+
+        using SafeFileHandle retainedSource = WindowsFileMetadata.Open(source.FullPath, preventDelete: true);
+        ValidateRemoteDirectoryMoveSource(retainedSource, proof);
     }
 
     private void RenameRemoteDirectory(string source, string destination, CloudDirectoryMoveProof proof, RemoteDirectoryMoveParent targetParent,
