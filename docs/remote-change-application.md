@@ -545,10 +545,13 @@ individual paths also have a bounded UTF-8 representation.
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
 The first protected native creation checks the target again for local observations that committed
-after preparation. A pending observation leaves the target empty and records a `Metadata` conflict.
+after preparation. A pending observation at an empty target records a `Metadata` conflict.
 Protected preparation records when the native call may start. Before the first attempt, a
-verified ordinary file at an observed target is also a `Metadata` conflict. The local file and
-journal remain available and the batch advances. An occupant after an attempt without its original
+`Created` notification at the prepared path retains an unbound `Create` and path protection.
+A verified ordinary file or directory at an observed target also records a `Metadata` conflict.
+The local object and journal remain available and the batch advances. Replay can restore an older
+`Created` observation that was stored only as a checkpoint with its original operation ID.
+An occupant after an attempt without its original
 receipt, including one with an older preparation that lacks this state, still requires reconciliation.
 An empty path with a live row for the requested identity records a `Move` conflict, including when
 replaying a preparation written by an older producer.

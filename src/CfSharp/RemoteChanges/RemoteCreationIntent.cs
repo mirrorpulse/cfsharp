@@ -12,6 +12,7 @@ internal sealed record RemoteCreationIntent(
 {
     internal const string Prefix = "cfsharp/remote-creation/v1";
     internal const string ObservationsPrefix = "cfsharp/remote-creation-observations/v1";
+    internal const string CreatedObservationsPrefix = ObservationsPrefix + "/Create/";
     private static ReadOnlySpan<byte> EchoMarker => "cfsharp-create/v1:"u8;
 
     internal static string Name(CloudRemoteChange change) => Prefix + "/" +

@@ -987,9 +987,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             : await transaction.Items.GetByRelativePathAsync(previousPath.Value.RelativePath, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<CloudStateCheckpoint> creations = await transaction.Checkpoints
             .ListAsync(RemoteCreationIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        bool pendingCreation = creations.Select(value => RemoteCreationIntent.Decode(value.Value)).Any(intent =>
+        RemoteCreationIntent[] pendingCreations = creations.Select(value => RemoteCreationIntent.Decode(value.Value)).Where(intent =>
             string.Equals(intent.RelativePath, path.RelativePath, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(intent.RelativePath, previousPath?.RelativePath, StringComparison.OrdinalIgnoreCase));
+                string.Equals(intent.RelativePath, previousPath?.RelativePath, StringComparison.OrdinalIgnoreCase)).ToArray();
+        bool pendingCreation = pendingCreations.Length != 0;
         IReadOnlyList<CloudStateCheckpoint> moves = await transaction.Checkpoints
             .ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false);
         bool pendingMove = moves.Select(value => RemoteMoveIntent.Decode(value.Value)).Any(intent =>
@@ -1003,6 +1004,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 .Any(proof => CloudDirectoryStateProjection.SamePath(proof.SourceRelativePath, path.RelativePath) ||
                     CloudDirectoryStateProjection.SamePath(proof.DestinationRelativePath, path.RelativePath)));
         pendingMove |= pendingMoveCreation;
+        bool unboundCreate = pendingMoveCreation || (kind == CloudLocalChangeKind.Create &&
+            pendingCreations.Any(intent => intent.NativeCreateStarted == false));
         IReadOnlyList<CloudStateCheckpoint> deletes = await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false);
         bool pendingDelete = deletes.Select(value => RemoteDeleteIntent.Decode(value.Value)).Any(intent =>
             intent.Contains(path.RelativePath) || (previousPath is not null && intent.Contains(previousPath.Value.RelativePath)));
@@ -1102,7 +1105,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
             Guid? originalItemId = null;
-            if (pendingMoveCreation)
+            if (unboundCreate)
             {
                 await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
                     uncertain.Encode(), observedAt), cancellationToken).ConfigureAwait(false);
@@ -1117,7 +1120,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken).ConfigureAwait(false);
             }
-            if (unboundContent || ambiguousDirectoryGeneration || pendingMoveCreation)
+            if (unboundContent || ambiguousDirectoryGeneration || unboundCreate)
             {
                 await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
                     observedAt, cancellationToken).ConfigureAwait(false);

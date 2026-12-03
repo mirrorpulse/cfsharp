@@ -12,12 +12,12 @@ public sealed partial class CloudLocalChangeFeed
     internal const string NamespaceObservationsPrefix = "cfsharp/namespace/observations";
     internal const string NamespaceCreationObservationsPrefix = NamespaceObservationsPrefix + "/Create/";
 
-    internal static async ValueTask<bool> RestoreLegacyMoveTargetCreationsAsync(ICloudStateTransaction transaction,
-        string targetPath, CancellationToken cancellationToken)
+    internal static async ValueTask<bool> RestoreLegacyCreatedObservationsAsync(ICloudStateTransaction transaction,
+        string prefix, string targetPath, CancellationToken cancellationToken)
     {
         bool observed = false;
         IReadOnlyList<CloudStateCheckpoint> checkpoints = await transaction.Checkpoints
-            .ListAsync(NamespaceCreationObservationsPrefix, cancellationToken).ConfigureAwait(false);
+            .ListAsync(prefix, cancellationToken).ConfigureAwait(false);
         foreach (CloudStateCheckpoint checkpoint in checkpoints.OrderBy(value => value.UpdatedAt))
         {
             LocalChangePayload observation = LocalChangePayload.Decode(checkpoint.Value);
@@ -28,7 +28,7 @@ public sealed partial class CloudLocalChangeFeed
 
             // Earlier feeds retained the Create checkpoint but did not assign a journal sequence.
             // Preserve its original operation ID when publishing the unbound row during replay.
-            if (!Guid.TryParseExact(checkpoint.Name.AsSpan(NamespaceCreationObservationsPrefix.Length), "N", out Guid operationId))
+            if (!Guid.TryParseExact(checkpoint.Name.AsSpan(prefix.Length), "N", out Guid operationId))
             {
                 throw new InvalidDataException("A legacy namespace creation observation has an invalid operation ID.");
             }

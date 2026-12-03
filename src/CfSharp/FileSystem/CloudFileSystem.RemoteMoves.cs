@@ -245,7 +245,8 @@ public sealed partial class CloudFileSystem
         bool observed = checkLocalObservations && await HasPendingMoveObservationAsync(transaction, expected,
             change.RelativePath, cancellationToken).ConfigureAwait(false);
         bool restoredCreation = checkLocalObservations && !observed && Path.Exists(target) &&
-            await CloudLocalChangeFeed.RestoreLegacyMoveTargetCreationsAsync(transaction, change.RelativePath, cancellationToken).ConfigureAwait(false);
+            await CloudLocalChangeFeed.RestoreLegacyCreatedObservationsAsync(transaction, CloudLocalChangeFeed.NamespaceCreationObservationsPrefix,
+                change.RelativePath, cancellationToken).ConfigureAwait(false);
         if (observed || restoredCreation)
         {
             using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);

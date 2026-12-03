@@ -230,11 +230,20 @@ public sealed partial class CloudFileSystem
         if (occupant is not null)
         {
             NativeFileMetadata metadata = WindowsFileMetadata.Read(occupant.DangerousGetHandle());
-            if (conflict?.Reason == CloudRemoteConflictReason.Metadata && !metadata.Directory && !metadata.DeletePending &&
-                metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
+            if (!metadata.DeletePending && metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
                 CloudDirectoryStateProjection.SamePath(fullPath, WindowsFileMetadata.ReadFinalPath(occupant.DangerousGetHandle())))
             {
-                return conflict;
+                if (await CloudLocalChangeFeed.RestoreLegacyCreatedObservationsAsync(transaction, RemoteCreationIntent.CreatedObservationsPrefix,
+                        change.RelativePath, cancellationToken).ConfigureAwait(false))
+                {
+                    CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return CreateConflict(change, owner, CloudRemoteConflictReason.Metadata);
+                }
+                if (conflict?.Reason == CloudRemoteConflictReason.Metadata)
+                {
+                    return conflict;
+                }
             }
             throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
         }
