@@ -670,10 +670,13 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task PreparedDirectoryMoveSettlesLostTargetParentOnlyWhileSourceRemains(bool replaceParent, bool originalWasMoved)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, true)]
+    public async Task PreparedDirectoryMoveSettlesLostTargetParentOnlyWhileSourceRemains(bool replaceParent, bool originalWasMoved,
+        bool replaceWithFile)
     {
         MetadataFaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "directory-move-prepared"));
@@ -703,10 +706,10 @@ public sealed partial class CloudContentConfirmationTests
         }
         else { Directory.Delete(parentPath); }
 
-        string marker = Path.Combine(parentPath, "unrelated.bin");
+        string marker = replaceWithFile ? parentPath : Path.Combine(parentPath, "unrelated.bin");
         if (replaceParent)
         {
-            Directory.CreateDirectory(parentPath);
+            if (!replaceWithFile) { Directory.CreateDirectory(parentPath); }
             await File.WriteAllBytesAsync(marker, [42], token);
         }
         await fixture.RestartAsync();

@@ -86,10 +86,21 @@ public sealed partial class CloudFileSystem
         // and projection. The operation lease also guards each ancestor of this path.
         using SafeFileHandle? targetParentGuard = remoteDirectoryMove is null ? null : OpenRemoteDirectoryMoveTargetParent(
             destination.FullPath, allowMissing: remoteDirectoryMove.OriginalTargetParent is not null);
-        RemoteDirectoryMoveParent? targetParent;
+        RemoteDirectoryMoveParent? targetParent = null;
         try
         {
-            targetParent = targetParentGuard is null ? null : ObserveRemoteDirectoryMoveParent(targetParentGuard, destination);
+            if (targetParentGuard is not null)
+            {
+                // An ordinary file can be opened by the namespace guard. It conclusively
+                // differs from a retained directory parent and must use the unmoved-source check.
+                bool replacedByFile = remoteDirectoryMove?.OriginalTargetParent is not null &&
+                    (WindowsFileMetadata.ReadBasic(targetParentGuard.DangerousGetHandle()).Attributes &
+                     (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+                if (!replacedByFile)
+                {
+                    targetParent = ObserveRemoteDirectoryMoveParent(targetParentGuard, destination);
+                }
+            }
         }
         catch (Exception exception) when (directoryProof is null &&
             exception is NotSupportedException or Win32Exception { NativeErrorCode: 1 or 50 or 87 })
