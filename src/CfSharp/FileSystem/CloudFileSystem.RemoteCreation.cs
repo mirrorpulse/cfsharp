@@ -233,7 +233,7 @@ public sealed partial class CloudFileSystem
             if (!metadata.DeletePending && metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
                 CloudDirectoryStateProjection.SamePath(fullPath, WindowsFileMetadata.ReadFinalPath(occupant.DangerousGetHandle())))
             {
-                if (await CloudLocalChangeFeed.RestoreLegacyCreatedObservationsAsync(transaction, RemoteCreationIntent.CreatedObservationsPrefix,
+                if (await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction, RemoteCreationIntent.ObservationsPrefix,
                         change.RelativePath, cancellationToken).ConfigureAwait(false))
                 {
                     CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);

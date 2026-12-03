@@ -35,6 +35,10 @@ If the object was replaced, the captured and current states disagree, or modifie
 confirmed, the feed retains an unbound observation and requires reconciliation. This includes a
 size notice for a path without an item row, even if it arrives before remote preparation. Protected
 remote creation and moves check the durable path marker until reconciliation.
+When a local rename arrives at a prepared remote destination and ownership cannot be projected
+safely, the feed retains an unbound `Move` with the original operation ID and both historical
+paths. The same commit protects both paths. After reconciliation, the observation can be paged
+and acknowledged even if an endpoint now refers to a different namespace.
 The feed holds the publication lock through binding and any retry that writes the unbound observation,
 so prepared remote mutations waiting on it can see the marker before their native operation.
 The ordered name subscription establishes ownership, including when Size arrives before a rename or

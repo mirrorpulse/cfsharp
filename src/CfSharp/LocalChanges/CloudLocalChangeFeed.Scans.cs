@@ -150,8 +150,9 @@ public sealed partial class CloudLocalChangeFeed
         try
         {
             CloudLocalChange change = ToChange(operation);
-            if (change.Kind == CloudLocalChangeKind.MetadataUpdate ||
-                (change.ItemId is null && change.Kind is CloudLocalChangeKind.ContentUpdate or CloudLocalChangeKind.Create))
+            bool historicalPath = change.Kind == CloudLocalChangeKind.MetadataUpdate ||
+                (change.ItemId is null && change.Kind is CloudLocalChangeKind.ContentUpdate or CloudLocalChangeKind.Create or CloudLocalChangeKind.Move);
+            if (historicalPath)
             {
                 // Historical observations can outlive the object at their path.
                 // Reconciliation can leave a junction at that location.
@@ -163,7 +164,14 @@ public sealed partial class CloudLocalChangeFeed
             }
             if (change.PreviousRelativePath is not null)
             {
-                CloudItemPathResolver.Resolve(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                if (historicalPath)
+                {
+                    CloudItemPathResolver.ResolveLexically(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                }
+                else
+                {
+                    CloudItemPathResolver.Resolve(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                }
             }
 
             if ((change.Kind == CloudLocalChangeKind.Move) != (change.PreviousRelativePath is not null))

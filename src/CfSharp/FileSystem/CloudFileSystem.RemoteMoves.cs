@@ -244,10 +244,10 @@ public sealed partial class CloudFileSystem
         bool checkLocalObservations = !moved && intent.RequireInSync;
         bool observed = checkLocalObservations && await HasPendingMoveObservationAsync(transaction, expected,
             change.RelativePath, cancellationToken).ConfigureAwait(false);
-        bool restoredCreation = checkLocalObservations && !observed && Path.Exists(target) &&
-            await CloudLocalChangeFeed.RestoreLegacyCreatedObservationsAsync(transaction, CloudLocalChangeFeed.NamespaceCreationObservationsPrefix,
+        bool restoredArrival = checkLocalObservations && !observed && Path.Exists(target) &&
+            await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction, CloudLocalChangeFeed.NamespaceObservationsPrefix,
                 change.RelativePath, cancellationToken).ConfigureAwait(false);
-        if (observed || restoredCreation)
+        if (observed || restoredArrival)
         {
             using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
             RemoteNamespaceObject retainedSource = ObserveRemoteNamespaceObject(guard, false, requireInSync: false, preserveContent: false);
@@ -255,7 +255,7 @@ public sealed partial class CloudFileSystem
             {
                 throw RemoteMoveUnresolved(intent, "unmoved source validation");
             }
-            if (restoredCreation)
+            if (restoredArrival)
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             }

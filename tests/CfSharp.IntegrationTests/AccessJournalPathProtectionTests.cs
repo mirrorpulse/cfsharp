@@ -9,8 +9,10 @@ namespace CfSharp.IntegrationTests;
 
 public sealed partial class CloudContentConfirmationTests
 {
-    [Fact]
-    public async Task UnboundCreateRemainsPageableAfterRescanAndJunctionReplacement()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnboundNamespaceObservationRemainsPageableAfterRescanAndJunctionReplacement(bool move)
     {
         AccessJournalFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
@@ -21,6 +23,8 @@ public sealed partial class CloudContentConfirmationTests
         string historicalPath = Path.Combine(fixture.Root, historical);
         string outside = Path.Combine(Path.GetDirectoryName(fixture.Root)!, "outside-create");
         string staging = Path.Combine(Path.GetDirectoryName(fixture.Root)!, "junction-create");
+        string target = move ? Path.Combine(historical, "after") : historical;
+        string? source = move ? Path.Combine(historical, "before") : null;
         Directory.CreateDirectory(historicalPath);
         Directory.CreateDirectory(outside);
 
@@ -29,8 +33,8 @@ public sealed partial class CloudContentConfirmationTests
         DateTimeOffset observedAt = DateTimeOffset.UtcNow;
         await using (ICloudStateTransaction transaction = await factory!.Store!.BeginTransactionAsync(token))
         {
-            await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
-                new LocalChangePayload(historical, null, true, observedAt).Encode(), observedAt), token);
+            await transaction.Operations.EnqueueAsync(new(operationId, move ? CloudStateOperationKind.Move : CloudStateOperationKind.Create, null,
+                new LocalChangePayload(target, source, true, observedAt).Encode(), observedAt), token);
             await transaction.Operations.EnqueueAsync(new(laterId, CloudStateOperationKind.Create, null,
                 new LocalChangePayload(later, null, false, observedAt).Encode(), observedAt), token);
             await transaction.CommitAsync(token);
@@ -57,8 +61,8 @@ public sealed partial class CloudContentConfirmationTests
             CloudLocalChangeScan scan = await feed.BeginScanAsync(token);
             CloudLocalChangePage first = await feed.ReadPageAsync(scan, 0, 1, token);
             CloudLocalChange history = Assert.Single(first.Changes);
-            Assert.Equal((operationId, CloudLocalChangeKind.Create, historical, (Guid?)null),
-                (history.OperationId, history.Kind, history.RelativePath, history.ItemId));
+            Assert.Equal((operationId, move ? CloudLocalChangeKind.Move : CloudLocalChangeKind.Create, source, target, (Guid?)null),
+                (history.OperationId, history.Kind, history.PreviousRelativePath, history.RelativePath, history.ItemId));
             Assert.Equal(history.Sequence, first.LastScannedSequence);
             Assert.True(first.HasMore);
             CloudLocalChangePage second = await feed.ReadPageAsync(scan, first.LastScannedSequence, 1, token);

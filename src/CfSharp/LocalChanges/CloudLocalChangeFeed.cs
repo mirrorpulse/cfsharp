@@ -991,21 +991,38 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             string.Equals(intent.RelativePath, path.RelativePath, StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(intent.RelativePath, previousPath?.RelativePath, StringComparison.OrdinalIgnoreCase)).ToArray();
         bool pendingCreation = pendingCreations.Length != 0;
-        IReadOnlyList<CloudStateCheckpoint> moves = await transaction.Checkpoints
-            .ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        bool pendingMove = moves.Select(value => RemoteMoveIntent.Decode(value.Value)).Any(intent =>
+        RemoteMoveIntent[] moves = (await transaction.Checkpoints
+            .ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false))
+            .Select(value => RemoteMoveIntent.Decode(value.Value)).ToArray();
+        bool pendingMove = moves.Any(intent =>
             CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, path.RelativePath) ||
             CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, path.RelativePath) ||
             (previousPath is not null && (CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, previousPath.Value.RelativePath) ||
                 CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, previousPath.Value.RelativePath))));
-        bool pendingMoveCreation = kind == CloudLocalChangeKind.Create && (pendingMove ||
-            (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken).ConfigureAwait(false))
-                .Select(value => RemoteDirectoryMoveIntent.Decode(value.Value.Span).Proof)
-                .Any(proof => CloudDirectoryStateProjection.SamePath(proof.SourceRelativePath, path.RelativePath) ||
-                    CloudDirectoryStateProjection.SamePath(proof.DestinationRelativePath, path.RelativePath)));
-        pendingMove |= pendingMoveCreation;
+        bool directoryArrival = kind == CloudLocalChangeKind.Move &&
+            (uncertainDirectory ?? (previous?.Kind == CloudItemKind.Directory || Directory.Exists(path.FullPath)));
+        RemoteDirectoryMoveIntent[] directoryMoves = kind == CloudLocalChangeKind.Create || directoryArrival
+            ? (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken).ConfigureAwait(false))
+                .Select(value => RemoteDirectoryMoveIntent.Decode(value.Value.Span)).ToArray()
+            : [];
+        bool pendingMoveCreation = kind == CloudLocalChangeKind.Create && (pendingMove || directoryMoves.Any(intent =>
+            CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, path.RelativePath) ||
+            CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath)));
+        // A directory rename without local move evidence cannot project durable ownership.
+        // Protect its arrival just as a Create, while leaving the original move's echo
+        // and ordinary tracked file moves on their existing publication paths.
+        bool unboundDirectoryArrival = directoryArrival && previousPath is { } movedFrom && directoryMoves.Any(intent =>
+            intent.PreserveContent && CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath) &&
+            !CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, movedFrom.RelativePath));
+        pendingMove |= pendingMoveCreation || unboundDirectoryArrival;
         bool unboundCreate = pendingMoveCreation || (kind == CloudLocalChangeKind.Create &&
-            pendingCreations.Any(intent => intent.NativeCreateStarted == false));
+            pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false));
+        bool unboundArrival = unboundDirectoryArrival || (kind == CloudLocalChangeKind.Move && previousPath is { } originPath &&
+            (pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false &&
+                CloudDirectoryStateProjection.SamePath(intent.RelativePath, path.RelativePath)) ||
+             moves.Any(intent => intent.RequireInSync &&
+                CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, path.RelativePath) &&
+                !CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, originPath.RelativePath))));
         IReadOnlyList<CloudStateCheckpoint> deletes = await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false);
         bool pendingDelete = deletes.Select(value => RemoteDeleteIntent.Decode(value.Value)).Any(intent =>
             intent.Contains(path.RelativePath) || (previousPath is not null && intent.Contains(previousPath.Value.RelativePath)));
@@ -1105,9 +1122,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
             Guid? originalItemId = null;
-            if (unboundCreate)
+            if (unboundCreate || unboundArrival)
             {
-                await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
+                await transaction.Operations.EnqueueAsync(new(operationId,
+                    unboundArrival ? CloudStateOperationKind.Move : CloudStateOperationKind.Create, null,
                     uncertain.Encode(), observedAt), cancellationToken).ConfigureAwait(false);
             }
             else if (unboundContent)
@@ -1120,9 +1138,14 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken).ConfigureAwait(false);
             }
-            if (unboundContent || ambiguousDirectoryGeneration || unboundCreate)
+            if (unboundContent || ambiguousDirectoryGeneration || unboundCreate || unboundArrival)
             {
                 await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
+                    observedAt, cancellationToken).ConfigureAwait(false);
+            }
+            if (unboundArrival && previousPath is { } origin)
+            {
+                await RetainMetadataObservationProtectionAsync(transaction, origin.RelativePath, previous, null,
                     observedAt, cancellationToken).ConfigureAwait(false);
             }
             if (pendingMetadata)
