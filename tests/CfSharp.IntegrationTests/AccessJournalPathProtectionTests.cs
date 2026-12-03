@@ -9,6 +9,67 @@ namespace CfSharp.IntegrationTests;
 
 public sealed partial class CloudContentConfirmationTests
 {
+    [Fact]
+    public async Task UnboundCreateRemainsPageableAfterRescanAndJunctionReplacement()
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string historical = "historical-create";
+        const string later = "later-create";
+        string historicalPath = Path.Combine(fixture.Root, historical);
+        string outside = Path.Combine(Path.GetDirectoryName(fixture.Root)!, "outside-create");
+        string staging = Path.Combine(Path.GetDirectoryName(fixture.Root)!, "junction-create");
+        Directory.CreateDirectory(historicalPath);
+        Directory.CreateDirectory(outside);
+
+        Guid operationId = Guid.NewGuid();
+        Guid laterId = Guid.NewGuid();
+        DateTimeOffset observedAt = DateTimeOffset.UtcNow;
+        await using (ICloudStateTransaction transaction = await factory!.Store!.BeginTransactionAsync(token))
+        {
+            await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.Create, null,
+                new LocalChangePayload(historical, null, true, observedAt).Encode(), observedAt), token);
+            await transaction.Operations.EnqueueAsync(new(laterId, CloudStateOperationKind.Create, null,
+                new LocalChangePayload(later, null, false, observedAt).Encode(), observedAt), token);
+            await transaction.CommitAsync(token);
+        }
+
+        ControlledMetadataSource notifications = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, notifications);
+        await feed.StartAsync(token);
+        await notifications.EmitAsync(new(LocalChangeSourceAction.Overflow, string.Empty));
+        await WaitForMetadataRescanMarkerAsync(factory.Store!, token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+
+        Directory.Delete(historicalPath);
+        ProcessStartInfo start = new("cmd.exe") { UseShellExecute = false, CreateNoWindow = true };
+        foreach (string argument in new[] { "/c", "mklink", "/J", staging, outside }) { start.ArgumentList.Add(argument); }
+        using Process link = Process.Start(start)!;
+        await link.WaitForExitAsync(token);
+        Assert.Equal(0, link.ExitCode);
+        Directory.Move(staging, historicalPath);
+        try
+        {
+            Assert.Throws<ArgumentException>(() => fixture.System.GetDirectory(historical));
+            CloudLocalChangeScan scan = await feed.BeginScanAsync(token);
+            CloudLocalChangePage first = await feed.ReadPageAsync(scan, 0, 1, token);
+            CloudLocalChange history = Assert.Single(first.Changes);
+            Assert.Equal((operationId, CloudLocalChangeKind.Create, historical, (Guid?)null),
+                (history.OperationId, history.Kind, history.RelativePath, history.ItemId));
+            Assert.Equal(history.Sequence, first.LastScannedSequence);
+            Assert.True(first.HasMore);
+            CloudLocalChangePage second = await feed.ReadPageAsync(scan, first.LastScannedSequence, 1, token);
+            Assert.Equal(laterId, Assert.Single(second.Changes).OperationId);
+            Assert.False(second.HasMore);
+            await feed.AcknowledgeAsync([operationId, laterId], token);
+            Assert.Empty(await AccessRowsAsync(factory));
+        }
+        finally { Directory.Delete(historicalPath); }
+    }
+
     [Trait("Category", "AccessJournal")]
     [Theory]
     [InlineData(false, false)]

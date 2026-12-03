@@ -287,6 +287,8 @@ blocks pages immediately. Reading a page never clears recovery markers.
 Legacy batch reads and scan capture retain loss already pending at entry or received during
 the read, even when the worker commits the rescan marker before the reading transaction returns.
 The original journal remains pending until explicitly acknowledged after reconciliation.
+Paged reads validate the relative path of an unbound `Create` lexically after reconciliation.
+The recorded creation can be read and acknowledged even if that historical path is now a junction.
 
 An overflow/error or a full-rescan acknowledgement invalidates previously captured scans even
 after the durable marker is cleared. Capture a full-rescan boundary immediately before reconciling

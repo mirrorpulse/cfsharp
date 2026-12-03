@@ -151,10 +151,10 @@ public sealed partial class CloudLocalChangeFeed
         {
             CloudLocalChange change = ToChange(operation);
             if (change.Kind == CloudLocalChangeKind.MetadataUpdate ||
-                (change.Kind == CloudLocalChangeKind.ContentUpdate && change.ItemId is null))
+                (change.ItemId is null && change.Kind is CloudLocalChangeKind.ContentUpdate or CloudLocalChangeKind.Create))
             {
-                // Retained metadata and unbound content describe historical paths.
-                // Reconciliation can leave a junction in place at the old path.
+                // Historical observations can outlive the object at their path.
+                // Reconciliation can leave a junction at that location.
                 CloudItemPathResolver.ResolveLexically(_syncRootPath, change.RelativePath, allowRoot: false);
             }
             else
