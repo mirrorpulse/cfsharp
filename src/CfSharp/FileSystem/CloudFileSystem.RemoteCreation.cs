@@ -124,8 +124,10 @@ public sealed partial class CloudFileSystem
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             if (await RequiresRemoteCreationReconciliationAsync(preparation, itemId, change.RemoteId, cancellationToken).ConfigureAwait(false))
             {
-                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired))
-                    with { DeferConflictResolution = true };
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired)) with
+                {
+                    DeferConflictResolution = true,
+                };
             }
             if (options.PreserveUnsynchronizedLocalContent &&
                 await GetProtectedRemoteCreationConflictAsync(preparation, change, itemId, cancellationToken).ConfigureAwait(false) is { } protectionConflict)
