@@ -98,6 +98,21 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
         Assert.Equal(bytes, await File.ReadAllBytesAsync(localDirectory ? Path.Combine(targetPath, "marker.bin") : targetPath, token));
         Assert.Equal(move, Path.Exists(Path.Combine(fixture.Root, original)));
+        if (legacyObservation)
+        {
+            // A recovered observation must continue protecting the path until the caller reconciles it.
+            string relocated = Path.Combine(fixture.Root, "later-local-location");
+            File.Move(targetPath, relocated);
+            CloudRemoteChange next = new("later", CloudRemoteChangeKind.FileUpsert, "later-remote-id", "revision-1",
+                CloudItemKind.File, target, Guid.NewGuid(), length: 0, metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+            CloudRemoteChangeBatch laterBatch = new("later-occupant", new byte[] { 8 }, [next], new byte[] { 9 });
+            CloudRemoteApplyEntryResult later = Assert.Single((await fixture.System.ApplyRemoteChangesAsync(laterBatch,
+                cancellationToken: token)).Entries);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, later.Status);
+            Assert.Equal(CloudRemoteConflictReason.Metadata, later.Conflict!.Reason);
+            Assert.False(Path.Exists(targetPath));
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(relocated, token));
+        }
         await reopened.AcknowledgeFullRescanAsync(reopened.BeginFullRescan(), token);
         CloudLocalChange retained = Assert.Single((await reopened.ReadPageAsync(await reopened.BeginScanAsync(token), 0, 10, token)).Changes);
         Assert.Equal((operationId, CloudLocalChangeKind.Move, local, target, localDirectory, (Guid?)null),

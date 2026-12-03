@@ -45,6 +45,17 @@ public sealed partial class CloudLocalChangeFeed
                 await transaction.Operations.EnqueueAsync(new(operationId, isMove ? CloudStateOperationKind.Move : CloudStateOperationKind.Create, null,
                     checkpoint.Value.Span, observation.ObservedAt), cancellationToken).ConfigureAwait(false);
             }
+            // The conflict closes the remote preparation, but the observation still
+            // needs path protection until the caller acknowledges reconciliation.
+            await RetainMetadataObservationProtectionAsync(transaction, targetPath,
+                await transaction.Items.GetByRelativePathAsync(targetPath, cancellationToken).ConfigureAwait(false),
+                null, observation.ObservedAt, cancellationToken).ConfigureAwait(false);
+            if (observation.PreviousRelativePath is { } sourcePath)
+            {
+                await RetainMetadataObservationProtectionAsync(transaction, sourcePath,
+                    await transaction.Items.GetByRelativePathAsync(sourcePath, cancellationToken).ConfigureAwait(false),
+                    null, observation.ObservedAt, cancellationToken).ConfigureAwait(false);
+            }
             observed = true;
         }
 
