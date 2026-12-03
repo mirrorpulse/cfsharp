@@ -549,7 +549,9 @@ after preparation. A pending observation at an empty target records a `Metadata`
 Before the first protected attempt, a `Created` notification at the prepared path retains an
 unbound `Create` and path protection. A rename arriving at the target also retains an unbound
 `Move`, with both historical paths and the original operation ID.
-A verified ordinary file or directory at an observed target also records a `Metadata` conflict.
+A verified ordinary file, directory or unrelated cloud placeholder at an observed target also
+records a `Metadata` conflict. A placeholder must have both a different item ID and a different
+remote ID.
 The local object and journal remain available and the batch advances. Replay can restore older
 `Created` and rename observations that were stored only as checkpoints.
 Creation preparation records when the native call may start under either preservation policy.

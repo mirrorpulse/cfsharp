@@ -337,10 +337,7 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
         if (occupant is not null)
         {
-            NativeFileMetadata metadata = WindowsFileMetadata.Read(occupant.DangerousGetHandle());
-            if (intent.PreserveContent && intent.NativeCreateStarted == false &&
-                !metadata.DeletePending && metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None &&
-                CloudDirectoryStateProjection.SamePath(fullPath, WindowsFileMetadata.ReadFinalPath(occupant.DangerousGetHandle())))
+            if (intent.PreserveContent && IsUnrelatedCreationOccupant(occupant, fullPath, intent.Identity))
             {
                 if (await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction, RemoteCreationIntent.ObservationsPrefix,
                         change.RelativePath, cancellationToken).ConfigureAwait(false))
@@ -369,6 +366,26 @@ public sealed partial class CloudFileSystem
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return conflict;
+    }
+
+    private static bool IsUnrelatedCreationOccupant(SafeFileHandle occupant, string fullPath, CloudPlaceholderIdentity expected)
+    {
+        nint handle = occupant.DangerousGetHandle();
+        NativeFileMetadata metadata = WindowsFileMetadata.Read(handle);
+        if (metadata.DeletePending ||
+            !CloudDirectoryStateProjection.SamePath(fullPath, WindowsFileMetadata.ReadFinalPath(handle)))
+        {
+            return false;
+        }
+
+        if (metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None) { return true; }
+
+        // A placeholder must identify a different object by both official lookup keys.
+        // A different revision alone cannot make an occupant unrelated to the intended birth.
+        return metadata.PlaceholderState != CfPlaceholderState.Invalid &&
+            metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder) &&
+            CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out CloudPlaceholderIdentity? actual) &&
+            actual.ItemId != expected.ItemId && actual.RemoteId != expected.RemoteId;
     }
 
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
