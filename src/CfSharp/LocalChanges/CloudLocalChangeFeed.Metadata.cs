@@ -109,8 +109,6 @@ public sealed partial class CloudLocalChangeFeed
         return (retired, reconcile);
     }
 
-    internal void NotifyRemoteMetadataCallEnded() => SignalAvailable();
-
     private async ValueTask WaitForAvailabilityAsync(long? metadataExpiration, CancellationToken cancellationToken)
     {
         if (metadataExpiration is not long expires)

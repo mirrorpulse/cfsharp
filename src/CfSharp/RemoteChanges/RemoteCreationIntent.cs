@@ -13,10 +13,18 @@ internal sealed record RemoteCreationIntent(
     internal const string Prefix = "cfsharp/remote-creation/v1";
     internal const string ObservationsPrefix = "cfsharp/remote-creation-observations/v1";
     internal const string CreatedObservationsPrefix = ObservationsPrefix + "/Create/";
+    private const string ReconciledPrefix = "cfsharp/remote-creation-reconciled/v1";
     private static ReadOnlySpan<byte> EchoMarker => "cfsharp-create/v1:"u8;
 
     internal static string Name(CloudRemoteChange change) => Prefix + "/" +
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(change.RemoteId + "\0" + change.ChangeId)));
+
+    internal static string ReconciledName(CloudRemoteChange change) => ReconciledPrefix + "/change" + Name(change)[Prefix.Length..];
+
+    internal static string ReconciledItemName(Guid itemId) => ReconciledPrefix + "/item/" + itemId.ToString("N");
+
+    internal static string ReconciledRemoteName(string remoteId) => ReconciledPrefix + "/remote/" +
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(remoteId)));
 
     internal static string IdentityConflictName(string batchId, int index) => "cfsharp/remote-identity-conflict/v1/" +
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(batchId))) + "/" +

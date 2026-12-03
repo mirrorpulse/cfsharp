@@ -122,6 +122,11 @@ public sealed partial class CloudFileSystem
         {
             await using ICloudStateTransaction preparation = await _stateStore!
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            if (await RequiresRemoteCreationReconciliationAsync(preparation, itemId, change.RemoteId, cancellationToken).ConfigureAwait(false))
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired))
+                    with { DeferConflictResolution = true };
+            }
             if (options.PreserveUnsynchronizedLocalContent &&
                 await GetProtectedRemoteCreationConflictAsync(preparation, change, itemId, cancellationToken).ConfigureAwait(false) is { } protectionConflict)
             {
@@ -198,11 +203,13 @@ public sealed partial class CloudFileSystem
             if (intent.NativeCreateStarted is null)
             {
                 throw new IOException("The older preparation cannot establish the original native creation outcome. " +
-                    $"If the original creation did not occur, call {nameof(ConfirmLegacyRemoteCreationNotAppliedAsync)} before replay.");
+                    $"If the original creation did not occur, call {nameof(ConfirmLegacyRemoteCreationNotAppliedAsync)} before replay. " +
+                    $"Call {nameof(ReconcileRemoteCreationAsync)} to close an uncertain batch entry without creating another object.");
             }
             if (intent.NativeCreateStarted == true)
             {
-                throw new IOException("The original native creation may have completed without a receipt; replay cannot create another generation.");
+                throw new IOException("The original native creation may have completed without a receipt. " +
+                    $"Call {nameof(ReconcileRemoteCreationAsync)} to close the batch entry without creating another object.");
             }
             (long? usn, CloudRemoteConflict? conflict) = await CreateNativeRemotePlaceholderAsync(change, intent, name, fullPath,
                 cancellationToken).ConfigureAwait(false);
@@ -331,6 +338,11 @@ public sealed partial class CloudFileSystem
         RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
+            .ConfigureAwait(false))
+        {
+            return CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired);
+        }
         CloudRemoteConflict? conflict = intent.PreserveContent
             ? await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId, cancellationToken).ConfigureAwait(false)
             : null;

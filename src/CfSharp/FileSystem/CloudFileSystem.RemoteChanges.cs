@@ -345,6 +345,7 @@ public sealed partial class CloudFileSystem
             await ReadRemoteConflictAsync(conflictId, cancellationToken).ConfigureAwait(false);
         if (conflict.Reason is CloudRemoteConflictReason.LocalDeleteReconciliationRequired or
             CloudRemoteConflictReason.RemoteMetadataReconciliationRequired or
+            CloudRemoteConflictReason.RemoteCreationReconciliationRequired or
             CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable)
         {
             // These conflicts require application reconciliation before new native work.
@@ -1611,7 +1612,7 @@ public sealed partial class CloudFileSystem
             call.Dispose();
             // A preparation commit can throw before any native call runs. Wake a legacy reader
             // even when no watcher event will arrive. Readers check retained evidence directly.
-            if (call.HasMetadataPreparation) { Volatile.Read(ref _localChangeFeed)?.NotifyRemoteMetadataCallEnded(); }
+            if (call.HasMetadataPreparation) { Volatile.Read(ref _localChangeFeed)?.SignalAvailable(); }
         }
     }
 

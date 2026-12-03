@@ -59,6 +59,10 @@ public enum CloudRemoteConflictReason
     /// and dismiss the conflict before issuing a new remote change that can be prepared.
     /// </remarks>
     DirectoryMoveRecoveryUnavailable = 9,
+
+    /// <summary>An uncertain native creation was closed without certifying whether the object was created.</summary>
+    /// <remarks>Resolving or dismissing the conflict leaves the original creation identity protected from another native birth.</remarks>
+    RemoteCreationReconciliationRequired = 10,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>

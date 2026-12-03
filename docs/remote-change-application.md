@@ -599,6 +599,14 @@ and projection commits ignore cancellation; the caller may need to replay outcom
 Native creation and the state store are separate resources. A hard kill or lost native-receipt
 commit can leave a placeholder without durable original-object proof. That gap remains unresolved,
 even if its identity matches, instead of adopting a possibly substituted object or creating again.
+The application can call `ReconcileRemoteCreationAsync(batch, entryIndex)` to close that entry as a
+durable `RemoteCreationReconciliationRequired` conflict. The call is also applicable when the
+attempt marker may have committed just before process exit and the native outcome is unknown.
+It advances only the current entry and leaves native objects, official rows and the local journal
+intact. The preparation is archived outside the active recovery fence. The original item ID and
+remote ID remain protected from another native birth, including after conflict dismissal.
+Repeat the unchanged call to read the durable prefix after an uncertain commit. Start a fresh
+full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
 The guards authenticate namespace objects; they do not claim atomic exclusion of arbitrary future
 external metadata writes. Late path-only Delete notifications with a present successor require
 reconciliation instead of tombstoning the successor. Old journal and ACK identities remain bound

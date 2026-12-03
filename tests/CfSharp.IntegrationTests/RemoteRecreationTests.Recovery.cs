@@ -211,6 +211,7 @@ public sealed partial class RemoteRecreationTests
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
         root.Factory.Boundary = "projection-before";
         Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(root.SuccessorBatch)).RequiresRetry);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => root.FileSystem.ReconcileRemoteCreationAsync(root.SuccessorBatch, 0).AsTask());
         ReplaceNative(root, new(root.SuccessorId, "successor-remote", "v3"));
         await root.RestartAsync();
         CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(root.SuccessorBatch);

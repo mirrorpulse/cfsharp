@@ -1521,6 +1521,14 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         Volatile.Write(ref _rescanNoticeDelivered, 0);
     }
 
+    internal static async ValueTask RetainFullRescanRequirementAsync(ICloudStateTransaction transaction,
+        DateTimeOffset observedAt, CancellationToken cancellationToken)
+    {
+        LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken).ConfigureAwait(false);
+        await UpsertCheckpointAsync(transaction, checkpoint.Observation, RequiresFullRescan: true, observedAt, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     private static async ValueTask<LocalChangeCheckpoint> ReadCheckpointAsync(
         ICloudStateTransaction transaction,
         CancellationToken cancellationToken)
@@ -1566,7 +1574,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             payload.ObservedAt);
     }
 
-    private void SignalAvailable() => _availability.Writer.TryWrite(true);
+    internal void SignalAvailable() => _availability.Writer.TryWrite(true);
 
     private void EnsureStarted()
     {

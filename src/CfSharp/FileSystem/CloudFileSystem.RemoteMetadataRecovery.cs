@@ -59,7 +59,7 @@ public sealed partial class CloudFileSystem
             ValidateReconciliationProgress(batch, progress);
             await ValidateAcceptedRemoteIdentitiesAsync(transaction, batch, progress.AppliedEntryCount, cancellationToken).ConfigureAwait(false);
             if (progress.AppliedEntryCount > entryIndex)
-            { return MetadataReconciliationResult(batch, progress, entryIndex, conflict: null, conflictId: null); }
+            { return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null); }
             if (progress.AppliedEntryCount != entryIndex)
             { throw new InvalidOperationException("The metadata entry is not the next entry in the original batch."); }
 
@@ -96,12 +96,12 @@ public sealed partial class CloudFileSystem
             await (intent with { Completed = true }).PersistAsync(transaction.Checkpoints, now, cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.RemoveAsync(name, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return MetadataReconciliationResult(batch, next, entryIndex, conflict, conflictId);
+            return CreateReconciliationApplyResult(batch, next, entryIndex, conflict, conflictId);
         }
         finally { _remoteApplyGate.Release(); }
     }
 
-    private static CloudRemoteApplyResult MetadataReconciliationResult(CloudRemoteChangeBatch batch, CloudRemoteBatchState progress,
+    private static CloudRemoteApplyResult CreateReconciliationApplyResult(CloudRemoteChangeBatch batch, CloudRemoteBatchState progress,
         int entryIndex, CloudRemoteConflict? conflict, Guid? conflictId)
     {
         CloudRemoteApplyEntryResult[] entries = new CloudRemoteApplyEntryResult[batch.Changes.Count];
