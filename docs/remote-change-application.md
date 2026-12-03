@@ -504,6 +504,9 @@ still reports in sync.
 After directory preparation, the first native move rechecks protection under the same lock the
 feed uses to publish observations. A pending observation leaves the directory at the source and
 records a `Metadata` conflict.
+If a local rename already assigned the exact destination to another live item, replay verifies
+that the original directory is still at its source and records a `PathCollision` conflict. Both
+objects and the local `Move` entry remain available, and the remote batch advances past the conflict.
 If a pending observation blocks a file or directory move before preparation, the `Metadata`
 conflict has no original native binding. Both an inline `KeepRemote` and resolution by conflict
 ID leave it unresolved. Reconcile the observed paths before issuing a fresh move.

@@ -174,6 +174,15 @@ public sealed partial class CloudFileSystem
             cancellationToken).ConfigureAwait(false);
         if (statePlan.HasUnrelatedDestinationState)
         {
+            if (remoteDirectoryMove is not null && directoryProof is not null && statePlan.HasUnrelatedLiveTargetOwner)
+            {
+                // The feed may already have projected a local rename onto the destination.
+                // Settle that collision only while the prepared directory is still at its source.
+                using SafeFileHandle retainedSource = WindowsFileMetadata.Open(item.FullPath, preventDelete: true);
+                ValidateRemoteDirectoryMoveSource(retainedSource, directoryProof);
+                throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.PathCollision, directoryProof, targetParent);
+            }
+
             throw new InvalidOperationException(
                 "Durable state already identifies an unrelated item at the destination path.");
         }
@@ -558,10 +567,14 @@ public sealed partial class CloudFileSystem
         HashSet<Guid> sourceIds = sourceEntries.Select(static entry => entry.ItemId).ToHashSet();
         bool hasUnrelatedDestinationState = destinationEntries.Any(entry =>
             !sourceIds.Contains(entry.ItemId));
+        bool hasUnrelatedLiveTargetOwner = hasUnrelatedDestinationState && destinationEntries.Any(entry =>
+            !entry.IsTombstone && CloudDirectoryStateProjection.SamePath(entry.RelativePath, destination.RelativePath) &&
+            !sourceIds.Contains(entry.ItemId));
         await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
         return new MoveStatePlan(
             Array.AsReadOnly(sourceEntries.ToArray()),
-            hasUnrelatedDestinationState);
+            hasUnrelatedDestinationState,
+            hasUnrelatedLiveTargetOwner);
     }
 
     private static async ValueTask<IReadOnlyList<CloudItemState>> ReadExactStateAsync(
@@ -679,5 +692,6 @@ public sealed partial class CloudFileSystem
 
     private sealed record MoveStatePlan(
         IReadOnlyList<CloudItemState> SourceEntries,
-        bool HasUnrelatedDestinationState);
+        bool HasUnrelatedDestinationState,
+        bool HasUnrelatedLiveTargetOwner);
 }
