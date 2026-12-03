@@ -553,6 +553,8 @@ unbound `Create` and path protection. A rename arriving at the target also retai
 A verified ordinary file, directory or unrelated cloud placeholder at an observed target also
 records a `Metadata` conflict. A placeholder must have both a different item ID and a different
 remote ID.
+If preparation proves the native call never started, a verified unrelated occupant also
+settles the entry as a `PathCollision` when the feed has no local observation for the target.
 The local object and journal remain available and the batch advances. Replay can restore older
 `Created` and rename observations that were stored only as checkpoints.
 Creation preparation records when the native call may start under either preservation policy.

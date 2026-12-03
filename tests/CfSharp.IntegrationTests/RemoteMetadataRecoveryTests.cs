@@ -486,6 +486,71 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PreparedRemoteCreationSettlesUnobservedTarget(bool directory, bool placeholder)
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "remote-creation-prepared"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string target = "offline-occupant";
+        CloudItemKind kind = directory ? CloudItemKind.Directory : CloudItemKind.File;
+        Guid itemId = Guid.NewGuid();
+        CloudRemoteChange create = new("create", directory ? CloudRemoteChangeKind.DirectoryUpsert : CloudRemoteChangeKind.FileUpsert,
+            "remote-creation", "revision-1", kind, target, itemId, length: directory ? null : 0,
+            metadata: directory ? CloudPlaceholderMetadata.CreateDirectoryBuilder().Build() : CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteChangeBatch batch = new("offline-occupant", new byte[] { 7 }, [create], new byte[] { 8 });
+        await InterruptPreparedMoveAsync(fixture, factory!, batch, token);
+        string path = Path.Combine(fixture.Root, target);
+        Assert.False(Path.Exists(path));
+        if (placeholder)
+        {
+            CloudPlaceholderIdentity unrelated = new(Guid.NewGuid(), "unrelated-occupant", "revision-1");
+            CloudPlaceholderSpec spec = directory
+                ? CloudDirectoryPlaceholderSpec.CreateBuilder(target, unrelated).Build()
+                : CloudFilePlaceholderSpec.CreateBuilder(target, unrelated, 0).Build();
+            CloudPlaceholderNativeBatchResult native = CloudPlaceholderPlatform.CreatePlaceholders(fixture.Root, [spec], stopOnFirstFailure: true);
+            Assert.Equal(0, native.HResult);
+            Assert.Equal(0, Assert.Single(native.Entries).HResult);
+        }
+        else if (directory) { Directory.CreateDirectory(path); }
+        else { await File.WriteAllBytesAsync(path, [42], token); }
+
+        CloudItem LocalItem() => directory ? fixture.System.GetDirectory(target) : fixture.System.GetFile(target);
+        CloudItemSnapshot before = await LocalItem().InspectAsync(token);
+        Assert.NotNull(before.LocalBinding);
+        await fixture.RestartAsync();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
+
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        CloudRemoteApplyEntryResult outcome = Assert.Single(replay.Entries);
+        Assert.True(outcome.Status == CloudRemoteApplyEntryStatus.Conflict, $"Replay returned {outcome.Status}. {outcome.Error}");
+        Assert.Equal(CloudRemoteConflictReason.PathCollision, outcome.Conflict!.Reason);
+        Assert.False(replay.RequiresRetry);
+        Assert.Equal(new byte[] { 8 }, replay.SafeCursor.ToArray());
+        await using (ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(Assert.Single(replay.ConflictIds), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteCreationIntent.Name(create), token));
+            Assert.Null(await read.Items.GetByItemIdAsync(itemId, token));
+            Assert.Empty(await read.Operations.ListAsync(10, cancellationToken: token));
+        }
+
+        CloudItemSnapshot after = await LocalItem().InspectAsync(token);
+        Assert.Equal(before.LocalBinding, after.LocalBinding);
+        Assert.Equal(before.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
+        if (!directory && !placeholder) { Assert.Equal(new byte[] { 42 }, await File.ReadAllBytesAsync(path, token)); }
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+    }
+
+    [Theory]
     [InlineData(CloudItemKind.File, false)]
     [InlineData(CloudItemKind.Directory, false)]
     [InlineData(CloudItemKind.File, true)]
@@ -519,10 +584,13 @@ public sealed partial class CloudContentConfirmationTests
         Assert.False(size.SizeChange!.Value.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder));
         await fixture.RestartAsync();
 
-        CloudRemoteApplyResult unobserved = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
-        Assert.True(unobserved.RequiresRetry);
-        Assert.Equal(new byte[] { 7 }, unobserved.SafeCursor.ToArray());
-        Assert.Empty(unobserved.ConflictIds);
+        if (lostNativeReceipt)
+        {
+            CloudRemoteApplyResult unobserved = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+            Assert.True(unobserved.RequiresRetry);
+            Assert.Equal(new byte[] { 7 }, unobserved.SafeCursor.ToArray());
+            Assert.Empty(unobserved.ConflictIds);
+        }
 
         ControlledMetadataSource source = new();
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);

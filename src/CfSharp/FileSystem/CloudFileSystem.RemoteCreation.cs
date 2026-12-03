@@ -357,21 +357,23 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
         if (occupant is not null)
         {
-            if (intent.PreserveContent && IsUnrelatedCreationOccupant(occupant, fullPath, intent.Identity))
+            if (!IsUnrelatedCreationOccupant(occupant, fullPath, intent.Identity))
             {
-                if (await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction, RemoteCreationIntent.ObservationsPrefix,
-                        change.RelativePath, cancellationToken).ConfigureAwait(false))
-                {
-                    CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
-                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                    return CreateConflict(change, owner, CloudRemoteConflictReason.Metadata);
-                }
-                if (conflict?.Reason == CloudRemoteConflictReason.Metadata)
-                {
-                    return conflict;
-                }
+                throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
             }
-            throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
+
+            if (intent.PreserveContent && await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction,
+                    RemoteCreationIntent.ObservationsPrefix, change.RelativePath, cancellationToken).ConfigureAwait(false))
+            {
+                CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return CreateConflict(change, owner, CloudRemoteConflictReason.Metadata);
+            }
+
+            // The attempt was never started, so an unrelated occupant is sufficient to
+            // settle the collision even when the feed was offline and has no observation.
+            return conflict?.Reason == CloudRemoteConflictReason.Metadata ? conflict :
+                CreateConflict(change, localState: null, CloudRemoteConflictReason.PathCollision);
         }
         if (await HasRemoteCreationCollisionAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
         {
