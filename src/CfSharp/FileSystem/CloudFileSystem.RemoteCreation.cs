@@ -375,10 +375,16 @@ public sealed partial class CloudFileSystem
             }
             if (occupantIdentity is not null && SharesRemoteCreationIdentity(occupantIdentity, intent.Identity))
             {
-                string recovery = intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty
-                    ? $"Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution."
-                    : $"Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.";
-                throw new IOException("A placeholder at the target shares the prepared identity without an original creation receipt. " + recovery);
+                const string overlap = "A placeholder at the target shares the prepared identity without an original creation receipt.";
+                if (intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty)
+                {
+                    // Keep the verified overlap effective if the occupant moves before dismissal.
+                    await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, DateTimeOffset.UtcNow, cancellationToken)
+                        .ConfigureAwait(false);
+                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    throw new IOException($"{overlap} Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution.");
+                }
+                throw new IOException($"{overlap} Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.");
             }
 
             if (intent.PreserveContent && await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction,

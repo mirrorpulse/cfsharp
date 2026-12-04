@@ -11,6 +11,8 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentException">The identifier is empty.</exception>
     /// <exception cref="InvalidOperationException">The file system has not started.</exception>
     /// <exception cref="InvalidDataException">The conflict envelope, dismissal receipt, or directory move proof is unsupported or corrupt.</exception>
+    /// <exception cref="IOException">The namespace could not be verified during inspection of an unstarted standalone creation.</exception>
+    /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query during that inspection.</exception>
     /// <remarks>
     /// Requires a started Windows file system and a transactional state store. Safe for concurrent
     /// callers. Dismissal is ordered with remote apply, resolution, and managed namespace changes,
@@ -22,8 +24,8 @@ public sealed partial class CloudFileSystem
     /// Dismissing an interrupted metadata resolution closes its recovery evidence. Any pending
     /// local observations and their full reconciliation requirements are preserved.
     /// Dismissing an interrupted standalone creation retires its preparation for this conflict.
-    /// If native creation may have run, the evidence and creation identity protections persist
-    /// and the feed requires a new full rescan.
+    /// If native creation may have run or a placeholder was verified to share its item or remote ID,
+    /// the evidence and creation identity protections persist and the feed requires a new full rescan.
     /// Dismissing an interrupted file move resolution leaves both paths protected until full reconciliation.
     /// Dismissing a directory move conflict retires its unfinished path index when it still identifies
     /// that conflict's preparation. Completed evidence and other preparations remain available.

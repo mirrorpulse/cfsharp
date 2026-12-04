@@ -626,12 +626,15 @@ Repeat the unchanged call to read the durable prefix after an uncertain commit. 
 full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
 For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use
 `DismissRemoteConflictAsync` with the original conflict ID. Dismissal closes the creation
-preparation and conflict together. It keeps any native object, archives evidence of a possible
-creation, and retains the chosen identity and original request against another birth.
+preparation and conflict together and preserves native objects. If creation may have run or the
+target contains a verified placeholder sharing the prepared item ID or remote ID, dismissal
+archives the preparation and retains its identity against another birth. A related placeholder
+observed during a resolution retry continues to protect the identity if it moves before dismissal.
 For a preparation from an older owner that already dismissed the conflict, call
 `ReconcileRemoteCreationAsync` with the exact original batch and entry. It closes the retained
-resolution without advancing the already processed cursor. Both paths require a fresh full
-rescan before resuming local journal delivery.
+resolution without advancing the already processed cursor, including when legacy confirmation
+recorded the creation as unstarted and a related placeholder occupies the target. After archiving
+either preparation, complete a fresh full rescan before resuming local journal delivery.
 The guards authenticate namespace objects; they do not claim atomic exclusion of arbitrary future
 external metadata writes. Late path-only Delete notifications with a present successor require
 reconciliation instead of tombstoning the successor. Old journal and ACK identities remain bound

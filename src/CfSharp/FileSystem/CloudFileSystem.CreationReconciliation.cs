@@ -27,8 +27,9 @@ public sealed partial class CloudFileSystem
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
     /// Complete a new full-rescan boundary and acknowledge it before resuming local journal delivery.
     /// Dismiss a standalone resolution using its original conflict ID. For an older unscoped resolution whose
-    /// original batch entry has already been processed, this method can close a matching attempt without a receipt
-    /// without advancing the batch again. This also works if an older owner already dismissed the original conflict.
+    /// original batch entry has already been processed, this method can close a matching preparation with no receipt
+    /// and leave the cursor at its current position. This also works if an older owner already dismissed the conflict
+    /// and an unstarted preparation has an observed placeholder sharing its item or remote ID.
     /// </remarks>
     public async ValueTask<CloudRemoteApplyResult> ReconcileRemoteCreationAsync(CloudRemoteChangeBatch batch,
         int entryIndex, CancellationToken cancellationToken = default)
@@ -59,7 +60,8 @@ public sealed partial class CloudFileSystem
             {
                 RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
                     ignoreMismatchedChange: true).ConfigureAwait(false);
-                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null, NativeCreateStarted: not false })
+                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null } &&
+                    await RequiresRemoteCreationResolutionArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false))
                 {
                     return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
                         .ConfigureAwait(false);
@@ -110,7 +112,7 @@ public sealed partial class CloudFileSystem
                 progress.Payload.Span, now, batch.Fingerprint, change.ChangeId);
             await transaction.RemoteBatches.UpsertAsync(progress, cancellationToken).ConfigureAwait(false);
         }
-        await ArchiveUncertainRemoteCreationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false);
+        await ArchiveRemoteCreationReconciliationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false);
         await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
         return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict, conflictId);
     }
@@ -123,29 +125,43 @@ public sealed partial class CloudFileSystem
         if (intent?.Resolution is null || (intent.ResolutionConflictId is Guid owner && owner != conflictId))
         { return false; }
 
-        if (intent.NativeCreateStarted == false)
+        if (await RequiresRemoteCreationResolutionArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
         {
-            await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
+            await ArchiveRemoteCreationReconciliationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken)
+                .ConfigureAwait(false);
         }
         else
         {
-            await ArchiveUncertainRemoteCreationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
+            await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
         }
         return true;
     }
 
-    private async ValueTask ArchiveUncertainRemoteCreationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+    private async ValueTask<bool> RequiresRemoteCreationResolutionArchiveAsync(ICloudStateTransaction transaction,
+        RemoteCreationIntent intent, CancellationToken cancellationToken) =>
+        intent.NativeCreateStarted != false ||
+        await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
+            .ConfigureAwait(false) ||
+        HasRelatedRemoteCreationOccupant(intent);
+
+    private async ValueTask ArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
         RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledName(change), intent.Encode(), now),
             cancellationToken).ConfigureAwait(false);
-        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledItemName(intent.Identity.ItemId), [1], now),
-            cancellationToken).ConfigureAwait(false);
-        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledRemoteName(intent.Identity.RemoteId), [1], now),
-            cancellationToken).ConfigureAwait(false);
+        await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, cancellationToken).ConfigureAwait(false);
         await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
         await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
         _metadataEchoAuthority.TrackReconciliationChange();
+    }
+
+    private static async ValueTask RetainRemoteCreationIdentityProtectionAsync(ICloudStateTransaction transaction,
+        CloudPlaceholderIdentity identity, DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledItemName(identity.ItemId), [1], now),
+            cancellationToken).ConfigureAwait(false);
+        await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledRemoteName(identity.RemoteId), [1], now),
+            cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask CommitAndSignalLocalChangeFeedAsync(ICloudStateTransaction transaction, CancellationToken cancellationToken)
