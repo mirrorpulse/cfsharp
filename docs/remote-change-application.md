@@ -169,6 +169,12 @@ handles, so NTFS's accumulated close record is included. Replay rejects subseque
 marking the object clean. Before a projected USN exists, recovery requires the original in-sync
 condition under the conservative policy. Thus an early interrupted rename that clears in-sync
 remains explicitly unresolved; roots using `PreserveForSyncEngine` can preserve that proof boundary.
+If ordinary replay cannot verify or finish the original file move, the host can examine the
+namespace and call `ReconcileRemoteFileMoveAsync(originalBatch, entryIndex)` to close the attempt.
+This records `RemoteFileMoveReconciliationRequired` and advances that entry's safe cursor in the
+same transaction that releases the active preparation. Both paths, native objects and local
+journal entries are preserved. Resolve the namespace through a fresh full rescan before acknowledging
+it. `KeepRemote` leaves this conflict unresolved, and dismissal removes its retained move proof.
 The conservative policy rejects nonzero modified content ranges; an explicit force policy retains
 its original dirty content and pending journal without acknowledging or marking them clean.
 

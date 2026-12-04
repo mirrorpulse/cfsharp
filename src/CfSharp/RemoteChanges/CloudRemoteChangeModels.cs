@@ -67,6 +67,10 @@ public enum CloudRemoteConflictReason
     /// <summary>An interrupted remote directory move was closed without certifying its native outcome.</summary>
     /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
     RemoteDirectoryMoveReconciliationRequired = 11,
+
+    /// <summary>An interrupted remote file move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteFileMoveReconciliationRequired = 12,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>

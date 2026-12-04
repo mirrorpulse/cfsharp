@@ -286,6 +286,77 @@ public sealed partial class RemoteMoveRecoveryTests
         Assert.Equal(0, root.Provider.Reads);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnverifiableBatchFileMoveCanBeClosedWithoutMovingEitherObject(bool projected)
+    {
+        await using MoveRoot root = await MoveRoot.OpenAsync(false, false);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChange change = Assert.Single(root.Batch.Changes);
+        string replaced = projected ? root.Target : change.PreviousRelativePath!;
+        CloudLocalFileBinding? binding = (await root.FileSystem.GetFile(change.PreviousRelativePath!).InspectAsync(token)).LocalBinding;
+        Assert.NotNull(binding);
+        root.Factory.Boundary = projected ? "outcome" : "prepare-after";
+        root.Factory.FailuresRemaining = 1;
+        if (projected) { await Assert.ThrowsAsync<IOException>(() => root.ApplyAsync()); }
+        else { Assert.True((await root.ApplyAsync()).RequiresRetry); }
+
+        string path = Path.Combine(root.Path, replaced);
+        const string relocated = "relocated-original.bin";
+        File.Move(path, Path.Combine(root.Path, relocated));
+        byte[] replacement = [24, 42];
+        await File.WriteAllBytesAsync(path, replacement, token);
+        CloudOperationJournalEntry local;
+        await using (ICloudStateTransaction write = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            local = await write.Operations.EnqueueAsync(new(Guid.NewGuid(), CloudStateOperationKind.Create, null,
+                new LocalChangePayload("local-pending.bin", null, false, now).Encode(), now), token);
+            await write.CommitAsync(token);
+        }
+        await root.RestartAsync();
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new QuietMoveSource());
+        await feed.StartAsync(token);
+        CloudRemoteApplyResult replay = await root.ApplyAsync();
+        Assert.True(replay.RequiresRetry);
+        Assert.Empty(replay.ConflictIds);
+        Assert.Equal(root.Batch.InitialCursor.ToArray(), replay.SafeCursor.ToArray());
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
+
+        CloudRemoteChangeBatch changed = new(root.Batch.BatchId, root.Batch.InitialCursor, root.Batch.Changes, new byte[] { 10 });
+        await Assert.ThrowsAsync<ArgumentException>(() => root.FileSystem.ReconcileRemoteFileMoveAsync(changed, 0, token).AsTask());
+        CloudRemoteApplyResult reconciled = await root.FileSystem.ReconcileRemoteFileMoveAsync(root.Batch, 0, token);
+        Assert.False(reconciled.RequiresRetry);
+        Assert.Equal(root.Batch.FinalCursor.ToArray(), reconciled.SafeCursor.ToArray());
+        Assert.Equal(CloudRemoteConflictReason.RemoteFileMoveReconciliationRequired, Assert.Single(reconciled.Entries).Conflict?.Reason);
+        Guid conflictId = Assert.Single(reconciled.ConflictIds);
+        Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied,
+            Assert.Single((await root.FileSystem.ReconcileRemoteFileMoveAsync(root.Batch, 0, token)).Entries).Status);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, (await root.FileSystem.ResolveRemoteConflictAsync(conflictId,
+            new(CloudRemoteConflictDecision.KeepRemote), token)).Status);
+        await using (ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMoveIntent.FileConflictName(conflictId), token));
+        }
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange observation = Assert.Single((await feed.ReadBatchAsync(token)).Changes);
+        Assert.Equal((local.OperationId, local.Sequence), (observation.OperationId, observation.Sequence));
+        Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+        Assert.Equal(replacement, await File.ReadAllBytesAsync(path, token));
+        Assert.Equal(binding, (await root.FileSystem.GetFile(relocated).InspectAsync(token)).LocalBinding);
+        Assert.Equal(0, root.Provider.Reads);
+    }
+
+    private sealed class QuietMoveSource : ILocalChangeSource
+    {
+        public Task StartAsync(Func<LocalChangeSourceEvent, ValueTask> handler, CancellationToken cancellationToken) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private static async Task AssertExactTargetAsync(MoveRoot root)
     {
         List<string> children = [];
