@@ -112,7 +112,19 @@ public sealed partial class CloudFileSystem
         string fullPath = ToFullPath(change.RelativePath);
         using CloudFileSystemOperationLease operation = await AcquireOperationAsync(
             [CloudItemOperationScope.Exact(fullPath)], cancellationToken).ConfigureAwait(false);
-        using RemoteNamespaceParentLease parents = HoldRemoteNamespaceParents(fullPath, fullPath);
+        bool canSettleParentCollision = pending is { CreatedObject: null, NativeCreateStarted: false };
+        using RemoteNamespaceParentLease? parents = canSettleParentCollision
+            ? HoldRemoteNamespaceParentsCore(fullPath, fullPath, allowMissingDirectory: true)
+            : HoldRemoteNamespaceParents(fullPath, fullPath);
+        if (parents is null || (canSettleParentCollision && !MatchesRemoteCreationParents(pending!, parents.Parents)))
+        {
+            // No native attempt took place under the retained parent. Close this request
+            // before allowing a later decision to prepare a creation under new ancestry.
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(original, localState: null, CloudRemoteConflictReason.PathCollision)) with
+            {
+                DeferConflictResolution = true,
+            };
+        }
         if (pending is null && (File.Exists(fullPath) || Directory.Exists(fullPath)))
         {
             // A known pre-existing occupant is a conflict, not an uncertain result of this
@@ -444,14 +456,17 @@ public sealed partial class CloudFileSystem
 
     private static void RequireRemoteCreationParents(RemoteCreationIntent intent, RemoteNamespaceObject[] parents)
     {
-        if (intent.Parents is null || parents.Length != intent.Parents.Count || parents.Where((parent, index) =>
-            !CloudDirectoryStateProjection.SamePath(parent.RelativePath, intent.Parents[index].RelativePath) ||
-            parent.Binding != intent.Parents[index].Binding || parent.CreationTime != intent.Parents[index].CreationTime ||
-            !parent.Identity.AsSpan().SequenceEqual(intent.Parents[index].Identity)).Any())
+        if (!MatchesRemoteCreationParents(intent, parents))
         {
             throw new IOException("The original creation parent/root provenance changed; retain its preparation.");
         }
     }
+
+    private static bool MatchesRemoteCreationParents(RemoteCreationIntent intent, RemoteNamespaceObject[] parents) =>
+        intent.Parents is { } retained && parents.Length == retained.Count && !parents.Where((parent, index) =>
+            !CloudDirectoryStateProjection.SamePath(parent.RelativePath, retained[index].RelativePath) ||
+            parent.Binding != retained[index].Binding || parent.CreationTime != retained[index].CreationTime ||
+            !parent.Identity.AsSpan().SequenceEqual(retained[index].Identity)).Any();
 
     private void ValidateRemoteCreationObject(CloudRemoteChange change, RemoteCreationIntent intent, SafeFileHandle handle)
     {

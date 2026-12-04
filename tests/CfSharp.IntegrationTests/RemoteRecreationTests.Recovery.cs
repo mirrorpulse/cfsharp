@@ -73,37 +73,82 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ChangedParentAcrossReopenCannotAuthorizePreparedSuccessor(bool directory)
+    [InlineData(false, "directory", "prepare-after")]
+    [InlineData(true, "directory", "prepare-after")]
+    [InlineData(false, "file", "prepare-after")]
+    [InlineData(true, "missing", "prepare-after")]
+    [InlineData(false, "directory", "native-before")]
+    [InlineData(true, "directory", "native-after")]
+    public async Task ChangedParentAcrossReopenSettlesOnlyUnstartedSuccessor(bool directory, string replacement, string boundary)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
-        root.Factory.Boundary = "prepare-after";
+        root.Factory.Boundary = boundary;
         Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(root.SuccessorBatch)).RequiresRetry);
-        byte[] original;
+        bool attempted = boundary != "prepare-after";
+        CloudStateCheckpoint preparation;
         await using (ICloudStateTransaction capture = await root.Factory.Store!.BeginTransactionAsync())
         {
-            original = Assert.Single(await capture.Checkpoints.ListAsync(RemoteCreationIntent.Prefix)).Value.ToArray();
+            preparation = Assert.Single(await capture.Checkpoints.ListAsync(RemoteCreationIntent.Prefix));
+            Assert.Equal(attempted, RemoteCreationIntent.Decode(preparation.Value).NativeCreateStarted);
         }
         string parent = Path.Combine(root.FileSystem.SyncRootPath, "Docs");
         string retained = Path.Combine(root.FileSystem.SyncRootPath, "retained-parent");
         Directory.Move(parent, retained);
-        Directory.CreateDirectory(parent);
+        string marker = replacement == "directory" ? Path.Combine(parent, "local.txt") : parent;
+        if (replacement == "directory") { Directory.CreateDirectory(parent); }
+        const string markerContent = "local replacement";
+        if (replacement != "missing") { await File.WriteAllTextAsync(marker, markerContent); }
         try
         {
             await root.RestartAsync();
+            await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+            await feed.StartAsync();
+            Assert.True((await feed.BeginScanAsync()).RequiresFullRescan);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), CancellationToken.None).AsTask());
             CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(root.SuccessorBatch);
-            Assert.True(replay.RequiresRetry);
-            Assert.Equal(0, replay.AppliedEntryCount);
-            Assert.IsType<IOException>(Assert.Single(replay.Entries).Error);
-            Assert.False(File.Exists(Path.Combine(parent, "recreated")) || Directory.Exists(Path.Combine(parent, "recreated")));
-            await using ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync();
-            Assert.Equal(original, Assert.Single(await verify.Checkpoints.ListAsync(RemoteCreationIntent.Prefix)).Value.ToArray());
-            Assert.True((await verify.Items.GetByItemIdAsync(root.OriginalId))!.IsTombstone);
+            CloudRemoteApplyEntryResult entry = Assert.Single(replay.Entries);
+            Assert.False(Path.Exists(Path.Combine(parent, "recreated")));
+            Assert.Equal(attempted, Path.Exists(Path.Combine(retained, "recreated")));
+            if (replacement != "missing") { Assert.Equal(markerContent, await File.ReadAllTextAsync(marker)); }
+            else { Assert.False(Path.Exists(parent)); }
+
+            await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync())
+            {
+                Assert.True((await verify.Items.GetByItemIdAsync(root.OriginalId))!.IsTombstone);
+                if (attempted)
+                {
+                    Assert.True(replay.RequiresRetry);
+                    Assert.Equal(0, replay.AppliedEntryCount);
+                    Assert.IsType<IOException>(entry.Error);
+                    Assert.Equal(preparation.Value.ToArray(), Assert.Single(await verify.Checkpoints.ListAsync(RemoteCreationIntent.Prefix)).Value.ToArray());
+                    Assert.Empty(replay.ConflictIds);
+                }
+                else
+                {
+                    Assert.False(replay.RequiresRetry);
+                    Assert.Equal(1, replay.AppliedEntryCount);
+                    Assert.Equal(root.SuccessorBatch.FinalCursor.ToArray(), replay.SafeCursor.ToArray());
+                    Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, entry.Status);
+                    Assert.Equal(CloudRemoteConflictReason.PathCollision, entry.Conflict!.Reason);
+                    Assert.NotNull(await verify.Conflicts.GetAsync(Assert.Single(replay.ConflictIds)));
+                    Assert.Empty(await verify.Checkpoints.ListAsync(RemoteCreationIntent.Prefix));
+                }
+            }
+
+            if (attempted)
+            {
+                await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), CancellationToken.None).AsTask());
+            }
+            else
+            {
+                await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), CancellationToken.None);
+                Assert.False((await feed.BeginScanAsync()).RequiresFullRescan);
+            }
         }
         finally
         {
-            Directory.Delete(parent);
+            if (replacement != "missing") { File.Delete(marker); }
+            if (replacement == "directory") { Directory.Delete(parent); }
             Directory.Move(retained, parent);
         }
     }

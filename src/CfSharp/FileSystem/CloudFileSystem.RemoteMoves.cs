@@ -385,26 +385,43 @@ public sealed partial class CloudFileSystem
         return paths.Order(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private RemoteNamespaceParentLease HoldRemoteNamespaceParents(string source, string target)
+    private RemoteNamespaceParentLease HoldRemoteNamespaceParents(string source, string target) =>
+        HoldRemoteNamespaceParentsCore(source, target, allowMissingDirectory: false)!;
+
+    private RemoteNamespaceParentLease? HoldRemoteNamespaceParentsCore(string source, string target, bool allowMissingDirectory)
     {
         List<SafeFileHandle> handles = [];
+        RemoteNamespaceParentLease? lease = null;
         try
         {
             foreach (string path in GetRemoteMoveParentPaths(source, target))
             {
-                handles.Add(WindowsFileMetadata.OpenDirectoryGuard(path));
+                SafeFileHandle handle = WindowsFileMetadata.OpenDirectoryGuard(path);
+                handles.Add(handle);
+                if (allowMissingDirectory &&
+                    (WindowsFileMetadata.ReadBasic(handle.DangerousGetHandle()).Attributes &
+                     (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0)
+                {
+                    return null;
+                }
             }
 
-            return new(handles, handles.Select(handle => ObserveRemoteNamespaceObject(handle, directory: true, requireInSync: false)).ToArray());
+            lease = new(handles, handles.Select(handle => ObserveRemoteNamespaceObject(handle, directory: true, requireInSync: false)).ToArray());
+            return lease;
         }
-        catch
+        catch (Win32Exception exception) when (allowMissingDirectory && exception.NativeErrorCode is 2 or 3 or 267)
         {
-            foreach (SafeFileHandle handle in handles)
+            return null;
+        }
+        finally
+        {
+            if (lease is null)
             {
-                handle.Dispose();
+                foreach (SafeFileHandle handle in handles)
+                {
+                    handle.Dispose();
+                }
             }
-
-            throw;
         }
     }
 

@@ -566,6 +566,10 @@ settles the entry as a `PathCollision` when the feed has no local observation fo
 The local object and journal remain available and the batch advances. Replay can restore older
 `Created` and rename observations that were stored only as checkpoints.
 Creation preparation records when the native call may start under either preservation policy.
+If the preparation proves that the native call never started and replay verifies that a
+retained parent was replaced, is missing, or is now an ordinary file, replay records a
+`PathCollision` and retires the preparation. The batch advances while existing local items
+remain untouched. A later explicit resolution can make a new decision for the current path.
 If this attempt marker persists without the original native receipt, replay keeps the cursor at
 the entry even when the target is empty. The object may have moved or been removed after creation.
 An older preparation without an attempt marker or original receipt also leaves native creation
