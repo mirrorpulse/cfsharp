@@ -130,6 +130,12 @@ public sealed partial class CloudLocalChangeFeed
         {
             // The next iteration checks the actual monotonic deadline and receipts.
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Keep the cancellation exception and token used by existing batch readers.
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
+        }
     }
 
     private async ValueTask<(bool Changed, bool RequiresReconciliation)> RecoverMetadataIntentsAsync(ICloudStateTransaction transaction,
