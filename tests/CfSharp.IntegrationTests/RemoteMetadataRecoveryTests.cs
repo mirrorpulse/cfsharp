@@ -2253,6 +2253,7 @@ public sealed partial class CloudContentConfirmationTests
         private int _itemMetadataReads;
         private int _pauseNextTransaction;
         private int _pauseNextTransactionDisposal;
+        private int _pauseNextTransactionRollback;
         internal bool Armed { get; set; }
         internal (Guid ConflictId, CancellationTokenSource Cancellation)? CancelConflictOutcome { get; set; }
         internal Guid? FailFileMoveConflictRemoval { get; set; }
@@ -2266,6 +2267,7 @@ public sealed partial class CloudContentConfirmationTests
         private bool OverlappingWrites => _boundary is "overlapping-outcome" or "overlapping-confirmation";
         internal void PauseNextTransaction() => Volatile.Write(ref _pauseNextTransaction, 1);
         internal void PauseNextTransactionDisposal() => Volatile.Write(ref _pauseNextTransactionDisposal, 1);
+        internal void PauseNextTransactionRollback() => Volatile.Write(ref _pauseNextTransactionRollback, 1);
         public async ValueTask<ICloudStateStore> OpenAsync(CloudStateStoreContext context, CancellationToken cancellationToken = default)
         {
             Store = await new SqliteCloudStateStoreFactory(path).OpenAsync(context, cancellationToken);
@@ -2388,7 +2390,8 @@ public sealed partial class CloudContentConfirmationTests
                         "staging-after" or "staging-paused-after" => staged is not null,
                         "file-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
-                        "directory-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
+                        "directory-move-prepared" or "directory-move-preparation-after" =>
+                            (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
                         "directory-move-outcome-before" =>
                             (await RemoteBatches.GetAsync(DirectoryMoveOutcomeBatchId, cancellationToken))?.AppliedEntryCount == 1,
                         "remote-creation-prepared" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
@@ -2456,7 +2459,13 @@ public sealed partial class CloudContentConfirmationTests
                 { owner.Staged.TrySetResult(Guid.ParseExact(staged.Name[CloudLocalChangeFeed.SecurityValidationPrefix.Length..], "N")); }
                 throw new IOException("Injected metadata attribution boundary: " + owner._boundary);
             }
-            public ValueTask RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
+            public async ValueTask RollbackAsync(CancellationToken cancellationToken = default)
+            {
+                await inner.RollbackAsync(cancellationToken);
+                if (Interlocked.Exchange(ref owner._pauseNextTransactionRollback, 0) == 0) { return; }
+                owner.TransactionPaused.TrySetResult();
+                await owner.ResumeTransaction.Task.WaitAsync(cancellationToken);
+            }
             public async ValueTask DisposeAsync()
             {
                 await inner.DisposeAsync();

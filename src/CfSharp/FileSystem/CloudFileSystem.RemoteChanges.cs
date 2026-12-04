@@ -1140,6 +1140,12 @@ public sealed partial class CloudFileSystem
         }
         catch (Exception exception)
         {
+            if (directoryMove?.Request is not null)
+            {
+                // Preparation can be durable even when CommitAsync throws. The reader
+                // must recheck the recovery fence without waiting for a rename notification.
+                Volatile.Read(ref _localChangeFeed)?.SignalAvailable();
+            }
             if (suppressionId is Guid registeredSuppressionId)
             {
                 await RemoveRemoteEchoSuppressionAsync(registeredSuppressionId).ConfigureAwait(false);

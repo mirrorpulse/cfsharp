@@ -1046,6 +1046,51 @@ public sealed partial class CloudContentConfirmationTests
             (retained.OperationId, retained.Sequence, retained.RelativePath, retained.ItemId));
     }
 
+    [Fact]
+    public async Task PreparedRemoteDirectoryMoveWakesReaderAfterCommitThrows()
+    {
+        const string boundary = "directory-move-preparation-after";
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, boundary));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string original = PreparedDirectoryMoveSource;
+        const string target = PreparedDirectoryMoveTarget;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "directory-move-reader", "revision-1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            CloudItemKind.Directory, target, identity.ItemId, previousRelativePath: original);
+        CloudRemoteChangeBatch batch = new("directory-move-reader", new byte[] { 7 }, [change], new byte[] { 8 });
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+        await feed.StartAsync(token);
+        Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+
+        // Wait until the reader has completed its empty scan before committing the preparation.
+        factory!.PauseNextTransactionRollback();
+        Task<CloudLocalChangeBatch> waiting = feed.ReadBatchAsync(token).AsTask();
+        try { await factory.TransactionPaused.Task.WaitAsync(token); }
+        finally { factory.ResumeTransaction.TrySetResult(); }
+        Assert.False(waiting.IsCompleted);
+
+        factory.Armed = true;
+        CloudRemoteApplyResult failed = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.True(failed.RequiresRetry);
+        Assert.Contains(boundary, Assert.IsType<IOException>(Assert.Single(failed.Entries).Error).Message, StringComparison.Ordinal);
+        Assert.Equal(batch.InitialCursor.ToArray(), failed.SafeCursor.ToArray());
+        Assert.True(Directory.Exists(Path.Combine(fixture.Root, original)));
+        Assert.False(Path.Exists(Path.Combine(fixture.Root, target)));
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+
+        CloudLocalChangeBatch notice = await waiting.WaitAsync(TimeSpan.FromSeconds(5), token);
+        Assert.True(notice.RequiresFullRescan);
+        Assert.Empty(notice.Changes);
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(replay.Entries).Status);
+        Assert.Equal(batch.FinalCursor.ToArray(), replay.SafeCursor.ToArray());
+    }
+
     private static async Task InterruptPreparedMoveAsync(Fixture fixture, MetadataFaultFactory factory,
         CloudRemoteChangeBatch batch, CancellationToken token)
     {
