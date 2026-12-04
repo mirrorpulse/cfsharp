@@ -626,9 +626,8 @@ durable `RemoteCreationReconciliationRequired` conflict. The call is also applic
 attempt marker may have committed just before process exit and the native outcome is unknown.
 If the native receipt is durable, the same call can close the entry after confirming that
 the object, parent, or durable local state fails ordinary replay validation. This includes a
-last-write time change on the original object. Closure archives the original receipt, protects
-both identifiers of any verified replacement that shares either identifier with the original,
-and retires the creation echo ticket if projection committed. Use ordinary replay when those
+last-write time change on the original object. Closure archives the original receipt and
+retires the creation echo ticket if projection committed. Use ordinary replay when those
 checks still pass. A native query failure leaves the preparation available for retry.
 For an unstarted preparation, the call requires retained identity protection or verification
 that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
@@ -637,9 +636,10 @@ closure after the occupant moves, and replay retains the original safe cursor un
 Explicit closure preserves the occupant and its identity. Use ordinary replay for an empty or
 unrelated target when the preparation has no recorded overlap.
 Explicit closure advances only the current entry and leaves native objects, official rows and the
-local journal intact. The preparation is archived outside the active recovery fence. When an
-overlap is verified, both the intended and observed item IDs and remote IDs are protected from
-another native birth, including after conflict dismissal.
+local journal intact. The preparation is archived outside the active recovery fence. Archiving
+checks for a placeholder sharing either identifier at the prepared path, including when the
+original attempt has no receipt. A verified overlap protects both the intended and observed
+item IDs and remote IDs from another native birth, including after conflict dismissal.
 Repeat the unchanged call to read the durable prefix after an uncertain commit. Start a fresh
 full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
 For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use

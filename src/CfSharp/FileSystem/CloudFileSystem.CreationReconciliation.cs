@@ -65,9 +65,8 @@ public sealed partial class CloudFileSystem
                 RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
                     ignoreMismatchedChange: true).ConfigureAwait(false);
                 if (abandoned is { Resolution: not null, ResolutionConflictId: null, BatchOwner: null } &&
-                    (abandoned.CreatedObject is null
-                        ? await RequiresRemoteCreationArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false)
-                        : !await HasOpenLegacyCreationConflictAsync(transaction, change, cancellationToken).ConfigureAwait(false)))
+                    (abandoned.CreatedObject is null ||
+                        !await HasOpenLegacyCreationConflictAsync(transaction, change, cancellationToken).ConfigureAwait(false)))
                 {
                     return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
                         .ConfigureAwait(false);
@@ -85,16 +84,10 @@ public sealed partial class CloudFileSystem
             {
                 throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
             }
-            if (intent.CreatedObject is not null)
+            if (intent.CreatedObject is not null &&
+                await CanReplayReceiptedRemoteCreationAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
             {
-                if (await CanReplayReceiptedRemoteCreationAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
-                {
-                    throw new InvalidOperationException("The original creation receipt still satisfies replay validation. Replay the original batch.");
-                }
-            }
-            else if (!await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
-            {
-                throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
+                throw new InvalidOperationException("The original creation receipt still satisfies replay validation. Replay the original batch.");
             }
 
             return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, intent, cancellationToken)
@@ -132,6 +125,14 @@ public sealed partial class CloudFileSystem
     {
         CloudRemoteChange change = batch.Changes[entryIndex];
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (!await TryArchiveRemoteCreationReconciliationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false))
+        {
+            if (progress.AppliedEntryCount > entryIndex)
+            {
+                return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null);
+            }
+            throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
+        }
         CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
         CloudRemoteConflict conflict = new(change, owner, CloudRemoteConflictReason.RemoteCreationReconciliationRequired, now);
         Guid conflictId = Guid.NewGuid();
@@ -150,7 +151,6 @@ public sealed partial class CloudFileSystem
                 progress.Payload.Span, now, batch.Fingerprint, change.ChangeId);
             await transaction.RemoteBatches.UpsertAsync(progress, cancellationToken).ConfigureAwait(false);
         }
-        await ArchiveRemoteCreationReconciliationAsync(transaction, change, intent, now, cancellationToken).ConfigureAwait(false);
         await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
         return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict, conflictId);
     }
@@ -163,40 +163,25 @@ public sealed partial class CloudFileSystem
         if (intent?.Resolution is null || (intent.ResolutionConflictId is Guid owner && owner != conflictId))
         { return false; }
 
-        if (await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
-        {
-            await ArchiveRemoteCreationReconciliationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else
+        if (!await TryArchiveRemoteCreationReconciliationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken)
+            .ConfigureAwait(false))
         {
             await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
         }
         return true;
     }
 
-    private async ValueTask<bool> RequiresRemoteCreationArchiveAsync(ICloudStateTransaction transaction,
-        RemoteCreationIntent intent, CancellationToken cancellationToken)
+    private async ValueTask<bool> TryArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+        RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        if (intent.NativeCreateStarted != false ||
-            await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
+        CloudPlaceholderIdentity? occupant = FindRelatedRemoteCreationOccupant(intent);
+        if (occupant is null && intent is { CreatedObject: null, NativeCreateStarted: false } &&
+            !await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
                 .ConfigureAwait(false))
-        {
-            return true;
-        }
-        if (FindRelatedRemoteCreationOccupant(intent) is not { } occupant)
         {
             return false;
         }
-        await RetainRemoteCreationIdentityProtectionAsync(transaction, occupant, DateTimeOffset.UtcNow, cancellationToken)
-            .ConfigureAwait(false);
-        return true;
-    }
-
-    private async ValueTask ArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
-        RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
-    {
-        if (intent.CreatedObject is not null && FindRelatedRemoteCreationOccupant(intent) is { } occupant &&
+        if (occupant is not null &&
             (occupant.ItemId != intent.Identity.ItemId || occupant.RemoteId != intent.Identity.RemoteId))
         {
             await RetainRemoteCreationIdentityProtectionAsync(transaction, occupant, now, cancellationToken).ConfigureAwait(false);
@@ -223,6 +208,7 @@ public sealed partial class CloudFileSystem
         await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
         await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
         _metadataEchoAuthority.TrackReconciliationChange();
+        return true;
     }
 
     private static async ValueTask RetainRemoteCreationIdentityProtectionAsync(ICloudStateTransaction transaction,

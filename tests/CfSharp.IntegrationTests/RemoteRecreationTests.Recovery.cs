@@ -301,8 +301,9 @@ public sealed partial class RemoteRecreationTests
         await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
         CloudLocalChangeScan scan = await feed.BeginScanAsync(token);
         Assert.False(scan.RequiresFullRescan);
-        CloudLocalChange local = Assert.Single((await feed.ReadPageAsync(scan, 0, 10, token)).Changes);
-        Assert.Equal((operationId, sequence), (local.OperationId, local.Sequence));
+        CloudLocalChangePage page = await feed.ReadPageAsync(scan, 0, 10, token);
+        CloudLocalChange local = Assert.Single(page.Changes, change => change.OperationId == operationId);
+        Assert.Equal(sequence, local.Sequence);
         await feed.AcknowledgeAsync([operationId], token);
 
         Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
@@ -567,23 +568,25 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
-    [InlineData(false, false, "missing")]
-    [InlineData(true, false, "copied")]
-    [InlineData(false, true, "copied")]
-    [InlineData(true, true, "missing")]
-    [InlineData(false, true, "ordinary")]
-    [InlineData(false, false, "timestamp")]
-    [InlineData(false, true, "timestamp")]
-    [InlineData(false, false, "shared-item")]
-    [InlineData(true, false, "shared-remote")]
-    public async Task ReconcileReceiptedCreationAfterOriginalPlaceholderLeavesTheTarget(bool directory, bool projected, string target)
+    [InlineData(false, false, "missing", false)]
+    [InlineData(true, false, "copied", false)]
+    [InlineData(false, true, "copied", false)]
+    [InlineData(true, true, "missing", false)]
+    [InlineData(false, true, "ordinary", false)]
+    [InlineData(false, false, "timestamp", false)]
+    [InlineData(false, true, "timestamp", false)]
+    [InlineData(false, false, "shared-item", false)]
+    [InlineData(true, false, "shared-remote", false)]
+    [InlineData(false, false, "shared-item", true)]
+    [InlineData(true, false, "shared-remote", true)]
+    public async Task ReconcileCreationAfterOriginalPlaceholderChanges(bool directory, bool projected, string target, bool lostReceipt)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(35));
         CancellationToken token = deadline.Token;
         CloudRemoteChangeBatch batch = root.SuccessorBatch;
         CloudRemoteChange change = Assert.Single(batch.Changes);
-        root.Factory.Boundary = projected ? "outcome-before" : "projection-before";
+        root.Factory.Boundary = lostReceipt ? "native-before" : projected ? "outcome-before" : "projection-before";
         if (projected)
         {
             Assert.Same(root.Factory.Error, await Assert.ThrowsAsync<IOException>(() =>
@@ -596,7 +599,10 @@ public sealed partial class RemoteRecreationTests
 
         CloudItemSnapshot original = await root.Item.InspectAsync(token);
         Assert.NotNull(original.LocalBinding);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token).AsTask());
+        if (!lostReceipt)
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token).AsTask());
+        }
         string name = RemoteCreationIntent.Name(change);
         CloudStateCheckpoint preparation;
         CloudItemState? previousProjection;
@@ -606,7 +612,8 @@ public sealed partial class RemoteRecreationTests
             preparation = Assert.IsType<CloudStateCheckpoint>(await seed.Checkpoints.GetAsync(name, token));
             RemoteCreationIntent intent = RemoteCreationIntent.Decode(preparation.Value);
             Assert.Equal(projected, intent.Committed);
-            Assert.Equal(original.LocalBinding, intent.CreatedObject?.Binding);
+            Assert.True(intent.NativeCreateStarted);
+            Assert.Equal(lostReceipt ? null : original.LocalBinding, intent.CreatedObject?.Binding);
             previousProjection = await seed.Items.GetByItemIdAsync(root.SuccessorId, token);
             Assert.Equal(projected, previousProjection is not null);
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -700,7 +707,7 @@ public sealed partial class RemoteRecreationTests
         {
             Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
             const string aliasPath = "replacement-alias";
-            // Request only the replacement's key that was absent from the original receipt.
+            // Request only the replacement's key that was absent from the original preparation.
             CloudRemoteChangeBatch alias = root.Birth(aliasPath, target == "shared-item" ? Guid.NewGuid() : replacement.ItemId,
                 target == "shared-remote" ? "alias-remote" : replacement.RemoteId, "v4", 7, 3, 4, aliasPath);
             CloudRemoteApplyEntryResult rejected = Assert.Single((await root.FileSystem.ApplyRemoteChangesAsync(
@@ -1018,8 +1025,9 @@ public sealed partial class RemoteRecreationTests
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());
         await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
-        CloudLocalChange retained = Assert.Single((await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token)).Changes);
-        Assert.Equal((operationId, sequence), (retained.OperationId, retained.Sequence));
+        CloudLocalChangePage page = await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token);
+        CloudLocalChange retained = Assert.Single(page.Changes, change => change.OperationId == operationId);
+        Assert.Equal(sequence, retained.Sequence);
         CloudItemSnapshot after = await AtPath(preservedPath).InspectAsync(token);
         Assert.Equal(before.LocalBinding, after.LocalBinding);
         Assert.Equal(occupantIdentity, CloudPlaceholderIdentity.Decode(after.PlaceholderIdentity.Span));
