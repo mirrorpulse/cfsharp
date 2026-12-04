@@ -475,15 +475,27 @@ public sealed partial class CloudFileSystem
             identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity) ? identity : null;
     }
 
-    private bool IsOriginalRemoteCreationAtTarget(RemoteCreationIntent intent, RemoteNamespaceObject receipt)
+    private async ValueTask<bool> CanReplayReceiptedRemoteCreationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
+        RemoteCreationIntent intent, CancellationToken cancellationToken)
     {
+        change = intent.EffectiveChange(change);
+        if (await HasRemoteCreationCollisionAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
+        {
+            return false;
+        }
         string path = ToFullPath(intent.RelativePath);
-        using CloudPathHandleLease parents = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
-        using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
-        // Read the physical binding, including for an ordinary replacement. A cloud identity
-        // can be copied, and access failures cannot establish that the original object is gone.
-        return occupant is not null &&
-            CloudLocalFileBindingPlatform.Read(occupant.DangerousGetHandle(), SyncRootPath) == receipt.Binding;
+        using CloudPathHandleLease ancestors = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
+        using RemoteNamespaceParentLease? parents = HoldRemoteNamespaceParentsCore(path, path, allowMissingDirectory: true);
+        if (parents is null || !MatchesRemoteCreationParents(intent, parents.Parents))
+        {
+            return false;
+        }
+        using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path, guardNamespace: true);
+        if (occupant is null) { return false; }
+        // Only a verified mismatch permits closure. Native query errors leave the preparation active.
+        RemoteNamespaceObject? current = TryObserveRemoteNamespaceObject(occupant, change.ItemKind == CloudItemKind.Directory,
+            intent.PreserveContent, intent.PreserveContent, out _);
+        return current is not null && MatchesRemoteCreationObject(change, intent, occupant, current);
     }
 
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
@@ -539,14 +551,18 @@ public sealed partial class CloudFileSystem
         // path from native spelling, which may include different casing or expanded aliases.
         RemoteNamespaceObject actual = ObserveRemoteNamespaceObject(handle, change.ItemKind == CloudItemKind.Directory,
             intent.PreserveContent, intent.PreserveContent);
-        if (intent.CreatedObject is null || !SameRemoteNamespaceObject(intent.CreatedObject, actual) ||
-            intent.Attributes != WindowsFileMetadata.ReadBasic(handle.DangerousGetHandle()).Attributes ||
-            !actual.Identity.AsSpan().SequenceEqual(intent.Identity.Encode()) ||
-            (change.ItemKind == CloudItemKind.File && actual.Length != change.Length))
+        if (!MatchesRemoteCreationObject(change, intent, handle, actual))
         {
             throw new IOException("The originally created native identity, binding or metadata changed; retain its preparation.");
         }
     }
+
+    private static bool MatchesRemoteCreationObject(CloudRemoteChange change, RemoteCreationIntent intent, SafeFileHandle handle,
+        RemoteNamespaceObject actual) =>
+        intent.CreatedObject is { } receipt && SameRemoteNamespaceObject(receipt, actual) &&
+        intent.Attributes == WindowsFileMetadata.ReadBasic(handle.DangerousGetHandle()).Attributes &&
+        actual.Identity.AsSpan().SequenceEqual(intent.Identity.Encode()) &&
+        (change.ItemKind != CloudItemKind.File || actual.Length == change.Length);
 
     private async ValueTask<RemoteCreationOutcomeLease> HoldRemoteCreationOutcomeAsync(
         ICloudStateTransaction transaction, CloudRemoteChange change, RemoteCreationIntent intent, CancellationToken cancellationToken)

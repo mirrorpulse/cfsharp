@@ -445,6 +445,8 @@ public sealed partial class RemoteRecreationTests
     [InlineData(false, true, "copied")]
     [InlineData(true, true, "missing")]
     [InlineData(false, true, "ordinary")]
+    [InlineData(false, false, "timestamp")]
+    [InlineData(false, true, "timestamp")]
     public async Task ReconcileReceiptedCreationAfterOriginalPlaceholderLeavesTheTarget(bool directory, bool projected, string target)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
@@ -492,6 +494,11 @@ public sealed partial class RemoteRecreationTests
         {
             ReplaceNative(root, CloudPlaceholderIdentity.Decode(original.PlaceholderIdentity.Span));
         }
+        else if (target == "timestamp")
+        {
+            File.SetLastWriteTimeUtc(path, original.LastWriteTime!.Value.UtcDateTime.AddMinutes(-5));
+            await root.Item.SetInSyncAsync(true, cancellationToken: token);
+        }
         else
         {
             if (directory) { Directory.Delete(path); }
@@ -501,7 +508,16 @@ public sealed partial class RemoteRecreationTests
         await root.RestartAsync();
         CloudItemSnapshot before = await root.Item.InspectAsync(token);
         Assert.Equal(target != "missing", before.Exists);
-        Assert.NotEqual(original.LocalBinding, before.LocalBinding);
+        if (target == "timestamp")
+        {
+            Assert.Equal(original.LocalBinding, before.LocalBinding);
+            Assert.Equal(CloudSynchronizationState.InSync, before.SynchronizationState);
+            Assert.NotEqual(original.LastWriteTime, before.LastWriteTime);
+        }
+        else
+        {
+            Assert.NotEqual(original.LocalBinding, before.LocalBinding);
+        }
 
         await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
         await feed.StartAsync(token);
@@ -547,6 +563,7 @@ public sealed partial class RemoteRecreationTests
         CloudItemSnapshot after = await root.Item.InspectAsync(token);
         Assert.Equal((before.Exists, before.LocalBinding), (after.Exists, after.LocalBinding));
         Assert.Equal(before.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
+        Assert.Equal(before.LastWriteTime, after.LastWriteTime);
         if (target == "ordinary") { Assert.Equal(localBytes, await File.ReadAllBytesAsync(path, token)); }
         Assert.Equal(0, root.Reads);
     }

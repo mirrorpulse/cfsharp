@@ -11,8 +11,8 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentNullException">The batch is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The entry ordinal is outside the batch.</exception>
     /// <exception cref="ArgumentException">The entry is not an upsert or the batch differs from the durable request.</exception>
-    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the original
-    /// receipted object is still at the target, or an unstarted preparation has no evidence of an identity overlap.</exception>
+    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, ordinary replay can
+    /// verify the original receipt, or an unstarted preparation has no evidence of an identity overlap.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
     /// <exception cref="IOException">The preparation belongs to another batch entry or the namespace could not be verified during inspection.</exception>
     /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
@@ -21,9 +21,9 @@ public sealed partial class CloudFileSystem
     /// <exception cref="OperationCanceledException">Cancellation was observed before the transaction completed.</exception>
     /// <remarks>
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
-    /// resolution, and disposal drains admitted work. Use this when the native result is unknown, a receipted object
-    /// is gone from the prepared target, or a placeholder sharing the item or remote ID was verified at an unstarted
-    /// target. Use ordinary replay when the original receipted object remains at that path. The conflict, retained
+    /// resolution, and disposal drains admitted work. Use this when the native result is unknown, a receipted creation
+    /// fails replay validation, or a placeholder sharing the item or remote ID was verified at an unstarted target.
+    /// Use ordinary replay while the receipt and its local state still satisfy replay validation. The conflict, retained
     /// evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
@@ -81,11 +81,11 @@ public sealed partial class CloudFileSystem
             {
                 throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
             }
-            if (intent.CreatedObject is { } receipt)
+            if (intent.CreatedObject is not null)
             {
-                if (IsOriginalRemoteCreationAtTarget(intent, receipt))
+                if (await CanReplayReceiptedRemoteCreationAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false))
                 {
-                    throw new InvalidOperationException("The original receipted object is still at the target. Replay the original batch.");
+                    throw new InvalidOperationException("The original creation receipt still satisfies replay validation. Replay the original batch.");
                 }
             }
             else if (!await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))

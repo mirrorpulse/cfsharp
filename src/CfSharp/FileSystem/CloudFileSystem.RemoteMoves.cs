@@ -439,6 +439,11 @@ public sealed partial class CloudFileSystem
     }
 
     private RemoteNamespaceObject ObserveRemoteNamespaceObject(SafeFileHandle handle, bool directory, bool requireInSync, bool preserveContent = true)
+        => TryObserveRemoteNamespaceObject(handle, directory, requireInSync, preserveContent, out string? mismatch)
+            ?? throw new IOException(mismatch);
+
+    private RemoteNamespaceObject? TryObserveRemoteNamespaceObject(SafeFileHandle handle, bool directory, bool requireInSync,
+        bool preserveContent, out string? mismatch)
     {
         NativeFileMetadata metadata = WindowsFileMetadata.Read(handle.DangerousGetHandle());
         bool placeholder = metadata.PlaceholderState != CfPlaceholderState.Invalid &&
@@ -447,26 +452,29 @@ public sealed partial class CloudFileSystem
             (metadata.ReparseTag != 0 && !placeholder) || (requireInSync && !metadata.InSync) ||
             (!directory && preserveContent && metadata.ModifiedDataSize != 0))
         {
-            throw new IOException("Remote namespace recovery requires the unchanged original object and safe ancestry.");
+            mismatch = "Remote namespace recovery requires the unchanged original object and safe ancestry.";
+            return null;
         }
 
         string path = WindowsFileMetadata.ReadFinalPath(handle.DangerousGetHandle());
         if (!string.Equals(path, SyncRootPath, StringComparison.OrdinalIgnoreCase) && !IsStrictDescendant(path, SyncRootPath))
         {
-            throw new IOException("The observed remote move object is outside its original root.");
+            mismatch = "The observed remote move object is outside its original root.";
+            return null;
         }
 
+        mismatch = null;
         WindowsFileMetadata.FileBasicInfo basic = WindowsFileMetadata.ReadBasic(handle.DangerousGetHandle());
         return new(string.Equals(path, SyncRootPath, StringComparison.OrdinalIgnoreCase) ? string.Empty : Path.GetRelativePath(SyncRootPath, path),
             CloudLocalFileBindingPlatform.Read(handle.DangerousGetHandle(), SyncRootPath), metadata.PlaceholderIdentity,
             basic.CreationTime, basic.LastWriteTime, metadata.Length);
     }
 
-    private static SafeFileHandle? TryOpenRemoteNamespaceObject(string path)
+    private static SafeFileHandle? TryOpenRemoteNamespaceObject(string path, bool guardNamespace = false)
     {
         try
         {
-            return WindowsFileMetadata.Open(path);
+            return guardNamespace ? WindowsFileMetadata.OpenNamespaceGuard(path) : WindowsFileMetadata.Open(path);
         }
         catch (Win32Exception exception) when (exception.NativeErrorCode is 2 or 3)
         {

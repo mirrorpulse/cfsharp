@@ -620,10 +620,11 @@ even if its identity matches, instead of adopting a possibly substituted object 
 The application can call `ReconcileRemoteCreationAsync(batch, entryIndex)` to close that entry as a
 durable `RemoteCreationReconciliationRequired` conflict. The call is also applicable when the
 attempt marker may have committed just before process exit and the native outcome is unknown.
-If the native receipt is durable but the original object is missing or has been replaced at
-the prepared target, use the same call to close the entry. It verifies the native binding,
-archives the original receipt, and retires its creation echo ticket if projection committed.
-Use ordinary replay while the original receipted object still occupies the prepared target.
+If the native receipt is durable, the same call can close the entry after confirming that
+the object, parent, or durable local state fails ordinary replay validation. This includes a
+last-write time change on the original object. Closure archives the original receipt and
+retires its creation echo ticket if projection committed. Use ordinary replay when those
+checks still pass. A native query failure leaves the preparation available for retry.
 For an unstarted preparation, the call requires retained identity protection or verification
 that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
 verified overlap before reporting the retryable error. That evidence still permits explicit
