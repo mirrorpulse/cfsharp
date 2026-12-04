@@ -369,7 +369,8 @@ public sealed partial class CloudLocalChangeFeed
                 LocalCloudItemInspection current = inspection?.Invoke(currentHandle, path.FullPath, kind, root)
                     ?? CloudItemInspector.Inspect(currentHandle, path.FullPath, kind, root);
                 if (current.LocalBinding != expected.LocalBinding || current.LocalFileId != expected.LocalFileId ||
-                    !current.PlaceholderIdentity.AsSpan().SequenceEqual(expected.PlaceholderIdentity))
+                    !current.PlaceholderIdentity.AsSpan().SequenceEqual(expected.PlaceholderIdentity) ||
+                    (allowRename && !MatchesAttributePath(currentHandle, path)))
                 { throw new CloudNamespaceObservationUncertainException(kind == CloudItemKind.Directory); }
             }
             catch (Exception exception) when (exception is CloudPathReparsePointException or CloudFilesException or Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
