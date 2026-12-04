@@ -149,83 +149,94 @@ public sealed partial class CloudFileSystem
             // new birth. Once preparation exists, only its native receipt can establish ownership.
             return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.PathCollision));
         }
-        RemoteCreationIntent intent;
-        string name = RemoteCreationIntent.Name(original);
-        if (pending is null)
+        bool preparationMayBeDurable = pending is not null;
+        try
         {
-            await using ICloudStateTransaction preparation = await _stateStore!
-                .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-            await RequireAvailableRemoteCreationIdentityAsync(preparation, itemId, change.RemoteId,
-                currentPreparationName: null, cancellationToken).ConfigureAwait(false);
-            if (await RequiresRemoteCreationReconciliationAsync(preparation, itemId, change.RemoteId, cancellationToken).ConfigureAwait(false))
+            RemoteCreationIntent intent;
+            string name = RemoteCreationIntent.Name(original);
+            if (pending is null)
             {
-                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired)) with
+                await using ICloudStateTransaction preparation = await _stateStore!
+                    .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+                await RequireAvailableRemoteCreationIdentityAsync(preparation, itemId, change.RemoteId,
+                    currentPreparationName: null, cancellationToken).ConfigureAwait(false);
+                if (await RequiresRemoteCreationReconciliationAsync(preparation, itemId, change.RemoteId, cancellationToken).ConfigureAwait(false))
+                {
+                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired)) with
+                    {
+                        DeferConflictResolution = true,
+                    };
+                }
+                if (options.PreserveUnsynchronizedLocalContent &&
+                    await GetProtectedRemoteCreationConflictAsync(preparation, change, itemId, cancellationToken).ConfigureAwait(false) is { } protectionConflict)
+                {
+                    return RemoteEntryOutcome.ConflictResult(protectionConflict);
+                }
+                intent = new(change.RelativePath, change.ItemKind,
+                    new CloudPlaceholderIdentity(itemId, change.RemoteId, change.RemoteRevision),
+                    RemoteCreationIntent.GetFingerprint(original), Committed: false,
+                    await CloudDirectoryMoveEvidence.GetScopeAsync(preparation, true, cancellationToken).ConfigureAwait(false),
+                    SyncRootPath, parents.Parents, PreserveContent: options.PreserveUnsynchronizedLocalContent, Resolution: resolution,
+                    LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations(
+                        await ReadValidatedRemoteLocalOperationsAsync(preparation, itemId, int.MaxValue, cancellationToken).ConfigureAwait(false)),
+                    NativeCreateStarted: false,
+                    ResolutionConflictId: resolution is null ? null : resolutionConflictId ?? Guid.Empty,
+                    BatchOwner: request is null ? null : new(request.EntryIndex, request.Batch.Fingerprint.ToArray()));
+                await preparation.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
+                preparationMayBeDurable = true;
+                await preparation.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                intent = pending;
+            }
+            RequireRemoteCreationParents(intent, parents.Parents);
+            (SafeFileHandle? accepted, CloudRemoteConflict? conflict) = await AcceptRemoteCreationAsync(change, intent, name, fullPath,
+                cancellationToken).ConfigureAwait(false);
+            if (conflict is not null)
+            {
+                // Publish the conflict with preparation cleanup before an explicit resolution
+                // can start a new creation.
+                return RemoteEntryOutcome.ConflictResult(conflict) with
                 {
                     DeferConflictResolution = true,
                 };
             }
-            if (options.PreserveUnsynchronizedLocalContent &&
-                await GetProtectedRemoteCreationConflictAsync(preparation, change, itemId, cancellationToken).ConfigureAwait(false) is { } protectionConflict)
+            using SafeFileHandle nativeObject = accepted ?? throw new InvalidOperationException("Remote creation acceptance has no native object.");
+            // Acceptance is committed separately from projection. A failed projection cannot erase
+            // the file-ID proof, and a path-equal replacement can never inherit that proof on retry.
+            await using ICloudStateTransaction transaction = await _stateStore!
+                .BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
+            intent = (await ReadRemoteCreationIntentCoreAsync(transaction, original, CancellationToken.None).ConfigureAwait(false))!;
+            RequireRemoteCreationBatchOwner(intent, request?.Batch, request?.EntryIndex ?? -1);
+            if (await HasRemoteCreationCollisionAsync(transaction, change, intent, CancellationToken.None).ConfigureAwait(false))
             {
-                return RemoteEntryOutcome.ConflictResult(protectionConflict);
+                throw new IOException("The original creation projection is blocked by incompatible live ownership; retain its preparation.");
             }
-            intent = new(change.RelativePath, change.ItemKind,
-                new CloudPlaceholderIdentity(itemId, change.RemoteId, change.RemoteRevision),
-                RemoteCreationIntent.GetFingerprint(original), Committed: false,
-                await CloudDirectoryMoveEvidence.GetScopeAsync(preparation, true, cancellationToken).ConfigureAwait(false),
-                SyncRootPath, parents.Parents, PreserveContent: options.PreserveUnsynchronizedLocalContent, Resolution: resolution,
-                LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations(
-                    await ReadValidatedRemoteLocalOperationsAsync(preparation, itemId, int.MaxValue, cancellationToken).ConfigureAwait(false)),
-                NativeCreateStarted: false,
-                ResolutionConflictId: resolution is null ? null : resolutionConflictId ?? Guid.Empty,
-                BatchOwner: request is null ? null : new(request.EntryIndex, request.Batch.Fingerprint.ToArray()));
-            await preparation.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
-            await preparation.CommitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            intent = pending;
-        }
-        RequireRemoteCreationParents(intent, parents.Parents);
-        (SafeFileHandle? accepted, CloudRemoteConflict? conflict) = await AcceptRemoteCreationAsync(change, intent, name, fullPath,
-            cancellationToken).ConfigureAwait(false);
-        if (conflict is not null)
-        {
-            // Publish the conflict with preparation cleanup before an explicit resolution
-            // can start a new creation.
-            return RemoteEntryOutcome.ConflictResult(conflict) with
+            ValidateRemoteCreationObject(change, intent, nativeObject);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            await transaction.Items.UpsertAsync(new(intent.Identity.ItemId, change.RemoteId,
+                change.RelativePath, change.ItemKind, change.RemoteRevision, localFileId: null,
+                isTombstone: false, now), CancellationToken.None).ConfigureAwait(false);
+            await CloudDirectoryProvenance.RetainProjectionAsync(transaction, SyncRootPath,
+                change.RelativePath, change.ItemKind, CancellationToken.None).ConfigureAwait(false);
+            if (options.SuppressLocalEcho && !intent.Committed)
             {
-                DeferConflictResolution = true,
-            };
+                await transaction.EchoSuppressions.UpsertAsync(new(Guid.NewGuid(), intent.Identity.ItemId,
+                    CloudStateOperationKind.Create, change.RelativePath, RemoteCreationIntent.EchoPayload(intent.Identity),
+                    now + options.EchoSuppressionLifetime, remainingObservations: options.EchoSuppressionObservationCount), CancellationToken.None).ConfigureAwait(false);
+            }
+            await transaction.Checkpoints.UpsertAsync(new(name, (intent with { Committed = true }).Encode(), now), CancellationToken.None).ConfigureAwait(false);
+            ValidateRemoteCreationObject(change, intent, nativeObject);
+            await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            return RemoteEntryOutcome.AppliedResult;
         }
-        using SafeFileHandle nativeObject = accepted ?? throw new InvalidOperationException("Remote creation acceptance has no native object.");
-        // Acceptance is committed separately from projection. A failed projection cannot erase
-        // the file-ID proof, and a path-equal replacement can never inherit that proof on retry.
-        await using ICloudStateTransaction transaction = await _stateStore!
-            .BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
-        intent = (await ReadRemoteCreationIntentCoreAsync(transaction, original, CancellationToken.None).ConfigureAwait(false))!;
-        RequireRemoteCreationBatchOwner(intent, request?.Batch, request?.EntryIndex ?? -1);
-        if (await HasRemoteCreationCollisionAsync(transaction, change, intent, CancellationToken.None).ConfigureAwait(false))
+        catch (Exception) when (preparationMayBeDurable)
         {
-            throw new IOException("The original creation projection is blocked by incompatible live ownership; retain its preparation.");
+            // Preparation can survive a failed commit or a later error without any native notification.
+            Volatile.Read(ref _localChangeFeed)?.SignalAvailable();
+            throw;
         }
-        ValidateRemoteCreationObject(change, intent, nativeObject);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
-        await transaction.Items.UpsertAsync(new(intent.Identity.ItemId, change.RemoteId,
-            change.RelativePath, change.ItemKind, change.RemoteRevision, localFileId: null,
-            isTombstone: false, now), CancellationToken.None).ConfigureAwait(false);
-        await CloudDirectoryProvenance.RetainProjectionAsync(transaction, SyncRootPath,
-            change.RelativePath, change.ItemKind, CancellationToken.None).ConfigureAwait(false);
-        if (options.SuppressLocalEcho && !intent.Committed)
-        {
-            await transaction.EchoSuppressions.UpsertAsync(new(Guid.NewGuid(), intent.Identity.ItemId,
-                CloudStateOperationKind.Create, change.RelativePath, RemoteCreationIntent.EchoPayload(intent.Identity),
-                now + options.EchoSuppressionLifetime, remainingObservations: options.EchoSuppressionObservationCount), CancellationToken.None).ConfigureAwait(false);
-        }
-        await transaction.Checkpoints.UpsertAsync(new(name, (intent with { Committed = true }).Encode(), now), CancellationToken.None).ConfigureAwait(false);
-        ValidateRemoteCreationObject(change, intent, nativeObject);
-        await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-        return RemoteEntryOutcome.AppliedResult;
     }
 
     private async ValueTask<(SafeFileHandle? NativeObject, CloudRemoteConflict? Conflict)> AcceptRemoteCreationAsync(CloudRemoteChange change,

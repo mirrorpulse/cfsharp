@@ -372,11 +372,13 @@ public sealed partial class CloudContentConfirmationTests
         Assert.False(File.Exists(Path.Combine(fixture.Root, sameRemote.RelativePath)));
     }
 
-    [Fact]
-    public async Task FailedPreparationCommitBeforeNativeCreateRemainsReplayable()
+    [Theory]
+    [InlineData("remote-creation-prepare-after")]
+    [InlineData("remote-creation-attempt-after")]
+    public async Task FailedPreparationCommitBeforeNativeCreateWakesReaderAndRemainsReplayable(string boundary)
     {
         MetadataFaultFactory? factory = null;
-        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "remote-creation-attempt-after"));
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, boundary));
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
         CancellationToken token = deadline.Token;
         const string target = "remote-creation";
@@ -384,10 +386,28 @@ public sealed partial class CloudContentConfirmationTests
         CloudRemoteChange change = new("create", CloudRemoteChangeKind.FileUpsert, "attempt-not-issued", "revision-1",
             CloudItemKind.File, target, itemId, length: 0, metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
         CloudRemoteChangeBatch batch = new("attempt-not-issued", new byte[] { 7 }, [change], new byte[] { 8 });
-        factory!.Armed = true;
-        CloudRemoteApplyResult interrupted = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
-        Assert.True(interrupted.RequiresRetry);
-        Assert.False(File.Exists(Path.Combine(fixture.Root, target)));
+        await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource()))
+        {
+            await feed.StartAsync(token);
+            Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+            factory!.PauseNextTransactionRollback();
+            Task<CloudLocalChangeBatch> waiting = feed.ReadBatchAsync(token).AsTask();
+            try { await factory.TransactionPaused.Task.WaitAsync(token); }
+            finally { factory.ResumeTransaction.TrySetResult(); }
+            Assert.False(waiting.IsCompleted);
+
+            factory.Armed = true;
+            CloudRemoteApplyResult interrupted = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+            Assert.True(interrupted.RequiresRetry);
+            Assert.Contains(boundary, Assert.IsType<IOException>(Assert.Single(interrupted.Entries).Error).Message, StringComparison.Ordinal);
+            Assert.Equal(batch.InitialCursor.ToArray(), interrupted.SafeCursor.ToArray());
+            Assert.False(Path.Exists(Path.Combine(fixture.Root, target)));
+            Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+
+            CloudLocalChangeBatch notice = await waiting.WaitAsync(TimeSpan.FromSeconds(5), token);
+            Assert.True(notice.RequiresFullRescan);
+            Assert.Empty(notice.Changes);
+        }
         await using (ICloudStateTransaction transaction = await factory.Store!.BeginTransactionAsync(token))
         {
             CloudStateCheckpoint prepared = Assert.IsType<CloudStateCheckpoint>(
@@ -2394,7 +2414,8 @@ public sealed partial class CloudContentConfirmationTests
                             (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
                         "directory-move-outcome-before" =>
                             (await RemoteBatches.GetAsync(DirectoryMoveOutcomeBatchId, cancellationToken))?.AppliedEntryCount == 1,
-                        "remote-creation-prepared" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
+                        "remote-creation-prepared" or "remote-creation-prepare-after" =>
+                            (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteCreationIntent.Decode(checkpoint.Value) is { CreatedObject: null, NativeCreateStarted: not true }),
                         "remote-creation-attempt-after" => (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteCreationIntent.Decode(checkpoint.Value) is { CreatedObject: null, NativeCreateStarted: true }),
