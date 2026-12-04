@@ -617,9 +617,12 @@ even if its identity matches, instead of adopting a possibly substituted object 
 The application can call `ReconcileRemoteCreationAsync(batch, entryIndex)` to close that entry as a
 durable `RemoteCreationReconciliationRequired` conflict. The call is also applicable when the
 attempt marker may have committed just before process exit and the native outcome is unknown.
-For an unstarted preparation, the call requires a verified placeholder at the prepared target
-that shares its item ID or remote ID. This closes the collision without adopting the occupant.
-Use ordinary replay for an unstarted preparation with an empty target or an unrelated occupant.
+For an unstarted preparation, the call requires retained identity protection or verification
+that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
+verified overlap before reporting the retryable error. That evidence still permits explicit
+closure after the occupant moves, and replay retains the original safe cursor until closure.
+Explicit closure preserves the occupant and its identity. Use ordinary replay for an empty or
+unrelated target when the preparation has no recorded overlap.
 Explicit closure advances only the current entry and leaves native objects, official rows and the local journal
 intact. The preparation is archived outside the active recovery fence. The original item ID and
 remote ID remain protected from another native birth, including after conflict dismissal.

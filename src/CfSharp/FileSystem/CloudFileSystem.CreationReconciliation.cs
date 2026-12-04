@@ -12,7 +12,7 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentOutOfRangeException">The entry ordinal is outside the batch.</exception>
     /// <exception cref="ArgumentException">The entry is not an upsert or the batch differs from the durable request.</exception>
     /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the preparation
-    /// has a native receipt, or an unstarted preparation has no verifiable placeholder sharing its item or remote ID.</exception>
+    /// has a native receipt, or an unstarted preparation has no retained or current evidence of an identity overlap.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
     /// <exception cref="IOException">The namespace changed or could not be verified during inspection.</exception>
     /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
@@ -21,7 +21,7 @@ public sealed partial class CloudFileSystem
     /// <remarks>
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
     /// resolution, and disposal drains admitted work. Use this when the original native result cannot be established, or
-    /// when a placeholder sharing the item or remote ID occupies the target of an unstarted preparation. The conflict,
+    /// when a placeholder sharing the item or remote ID was verified at the target of an unstarted preparation. The conflict,
     /// retained evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
@@ -61,7 +61,7 @@ public sealed partial class CloudFileSystem
                 RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
                     ignoreMismatchedChange: true).ConfigureAwait(false);
                 if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null } &&
-                    await RequiresRemoteCreationResolutionArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false))
+                    await RequiresRemoteCreationArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false))
                 {
                     return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
                         .ConfigureAwait(false);
@@ -78,7 +78,7 @@ public sealed partial class CloudFileSystem
             {
                 throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
             }
-            if (intent.NativeCreateStarted == false && !HasRelatedRemoteCreationOccupant(intent))
+            if (!await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
             {
                 throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
             }
@@ -125,7 +125,7 @@ public sealed partial class CloudFileSystem
         if (intent?.Resolution is null || (intent.ResolutionConflictId is Guid owner && owner != conflictId))
         { return false; }
 
-        if (await RequiresRemoteCreationResolutionArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
+        if (await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
         {
             await ArchiveRemoteCreationReconciliationAsync(transaction, change, intent, DateTimeOffset.UtcNow, cancellationToken)
                 .ConfigureAwait(false);
@@ -137,7 +137,7 @@ public sealed partial class CloudFileSystem
         return true;
     }
 
-    private async ValueTask<bool> RequiresRemoteCreationResolutionArchiveAsync(ICloudStateTransaction transaction,
+    private async ValueTask<bool> RequiresRemoteCreationArchiveAsync(ICloudStateTransaction transaction,
         RemoteCreationIntent intent, CancellationToken cancellationToken) =>
         intent.NativeCreateStarted != false ||
         await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)

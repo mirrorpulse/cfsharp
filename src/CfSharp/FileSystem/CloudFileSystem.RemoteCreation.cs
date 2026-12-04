@@ -68,14 +68,23 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private async ValueTask<(RemoteCreationIntent? Pending, bool Reconciled)> ReadRemoteCreationReplayAsync(
+    private async ValueTask<(RemoteCreationIntent? Pending, bool Reconciled, bool IdentityProtected)> ReadRemoteCreationReplayAsync(
         CloudRemoteChange change, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         RemoteCreationIntent? pending = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
-        return (pending, pending is null && await transaction.Checkpoints.GetAsync(
-            RemoteCreationIntent.ReconciledName(change), cancellationToken).ConfigureAwait(false) is not null);
+        if (pending is null)
+        {
+            bool reconciled = await transaction.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledName(change), cancellationToken)
+                .ConfigureAwait(false) is not null;
+            return (null, reconciled, false);
+        }
+        bool identityProtected = pending is { NativeCreateStarted: false, CreatedObject: null } &&
+            pending.ResolutionConflictId.GetValueOrDefault() == Guid.Empty &&
+            await RequiresRemoteCreationReconciliationAsync(transaction, pending.Identity.ItemId, pending.Identity.RemoteId, cancellationToken)
+                .ConfigureAwait(false);
+        return (pending, false, identityProtected);
     }
 
     private async ValueTask<RemoteCreationIntent?> ReadRemoteCreationIntentCoreAsync(
@@ -361,7 +370,11 @@ public sealed partial class CloudFileSystem
         if (await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
             .ConfigureAwait(false))
         {
-            return CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired);
+            if (intent.ResolutionConflictId.GetValueOrDefault() != Guid.Empty)
+            {
+                return CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired);
+            }
+            throw RemoteCreationIdentityReconciliationRequired(intent);
         }
         CloudRemoteConflict? conflict = intent.PreserveContent
             ? await GetProtectedRemoteCreationConflictAsync(transaction, change, intent.Identity.ItemId, cancellationToken).ConfigureAwait(false)
@@ -375,16 +388,11 @@ public sealed partial class CloudFileSystem
             }
             if (occupantIdentity is not null && SharesRemoteCreationIdentity(occupantIdentity, intent.Identity))
             {
-                const string overlap = "A placeholder at the target shares the prepared identity without an original creation receipt.";
-                if (intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty)
-                {
-                    // Keep the verified overlap effective if the occupant moves before dismissal.
-                    await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, DateTimeOffset.UtcNow, cancellationToken)
-                        .ConfigureAwait(false);
-                    await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-                    throw new IOException($"{overlap} Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution.");
-                }
-                throw new IOException($"{overlap} Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.");
+                // Keep the verified overlap effective if the occupant moves before reconciliation.
+                await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, DateTimeOffset.UtcNow, CancellationToken.None)
+                    .ConfigureAwait(false);
+                await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+                throw RemoteCreationIdentityReconciliationRequired(intent);
             }
 
             if (intent.PreserveContent && await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction,
@@ -413,6 +421,14 @@ public sealed partial class CloudFileSystem
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return conflict;
+    }
+
+    private static IOException RemoteCreationIdentityReconciliationRequired(RemoteCreationIntent intent)
+    {
+        string recovery = intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty
+            ? $"Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution."
+            : $"Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.";
+        return new IOException("The prepared creation identity is protected pending reconciliation. " + recovery);
     }
 
     private static bool TryReadRemoteCreationOccupant(SafeFileHandle occupant, string fullPath, out CloudPlaceholderIdentity? identity)

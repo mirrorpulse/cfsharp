@@ -698,7 +698,7 @@ public sealed partial class CloudFileSystem
         if (change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert)
         {
             CloudRemoteChange original = creationResolution?.Original ?? change;
-            (RemoteCreationIntent? pending, bool reconciled) = await ReadRemoteCreationReplayAsync(original, cancellationToken)
+            (RemoteCreationIntent? pending, bool reconciled, bool identityProtected) = await ReadRemoteCreationReplayAsync(original, cancellationToken)
                 .ConfigureAwait(false);
             if (reconciled)
             {
@@ -717,6 +717,11 @@ public sealed partial class CloudFileSystem
                     (pending.Resolution == CloudRemoteConflictDecision.KeepBoth && pending.RelativePath != change.RelativePath)))
                 {
                     throw new InvalidDataException("The requested conflict decision differs from the original retained creation authorization.");
+                }
+                if (identityProtected)
+                {
+                    // Resolve the recorded identity overlap before path checks can retire the preparation.
+                    throw RemoteCreationIdentityReconciliationRequired(pending);
                 }
                 return await CreateRemotePlaceholderCoordinatedAsync(pending.EffectiveChange(original), pending.Identity.ItemId,
                     options, pending, original, pending.Resolution, pending.ResolutionConflictId, cancellationToken).ConfigureAwait(false);

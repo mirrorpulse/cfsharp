@@ -197,11 +197,14 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
-    [InlineData(false, true, true)]
-    [InlineData(true, true, true)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, true)]
-    public async Task ReconcileUnstartedCreationWithAnOverlappingPlaceholder(bool directory, bool sameItem, bool sameRemote)
+    [InlineData(false, true, true, "none")]
+    [InlineData(true, true, true, "none")]
+    [InlineData(false, true, false, "none")]
+    [InlineData(true, false, true, "none")]
+    [InlineData(false, true, false, "leaf")]
+    [InlineData(true, false, true, "leaf")]
+    [InlineData(true, true, true, "parent")]
+    public async Task ReconcileUnstartedCreationWithAnOverlappingPlaceholder(bool directory, bool sameItem, bool sameRemote, string movement)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
         CloudRemoteChangeBatch batch = root.SuccessorBatch;
@@ -235,12 +238,37 @@ public sealed partial class RemoteRecreationTests
             await seed.CommitAsync(token);
         }
 
-        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
-        await feed.StartAsync(token);
         CloudRemoteApplyResult failed = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
         Assert.True(failed.RequiresRetry);
         Assert.Equal(batch.InitialCursor.ToArray(), failed.SafeCursor.ToArray());
-        Assert.IsType<IOException>(Assert.Single(failed.Entries).Error);
+        Assert.Contains(nameof(CloudFileSystem.ReconcileRemoteCreationAsync), Assert.IsType<IOException>(Assert.Single(failed.Entries).Error).Message);
+
+        string occupantPath = root.Target;
+        string rootPath = root.FileSystem.SyncRootPath;
+        if (movement != "none")
+        {
+            if (movement == "parent")
+            {
+                Directory.Move(Path.Combine(rootPath, "Docs"), Path.Combine(rootPath, "relocated-parent"));
+                Directory.CreateDirectory(Path.Combine(rootPath, "Docs"));
+                occupantPath = Path.Combine("relocated-parent", Path.GetFileName(root.Target));
+            }
+            else
+            {
+                occupantPath = "relocated-occupant";
+                if (directory) { Directory.Move(Path.Combine(rootPath, root.Target), Path.Combine(rootPath, occupantPath)); }
+                else { File.Move(Path.Combine(rootPath, root.Target), Path.Combine(rootPath, occupantPath)); }
+            }
+            await root.RestartAsync();
+            CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+            Assert.False(Path.Exists(Path.Combine(rootPath, root.Target)));
+            Assert.True(replay.RequiresRetry);
+            Assert.Equal(batch.InitialCursor.ToArray(), replay.SafeCursor.ToArray());
+            Assert.Contains(nameof(CloudFileSystem.ReconcileRemoteCreationAsync), Assert.IsType<IOException>(Assert.Single(replay.Entries).Error).Message);
+        }
+
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await feed.StartAsync(token);
         await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
 
         CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
@@ -274,7 +302,8 @@ public sealed partial class RemoteRecreationTests
         CloudRemoteApplyEntryResult rejected = Assert.Single((await root.FileSystem.ApplyRemoteChangesAsync(other, cancellationToken: token)).Entries);
         Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, rejected.Conflict!.Reason);
         Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, "duplicate")));
-        CloudItemSnapshot after = await root.Item.InspectAsync(token);
+        CloudItem currentOccupant = directory ? root.FileSystem.GetDirectory(occupantPath) : root.FileSystem.GetFile(occupantPath);
+        CloudItemSnapshot after = await currentOccupant.InspectAsync(token);
         Assert.Equal(before.LocalBinding, after.LocalBinding);
         Assert.Equal(occupant.Encode(), after.PlaceholderIdentity.ToArray());
         Assert.Equal(0, root.Reads);
