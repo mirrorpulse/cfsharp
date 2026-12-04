@@ -2,7 +2,7 @@ namespace CfSharp;
 
 public sealed partial class CloudFileSystem
 {
-    /// <summary>Closes the next uncertain remote creation as a durable conflict without changing the namespace.</summary>
+    /// <summary>Closes an unresolved remote creation as a durable conflict without changing the namespace.</summary>
     /// <param name="batch">The unchanged original batch, including its cursor envelope and entry order.</param>
     /// <param name="entryIndex">The zero-based ordinal of the original file or directory upsert.</param>
     /// <param name="cancellationToken">Cancels admission or the transaction before it commits.</param>
@@ -11,16 +11,18 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentNullException">The batch is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The entry ordinal is outside the batch.</exception>
     /// <exception cref="ArgumentException">The entry is not an upsert or the batch differs from the durable request.</exception>
-    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, or the preparation
-    /// has a native receipt or records that native creation has not started. Use ordinary replay in those cases.</exception>
+    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the preparation
+    /// has a native receipt, or an unstarted preparation has no verifiable placeholder sharing its item or remote ID.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
+    /// <exception cref="IOException">The namespace changed or could not be verified during inspection.</exception>
+    /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
     /// <exception cref="ObjectDisposedException">The owner is stopping or disposed.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was observed before the transaction completed.</exception>
     /// <remarks>
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
-    /// resolution, and disposal drains admitted work. Use this when the original native result cannot be established
-    /// and the application wants to settle the batch without issuing another create. The conflict, retained evidence,
-    /// creation identity protection, full-rescan requirement and one entry of progress commit atomically.
+    /// resolution, and disposal drains admitted work. Use this when the original native result cannot be established, or
+    /// when a placeholder sharing the item or remote ID occupies the target of an unstarted preparation. The conflict,
+    /// retained evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
     /// Complete a new full-rescan boundary and acknowledge it before resuming local journal delivery.
@@ -59,7 +61,7 @@ public sealed partial class CloudFileSystem
                     ignoreMismatchedChange: true).ConfigureAwait(false);
                 if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null, NativeCreateStarted: not false })
                 {
-                    return await CloseUncertainRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
+                    return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null);
@@ -68,20 +70,24 @@ public sealed partial class CloudFileSystem
             { throw new InvalidOperationException("The creation is not the next entry in the original batch."); }
 
             RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
-            if (intent is null || intent.CreatedObject is not null || intent.NativeCreateStarted == false)
-            { throw new InvalidOperationException("The upsert has no uncertain creation without a native receipt. Use ordinary replay."); }
+            if (intent is null || intent.CreatedObject is not null)
+            { throw new InvalidOperationException("The upsert has no unresolved creation without a native receipt. Use ordinary replay."); }
             if (intent.ResolutionConflictId is Guid ownerId && ownerId != Guid.Empty)
             {
                 throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
             }
+            if (intent.NativeCreateStarted == false && !HasRelatedRemoteCreationOccupant(intent))
+            {
+                throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
+            }
 
-            return await CloseUncertainRemoteCreationAsync(transaction, batch, progress, entryIndex, intent, cancellationToken)
+            return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, intent, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally { _remoteApplyGate.Release(); }
     }
 
-    private async ValueTask<CloudRemoteApplyResult> CloseUncertainRemoteCreationAsync(ICloudStateTransaction transaction,
+    private async ValueTask<CloudRemoteApplyResult> CloseUnresolvedRemoteCreationAsync(ICloudStateTransaction transaction,
         CloudRemoteChangeBatch batch, CloudRemoteBatchState progress, int entryIndex, RemoteCreationIntent intent, CancellationToken cancellationToken)
     {
         CloudRemoteChange change = batch.Changes[entryIndex];

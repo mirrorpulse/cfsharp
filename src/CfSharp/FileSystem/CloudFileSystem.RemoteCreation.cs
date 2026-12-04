@@ -369,9 +369,16 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
         if (occupant is not null)
         {
-            if (!IsUnrelatedCreationOccupant(occupant, fullPath, intent.Identity))
+            if (!TryReadRemoteCreationOccupant(occupant, fullPath, out CloudPlaceholderIdentity? occupantIdentity))
             {
-                throw new IOException("A native occupant has no original creation receipt; explicit reconciliation is required.");
+                throw new IOException("The native occupant could not be verified; retain the creation preparation.");
+            }
+            if (occupantIdentity is not null && SharesRemoteCreationIdentity(occupantIdentity, intent.Identity))
+            {
+                string recovery = intent.ResolutionConflictId is Guid conflictId && conflictId != Guid.Empty
+                    ? $"Call {nameof(DismissRemoteConflictAsync)} for conflict '{conflictId}' to close the interrupted resolution."
+                    : $"Call {nameof(ReconcileRemoteCreationAsync)} to close the original batch entry.";
+                throw new IOException("A placeholder at the target shares the prepared identity without an original creation receipt. " + recovery);
             }
 
             if (intent.PreserveContent && await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction,
@@ -402,8 +409,9 @@ public sealed partial class CloudFileSystem
         return conflict;
     }
 
-    private static bool IsUnrelatedCreationOccupant(SafeFileHandle occupant, string fullPath, CloudPlaceholderIdentity expected)
+    private static bool TryReadRemoteCreationOccupant(SafeFileHandle occupant, string fullPath, out CloudPlaceholderIdentity? identity)
     {
+        identity = null;
         nint handle = occupant.DangerousGetHandle();
         NativeFileMetadata metadata = WindowsFileMetadata.Read(handle);
         if (metadata.DeletePending ||
@@ -414,12 +422,23 @@ public sealed partial class CloudFileSystem
 
         if (metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None) { return true; }
 
-        // A placeholder must identify a different object by both official lookup keys.
-        // A different revision alone cannot make an occupant unrelated to the intended birth.
         return metadata.PlaceholderState != CfPlaceholderState.Invalid &&
             metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder) &&
-            CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out CloudPlaceholderIdentity? actual) &&
-            actual.ItemId != expected.ItemId && actual.RemoteId != expected.RemoteId;
+            CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out identity);
+    }
+
+    // Either official lookup key can alias the intended birth, regardless of revision.
+    private static bool SharesRemoteCreationIdentity(CloudPlaceholderIdentity actual, CloudPlaceholderIdentity expected) =>
+        actual.ItemId == expected.ItemId || actual.RemoteId == expected.RemoteId;
+
+    private bool HasRelatedRemoteCreationOccupant(RemoteCreationIntent intent)
+    {
+        string path = ToFullPath(intent.RelativePath);
+        using CloudPathHandleLease parents = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
+        using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
+        return occupant is not null &&
+            TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity) &&
+            identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity);
     }
 
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
