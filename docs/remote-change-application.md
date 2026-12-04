@@ -208,10 +208,11 @@ all repositories, preserve opaque checkpoints and their ordinal prefix listing, 
 runtimes themselves. Stores lacking those contracts cannot support this protocol. Only metadata
 queries and synchronous rename occur inside the native/projection transaction.
 
-This recovery protocol covers **files** submitted through `ApplyRemoteChangesAsync`. Directory
-movement keeps its existing subtree/proof APIs; this fix does not claim automatic recovery of a
-directory's missing remote-batch outcome. It does not add a public preparation token or infer an
-outcome from matching present-day paths/revisions. Direct lower-level file moves and explicit
+Remote file and directory moves submitted through `ApplyRemoteChangesAsync` can replay an
+interrupted batch using their durable preparation. For directory moves, replay uses the
+original subtree proof and available parent evidence. Call `ReconcileRemoteDirectoryMoveAsync`
+to close a prepared directory move as a conflict when ordinary replay cannot safely finish it.
+Recovery relies on retained batch and native evidence. Direct lower-level file moves and
 standalone conflict resolutions keep their existing contracts.
 
 Preview.5 file gaps without original preparations remain conservative conflicts. Existing durable
