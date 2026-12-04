@@ -11,18 +11,20 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentNullException">The batch is null.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The entry ordinal is outside the batch.</exception>
     /// <exception cref="ArgumentException">The entry is not an upsert or the batch differs from the durable request.</exception>
-    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the preparation
-    /// has a native receipt, or an unstarted preparation has no retained or current evidence of an identity overlap.</exception>
+    /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the original
+    /// receipted object is still at the target, or an unstarted preparation has no evidence of an identity overlap.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
     /// <exception cref="IOException">The preparation belongs to another batch entry or the namespace could not be verified during inspection.</exception>
     /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
+    /// <exception cref="NotSupportedException">The filesystem could not provide a complete native binding for the target.</exception>
     /// <exception cref="ObjectDisposedException">The owner is stopping or disposed.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was observed before the transaction completed.</exception>
     /// <remarks>
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
-    /// resolution, and disposal drains admitted work. Use this when the original native result cannot be established, or
-    /// when a placeholder sharing the item or remote ID was verified at the target of an unstarted preparation. The conflict,
-    /// retained evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
+    /// resolution, and disposal drains admitted work. Use this when the native result is unknown, a receipted object
+    /// is gone from the prepared target, or a placeholder sharing the item or remote ID was verified at an unstarted
+    /// target. Use ordinary replay when the original receipted object remains at that path. The conflict, retained
+    /// evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
     /// Complete a new full-rescan boundary and acknowledge it before resuming local journal delivery.
@@ -73,13 +75,20 @@ public sealed partial class CloudFileSystem
 
             RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
             RequireRemoteCreationBatchOwner(intent, batch, entryIndex);
-            if (intent is null || intent.CreatedObject is not null)
-            { throw new InvalidOperationException("The upsert has no unresolved creation without a native receipt. Use ordinary replay."); }
+            if (intent is null)
+            { throw new InvalidOperationException("The upsert has no pending creation. Use ordinary replay."); }
             if (intent.ResolutionConflictId is Guid ownerId && ownerId != Guid.Empty)
             {
                 throw new InvalidOperationException("Dismiss the interrupted standalone creation using its original conflict ID.");
             }
-            if (!await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
+            if (intent.CreatedObject is { } receipt)
+            {
+                if (IsOriginalRemoteCreationAtTarget(intent, receipt))
+                {
+                    throw new InvalidOperationException("The original receipted object is still at the target. Replay the original batch.");
+                }
+            }
+            else if (!await RequiresRemoteCreationArchiveAsync(transaction, intent, cancellationToken).ConfigureAwait(false))
             {
                 throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
             }
@@ -162,6 +171,22 @@ public sealed partial class CloudFileSystem
         await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledName(change), intent.Encode(), now),
             cancellationToken).ConfigureAwait(false);
         await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, cancellationToken).ConfigureAwait(false);
+        if (intent.Committed)
+        {
+            // A copied placeholder identity can match the original creation ticket on a replacement object.
+            byte[] payload = RemoteCreationIntent.EchoPayload(intent.Identity);
+            IReadOnlyList<CloudEchoSuppressionState> tickets = await transaction.EchoSuppressions.ListActiveAsync(now, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (CloudEchoSuppressionState ticket in tickets)
+            {
+                if (ticket.Kind == CloudStateOperationKind.Create && ticket.ItemId == intent.Identity.ItemId &&
+                    CloudDirectoryStateProjection.SamePath(ticket.RelativePath, intent.RelativePath) &&
+                    ticket.Payload.Span.SequenceEqual(payload))
+                {
+                    await transaction.EchoSuppressions.RemoveAsync(ticket.SuppressionId, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
         await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
         await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
         _metadataEchoAuthority.TrackReconciliationChange();

@@ -475,6 +475,17 @@ public sealed partial class CloudFileSystem
             identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity) ? identity : null;
     }
 
+    private bool IsOriginalRemoteCreationAtTarget(RemoteCreationIntent intent, RemoteNamespaceObject receipt)
+    {
+        string path = ToFullPath(intent.RelativePath);
+        using CloudPathHandleLease parents = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
+        using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
+        // Read the physical binding, including for an ordinary replacement. A cloud identity
+        // can be copied, and access failures cannot establish that the original object is gone.
+        return occupant is not null &&
+            CloudLocalFileBindingPlatform.Read(occupant.DangerousGetHandle(), SyncRootPath) == receipt.Binding;
+    }
+
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,
         CloudRemoteChange change, Guid itemId, CancellationToken cancellationToken)
     {
