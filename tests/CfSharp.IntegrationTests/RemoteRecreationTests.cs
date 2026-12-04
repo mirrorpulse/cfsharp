@@ -240,6 +240,11 @@ public sealed partial class RemoteRecreationTests(ITestOutputHelper output)
             public ICloudEchoSuppressionRepository EchoSuppressions => transaction.EchoSuppressions;
             public async ValueTask CommitAsync(CancellationToken cancellationToken = default)
             {
+                if (owner.Boundary is null && owner.AfterProjection is null)
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    return;
+                }
                 RemoteCreationIntent? intent = (await Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken))
                     .Select(row => RemoteCreationIntent.Decode(row.Value)).SingleOrDefault();
                 CloudRemoteBatchState? batch = await RemoteBatches.GetAsync("successor", cancellationToken);

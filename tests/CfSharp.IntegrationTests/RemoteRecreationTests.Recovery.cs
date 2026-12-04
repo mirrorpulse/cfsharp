@@ -390,6 +390,131 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
+    [InlineData(false, true, "native-before")]
+    [InlineData(true, false, "native-before")]
+    [InlineData(false, false, "legacy")]
+    [InlineData(true, true, "native-after")]
+    [InlineData(false, false, "prepare-after")]
+    public async Task PendingCreationReservesItsIdentityAcrossChangeIds(bool directory, bool shareItemId, string boundary)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
+        CloudRemoteChangeBatch original = root.SuccessorBatch;
+        CloudRemoteChange change = Assert.Single(original.Changes);
+        string name = RemoteCreationIntent.Name(change);
+        root.Factory.Boundary = boundary == "legacy" ? "native-before" : boundary;
+        Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(original)).RequiresRetry);
+        CloudItemSnapshot originalObject = await root.Item.InspectAsync();
+        Assert.Equal(boundary != "prepare-after", originalObject.Exists);
+        byte[] preparation;
+        await using (ICloudStateTransaction capture = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            CloudStateCheckpoint record = Assert.IsType<CloudStateCheckpoint>(await capture.Checkpoints.GetAsync(name));
+            RemoteCreationIntent intent = RemoteCreationIntent.Decode(record.Value);
+            Assert.Equal(boundary == "native-after", intent.CreatedObject is not null);
+            if (boundary == "legacy")
+            {
+                intent = intent with { NativeCreateStarted = null, BatchOwner = null };
+                await capture.Checkpoints.UpsertAsync(new(name, intent.Encode(), record.UpdatedAt));
+                await capture.CommitAsync();
+            }
+            preparation = intent.Encode();
+        }
+        await root.RestartAsync();
+
+        const string otherPath = "other-creation";
+        CloudRemoteChangeBatch other = root.Birth("other-change", shareItemId ? root.SuccessorId : Guid.NewGuid(),
+            shareItemId ? "different-remote" : change.RemoteId, "v4", 7, 2, 4, otherPath);
+        string otherFullPath = Path.Combine(root.FileSystem.SyncRootPath, otherPath);
+        CloudRemoteApplyResult deferred = await root.FileSystem.ApplyRemoteChangesAsync(other,
+            new CloudRemoteApplyOptions { PreserveUnsynchronizedLocalContent = false });
+        Assert.True(deferred.RequiresRetry);
+        Assert.Equal(other.InitialCursor.ToArray(), deferred.SafeCursor.ToArray());
+        Assert.Equal(0, deferred.AppliedEntryCount);
+        Assert.Empty(deferred.ConflictIds);
+        Assert.IsType<IOException>(Assert.Single(deferred.Entries).Error);
+        Assert.False(Path.Exists(otherFullPath));
+        await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            CloudStateCheckpoint stillPending = Assert.Single(await verify.Checkpoints.ListAsync(RemoteCreationIntent.Prefix));
+            Assert.Equal(name, stillPending.Name);
+            Assert.Equal(preparation, stillPending.Value.ToArray());
+            Assert.Equal(0, (await verify.RemoteBatches.GetAsync(original.BatchId))!.AppliedEntryCount);
+        }
+
+        if (boundary is "native-before" or "legacy")
+        {
+            CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(original, 0);
+            Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(closed.Entries).Conflict!.Reason);
+            Assert.Equal(original.FinalCursor.ToArray(), closed.SafeCursor.ToArray());
+        }
+        else
+        {
+            AssertApplied(await root.FileSystem.ApplyRemoteChangesAsync(original), original);
+        }
+        CloudRemoteApplyResult next = await root.FileSystem.ApplyRemoteChangesAsync(other);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, Assert.Single(next.Entries).Status);
+        Assert.Equal(other.FinalCursor.ToArray(), next.SafeCursor.ToArray());
+        Assert.False(Path.Exists(otherFullPath));
+        CloudItemSnapshot after = await root.Item.InspectAsync();
+        Assert.True(after.Exists);
+        if (originalObject.Exists)
+        {
+            Assert.Equal(originalObject.LocalBinding, after.LocalBinding);
+            Assert.Equal(originalObject.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
+        }
+        Assert.Equal(0, root.Reads);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReplayedPreparationRechecksOtherCreationsBeforeCallingWindows(bool shareItemId)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory: false);
+        CloudRemoteChangeBatch original = root.SuccessorBatch;
+        root.Factory.Boundary = "native-before";
+        Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(original)).RequiresRetry);
+        string otherPath = Path.Combine("Docs", "other-creation");
+        CloudRemoteChangeBatch other = root.Birth("other-change", shareItemId ? root.SuccessorId : Guid.NewGuid(),
+            shareItemId ? "different-remote" : original.Changes[0].RemoteId, "v4", 7, 2, 4, otherPath);
+        CloudRemoteChange change = Assert.Single(other.Changes);
+        byte[] pendingOther;
+        await using (ICloudStateTransaction seed = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            RemoteCreationIntent active = RemoteCreationIntent.Decode(
+                Assert.Single(await seed.Checkpoints.ListAsync(RemoteCreationIntent.Prefix)).Value);
+            RemoteCreationIntent unstarted = active with
+            {
+                RelativePath = otherPath,
+                Identity = new(change.ItemId!.Value, change.RemoteId, change.RemoteRevision),
+                Fingerprint = RemoteCreationIntent.GetFingerprint(change),
+                NativeCreateStarted = false,
+                BatchOwner = new(0, other.Fingerprint.ToArray()),
+            };
+            pendingOther = unstarted.Encode();
+            await seed.Checkpoints.UpsertAsync(new(RemoteCreationIntent.Name(change), pendingOther, DateTimeOffset.UtcNow));
+            await seed.CommitAsync();
+        }
+        await root.RestartAsync();
+
+        CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(other);
+        Assert.True(replay.RequiresRetry);
+        Assert.Equal(other.InitialCursor.ToArray(), replay.SafeCursor.ToArray());
+        Assert.IsType<IOException>(Assert.Single(replay.Entries).Error);
+        Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, otherPath)));
+        await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            CloudStateCheckpoint pending = Assert.IsType<CloudStateCheckpoint>(
+                await verify.Checkpoints.GetAsync(RemoteCreationIntent.Name(change)));
+            Assert.Equal(pendingOther, pending.Value.ToArray());
+        }
+        Assert.Single((await root.FileSystem.ReconcileRemoteCreationAsync(original, 0)).ConflictIds);
+        Assert.Single((await root.FileSystem.ReconcileRemoteCreationAsync(other, 0)).ConflictIds);
+        await using ICloudStateTransaction complete = await root.Factory.Store!.BeginTransactionAsync();
+        Assert.Empty(await complete.Checkpoints.ListAsync(RemoteCreationIntent.Prefix));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LostNativeReceiptDoesNotAdoptAnUnprovenMatchingPlaceholder(bool directory)

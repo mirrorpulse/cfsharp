@@ -155,6 +155,8 @@ public sealed partial class CloudFileSystem
         {
             await using ICloudStateTransaction preparation = await _stateStore!
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await RequireAvailableRemoteCreationIdentityAsync(preparation, itemId, change.RemoteId,
+                currentPreparationName: null, cancellationToken).ConfigureAwait(false);
             if (await RequiresRemoteCreationReconciliationAsync(preparation, itemId, change.RemoteId, cancellationToken).ConfigureAwait(false))
             {
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(change, null, CloudRemoteConflictReason.RemoteCreationReconciliationRequired)) with
@@ -378,6 +380,8 @@ public sealed partial class CloudFileSystem
         RemoteCreationIntent intent, string name, string fullPath, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await RequireAvailableRemoteCreationIdentityAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId,
+            name, cancellationToken).ConfigureAwait(false);
         if (await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
             .ConfigureAwait(false))
         {
@@ -433,6 +437,26 @@ public sealed partial class CloudFileSystem
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return conflict;
+    }
+
+    private static async ValueTask RequireAvailableRemoteCreationIdentityAsync(ICloudStateTransaction transaction,
+        Guid itemId, string remoteId, string? currentPreparationName, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<CloudStateCheckpoint> preparations = await transaction.Checkpoints.ListAsync(RemoteCreationIntent.Prefix,
+            cancellationToken).ConfigureAwait(false);
+        foreach (CloudStateCheckpoint preparation in preparations)
+        {
+            if (preparation.Name == currentPreparationName) { continue; }
+            RemoteCreationIntent pending = RemoteCreationIntent.Decode(preparation.Value);
+            // Stores from older releases can contain overlapping preparations that never started.
+            // A new preparation needs exclusive ownership. An existing one can proceed if its
+            // competitors are all proven unstarted, with the attempt marker committed under this check.
+            if ((currentPreparationName is null || pending.NativeCreateStarted != false) &&
+                (pending.Identity.ItemId == itemId || pending.Identity.RemoteId == remoteId))
+            {
+                throw new IOException("Another pending remote creation owns this item or remote ID. Replay or reconcile that creation before retrying.");
+            }
+        }
     }
 
     private static IOException RemoteCreationIdentityReconciliationRequired(RemoteCreationIntent intent)

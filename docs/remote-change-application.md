@@ -557,6 +557,10 @@ requested identity, root/store scope, parent object bindings and preservation po
 New batch intents also retain the immutable batch fingerprint and entry ordinal. Replay and
 explicit reconciliation require that original entry, including for inline conflict resolutions.
 Older preparations remain readable with their original single-change evidence.
+Pending preparations reserve their item ID and remote ID across changes and batches. A new
+birth sharing either key remains retryable at its previous cursor until the original
+preparation is settled. The check also runs before Windows creation for an existing intent.
+After explicit reconciliation, the archived identity protection still prevents duplicate births.
 The first protected native creation checks the target again for local observations that committed
 after preparation. A pending observation at an empty target records a `Metadata` conflict.
 Before the first protected attempt, a `Created` notification at the prepared path retains an
