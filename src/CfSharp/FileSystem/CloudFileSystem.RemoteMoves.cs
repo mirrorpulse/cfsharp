@@ -99,7 +99,8 @@ public sealed partial class CloudFileSystem
 
     private async ValueTask<RemoteMoveIntent?> PrepareRemoteFileMoveAsync(CloudRemoteChange change,
         CloudItemState original, CloudRemoteApplyOptions effectiveOptions, RemoteChangeRequest request,
-        CancellationToken cancellationToken, string? checkpointName = null, RemoteMoveIntent? conflictEvidence = null)
+        CancellationToken cancellationToken, string? checkpointName = null, RemoteMoveIntent? conflictEvidence = null,
+        CloudItemSnapshot? authorizedSource = null)
     {
         string source = ToFullPath(change.PreviousRelativePath!);
         string target = ToFullPath(change.RelativePath);
@@ -108,6 +109,11 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
         RemoteNamespaceObject observed = ObserveRemoteNamespaceObject(guard, directory: false, effectiveOptions.PreserveUnsynchronizedLocalContent,
             preserveContent: effectiveOptions.PreserveUnsynchronizedLocalContent);
+        if (authorizedSource is not null && (observed.Binding != authorizedSource.LocalBinding ||
+            !observed.Identity.AsSpan().SequenceEqual(authorizedSource.PlaceholderIdentity.Span)))
+        {
+            return null;
+        }
         CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(observed.Identity);
         if (original.IsTombstone || original.Kind != CloudItemKind.File || original.RemoteId != change.RemoteId ||
             (change.ItemId.HasValue && change.ItemId != original.ItemId) || identity.ItemId != original.ItemId ||

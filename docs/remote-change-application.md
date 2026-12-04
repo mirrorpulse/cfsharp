@@ -149,8 +149,9 @@ or directory move is blocked by a local observation. Explicit `KeepRemote` authe
 binding before it can move the source. For a file, an authorized resolution retains its own
 preparation so an interruption can be retried with the same conflict ID. Explicit dismissal of
 an interrupted file resolution leaves both endpoints protected until full reconciliation.
-If a `Metadata` move conflict has no original evidence, `KeepRemote` leaves
-it unresolved. Reconcile the current namespace before dismissing such a conflict.
+When a move conflict has no original native evidence, resolving it by conflict ID leaves it
+unresolved. An inline `KeepRemote` for a stale revision can proceed if CfSharp verifies the
+source before the callback and matches the same binding and identity during preparation.
 
 Mismatched policy, store/root, or corrupted preparation is rejected with `InvalidDataException`
 before normalizing progress. A changed batch fingerprint is rejected with `ArgumentException`.
@@ -508,9 +509,10 @@ records a `Metadata` conflict.
 If a local rename already assigned the exact destination to another live item, replay verifies
 that the original directory is still at its source and records a `PathCollision` conflict. Both
 objects and the local `Move` entry remain available, and the remote batch advances past the conflict.
-If a pending observation blocks a file or directory move before preparation, the `Metadata`
-conflict has no original native binding. Both an inline `KeepRemote` and resolution by conflict
-ID leave it unresolved. Reconcile the observed paths before issuing a fresh move.
+If pending observations, local journal entries, or an out-of-sync placeholder block a move
+before preparation, the conflict has no original native binding. Both an inline `KeepRemote`
+and resolution by conflict ID leave it unresolved. Reconcile the observed paths before issuing
+a fresh move.
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.

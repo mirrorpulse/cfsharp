@@ -1204,6 +1204,101 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Theory]
+    [InlineData(false, true, "journal")]
+    [InlineData(true, true, "journal")]
+    [InlineData(false, false, "journal")]
+    [InlineData(true, false, "journal")]
+    [InlineData(false, true, "not-in-sync")]
+    [InlineData(true, true, "not-in-sync")]
+    [InlineData(false, false, "not-in-sync")]
+    [InlineData(true, false, "not-in-sync")]
+    [InlineData(false, true, "stale")]
+    [InlineData(true, true, "stale")]
+    public async Task KeepRemoteBeforeMovePreparationCannotRenameReplacementSource(bool directory, bool inline, string cause)
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string source = "original";
+        const string target = "remote-target";
+        const string relocated = "relocated-original";
+        CloudItemKind kind = directory ? CloudItemKind.Directory : CloudItemKind.File;
+        CloudItem At(string path) => directory ? fixture.System.GetDirectory(path) : fixture.System.GetFile(path);
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "preparation-conflict-move", "revision-1");
+        CloudPlaceholderSpec spec = directory
+            ? CloudDirectoryPlaceholderSpec.CreateBuilder(source, identity).WithInSyncState(true).Build()
+            : CloudFilePlaceholderSpec.CreateBuilder(source, identity, 0).WithInSyncState(true).Build();
+        (await fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudLocalFileBinding originalBinding = Assert.IsType<CloudLocalFileBinding>((await At(source).InspectAsync(token)).LocalBinding);
+
+        Guid operationId = Guid.NewGuid();
+        if (cause == "journal")
+        {
+            await using ICloudStateTransaction write = await factory!.Store!.BeginTransactionAsync(token);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            await write.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.MetadataUpdate, identity.ItemId,
+                new LocalChangePayload(source, null, directory, now).Encode(), now), token);
+            await write.CommitAsync(token);
+        }
+        if (cause == "not-in-sync")
+        {
+            await At(source).SetInSyncAsync(false, cancellationToken: token);
+            Assert.Equal(CloudSynchronizationState.NotInSync, (await At(source).InspectAsync(token)).SynchronizationState);
+        }
+
+        void ReplaceSource()
+        {
+            if (directory) { Directory.Move(At(source).FullPath, At(relocated).FullPath); }
+            else { File.Move(At(source).FullPath, At(relocated).FullPath); }
+            CloudPlaceholderNativeBatchResult replacement = CloudPlaceholderPlatform.CreatePlaceholders(fixture.Root, [spec], true);
+            Assert.Equal(0, replacement.HResult);
+            Assert.Equal(0, Assert.Single(replacement.Entries).HResult);
+        }
+
+        CloudRemoteConflictReason initialReason = cause == "stale" ? CloudRemoteConflictReason.StaleRemoteRevision : CloudRemoteConflictReason.Move;
+        bool resolverCalled = false;
+        CloudRemoteApplyOptions options = CloudRemoteApplyOptions.Default with
+        {
+            ConflictResolver = inline ? new KeepRemoteMoveResolver(conflict =>
+            {
+                Assert.Equal(initialReason, conflict.Reason);
+                ReplaceSource();
+                resolverCalled = true;
+            }) : null,
+        };
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2", kind, target, identity.ItemId,
+            previousRemoteRevision: cause == "stale" ? "older" : identity.RemoteRevision, previousRelativePath: source);
+        CloudRemoteChangeBatch batch = new("preparation-conflict-move", new byte[] { 7 }, [change], new byte[] { 8 });
+        CloudRemoteApplyResult applied = await fixture.System.ApplyRemoteChangesAsync(batch, options, token);
+        Assert.Equal(inline, resolverCalled);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, Assert.Single(applied.Entries).Status);
+        Assert.False(applied.RequiresRetry);
+        Assert.Equal(batch.FinalCursor.ToArray(), applied.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(applied.ConflictIds);
+        if (!inline) { ReplaceSource(); }
+
+        CloudItemSnapshot replacementSource = await At(source).InspectAsync(token);
+        CloudLocalFileBinding replacementBinding = Assert.IsType<CloudLocalFileBinding>(replacementSource.LocalBinding);
+        Assert.NotEqual(originalBinding, replacementBinding);
+        Assert.Equal(identity.Encode(), replacementSource.PlaceholderIdentity.ToArray());
+        Assert.False(Path.Exists(At(target).FullPath));
+
+        await fixture.RestartAsync();
+        CloudRemoteApplyEntryResult resolved = await fixture.System.ResolveRemoteConflictAsync(conflictId,
+            new(CloudRemoteConflictDecision.KeepRemote), token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, resolved.Status);
+        Assert.False(Path.Exists(At(target).FullPath));
+        Assert.Equal(replacementBinding, (await At(source).InspectAsync(token)).LocalBinding);
+        Assert.Equal(originalBinding, (await At(relocated).InspectAsync(token)).LocalBinding);
+        await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
+        Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+        Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, token));
+        Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, token));
+        if (cause == "journal") { Assert.NotNull(await read.Operations.GetAsync(operationId, token)); }
+    }
+
+    [Theory]
     [InlineData(true, false, false)]
     [InlineData(false, false, false)]
     [InlineData(true, true, false)]

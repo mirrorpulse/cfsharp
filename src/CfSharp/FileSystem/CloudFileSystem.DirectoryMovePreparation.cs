@@ -107,6 +107,10 @@ public sealed partial class CloudFileSystem
         if (remoteMove?.Source is { } expected && (captured.Binding != expected.LocalBinding ||
             !captured.Identity.AsSpan().SequenceEqual(expected.PlaceholderIdentity.Span)))
         {
+            if (remoteMove.ForceApply)
+            {
+                throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Move);
+            }
             throw new IOException("The source changed before the remote directory move was prepared.");
         }
 
