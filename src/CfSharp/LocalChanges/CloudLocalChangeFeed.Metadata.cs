@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Threading.Channels;
 
 using CfSharp.Native;
 
@@ -109,23 +110,23 @@ public sealed partial class CloudLocalChangeFeed
         return (retired, reconcile);
     }
 
-    private async ValueTask WaitForAvailabilityAsync(long? metadataExpiration, CancellationToken cancellationToken)
+    private static async ValueTask WaitForAvailabilityAsync(Task<bool>? signal, long? metadataExpiration, CancellationToken cancellationToken)
     {
-        if (metadataExpiration is not long expires)
+        if (signal is null) { throw new ChannelClosedException(); }
+        try
         {
-            await _availability.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            if (metadataExpiration is not long expires)
+            {
+                if (!await signal.WaitAsync(cancellationToken).ConfigureAwait(false)) { throw new ChannelClosedException(); }
+                return;
+            }
+
+            TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), expires);
+            if (remaining <= TimeSpan.Zero) { return; }
+            if (!await signal.WaitAsync(remaining + TimeSpan.FromMilliseconds(1), cancellationToken).ConfigureAwait(false))
+            { throw new ChannelClosedException(); }
         }
-
-        TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), expires);
-        if (remaining <= TimeSpan.Zero) { return; }
-
-        // Cancel the channel read at expiry so it cannot consume a later signal
-        // after this reader has begun another durable scan.
-        using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        wait.CancelAfter(remaining + TimeSpan.FromMilliseconds(1));
-        try { await _availability.Reader.ReadAsync(wait.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (wait.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
             // The next iteration checks the actual monotonic deadline and receipts.
         }

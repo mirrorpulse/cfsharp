@@ -189,12 +189,14 @@ public sealed partial class CloudFileSystem
                     outcome = await ApplyRemoteEntryAsync(change, selectedOptions, request, cancellationToken).ConfigureAwait(false);
                 }
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
             catch (Exception exception)
             {
+                if (change is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.File })
+                {
+                    // A failed commit may have published the preparation without a native notification.
+                    Volatile.Read(ref _localChangeFeed)?.SignalAvailable();
+                }
+                if (exception is OperationCanceledException) { throw; }
                 try
                 {
                     progress = await PersistRemoteBatchFailureAsync(
@@ -397,8 +399,16 @@ public sealed partial class CloudFileSystem
         }
         else if (resolveFileMove)
         {
-            outcome = await ResolvePreparedRemoteFileMoveAsync(conflictId, conflict, retry, resolutionOptions, cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                outcome = await ResolvePreparedRemoteFileMoveAsync(conflictId, conflict, retry, resolutionOptions, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch
+            {
+                Volatile.Read(ref _localChangeFeed)?.SignalAvailable();
+                throw;
+            }
         }
         else if (retry.Kind == CloudRemoteChangeKind.Move)
         {

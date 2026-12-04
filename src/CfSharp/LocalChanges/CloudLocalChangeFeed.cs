@@ -42,13 +42,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly CloudSecurityInspection? _securityInspection;
     private readonly CloudMetadataEchoAuthority? _metadataEchoAuthority;
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
-    private readonly Channel<bool> _availability = Channel.CreateUnbounded<bool>(
-        new UnboundedChannelOptions
-        {
-            SingleReader = false,
-            SingleWriter = false,
-            AllowSynchronousContinuations = false,
-        });
+    private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource<object?> _disposeCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -184,6 +178,9 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         while (true)
         {
             ThrowIfFailed();
+            // All readers of the same durable snapshot share its wake-up. Capture it
+            // before reading state so publication cannot slip between the read and wait.
+            Task<bool>? availability = Volatile.Read(ref _availability)?.Task;
             // Capture the deadline before reading the receipts. If another reader
             // prunes the grant during this read, we still wake by its deadline.
             long? metadataExpiration = _metadataEchoAuthority?.GetNextExpirationTimestamp();
@@ -219,7 +216,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
             try
             {
-                await WaitForAvailabilityAsync(metadataExpiration, cancellationToken).ConfigureAwait(false);
+                await WaitForAvailabilityAsync(availability, metadataExpiration, cancellationToken).ConfigureAwait(false);
             }
             catch (ChannelClosedException)
             {
@@ -664,7 +661,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     private void CompleteDispose()
     {
-        _availability.Writer.TryComplete();
+        CloseAvailability();
         _shutdown.Dispose();
         if (!HasUnpersistedLoss)
         {
@@ -725,7 +722,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 // Preserve the worker's original failure when the store also cannot record loss.
             }
             Interlocked.CompareExchange(ref _failure, exception, null);
-            _availability.Writer.TryComplete();
+            CloseAvailability();
         }
     }
 
@@ -1457,7 +1454,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             Win32Exception failure = new(sourceEvent.ErrorCode);
             SignalLoss();
             Interlocked.CompareExchange(ref _failure, failure, null);
-            _availability.Writer.TryComplete();
+            CloseAvailability();
             _ = CompleteFailedSourceAsync(failure);
             return;
         }
@@ -1574,7 +1571,25 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             payload.ObservedAt);
     }
 
-    internal void SignalAvailable() => _availability.Writer.TryWrite(true);
+    internal void SignalAvailable()
+    {
+        lock (_gate)
+        {
+            if (_availability is not { } waiting) { return; }
+            Volatile.Write(ref _availability, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            waiting.TrySetResult(true);
+        }
+    }
+
+    private void CloseAvailability()
+    {
+        lock (_gate)
+        {
+            TaskCompletionSource<bool>? waiting = _availability;
+            Volatile.Write(ref _availability, null);
+            waiting?.TrySetResult(false);
+        }
+    }
 
     private void EnsureStarted()
     {

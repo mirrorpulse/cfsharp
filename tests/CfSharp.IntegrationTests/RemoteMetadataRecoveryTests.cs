@@ -2287,7 +2287,7 @@ public sealed partial class CloudContentConfirmationTests
         private bool OverlappingWrites => _boundary is "overlapping-outcome" or "overlapping-confirmation";
         internal void PauseNextTransaction() => Volatile.Write(ref _pauseNextTransaction, 1);
         internal void PauseNextTransactionDisposal() => Volatile.Write(ref _pauseNextTransactionDisposal, 1);
-        internal void PauseNextTransactionRollback() => Volatile.Write(ref _pauseNextTransactionRollback, 1);
+        internal void PauseNextTransactionRollback(int count = 1) => Volatile.Write(ref _pauseNextTransactionRollback, count);
         public async ValueTask<ICloudStateStore> OpenAsync(CloudStateStoreContext context, CancellationToken cancellationToken = default)
         {
             Store = await new SqliteCloudStateStoreFactory(path).OpenAsync(context, cancellationToken);
@@ -2408,7 +2408,7 @@ public sealed partial class CloudContentConfirmationTests
                         "conflict-outcome-before" => owner.CancelConflictOutcome is { } configured &&
                             await Conflicts.GetAsync(configured.ConflictId, cancellationToken) is null,
                         "staging-after" or "staging-paused-after" => staged is not null,
-                        "file-move-prepared" => (await Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken))
+                        "file-move-prepared" or "file-move-preparation-after" => (await Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken))
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
                         "directory-move-prepared" or "directory-move-preparation-after" =>
                             (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
@@ -2483,8 +2483,10 @@ public sealed partial class CloudContentConfirmationTests
             public async ValueTask RollbackAsync(CancellationToken cancellationToken = default)
             {
                 await inner.RollbackAsync(cancellationToken);
-                if (Interlocked.Exchange(ref owner._pauseNextTransactionRollback, 0) == 0) { return; }
-                owner.TransactionPaused.TrySetResult();
+                if (Volatile.Read(ref owner._pauseNextTransactionRollback) <= 0) { return; }
+                int remaining = Interlocked.Decrement(ref owner._pauseNextTransactionRollback);
+                if (remaining < 0) { return; }
+                if (remaining == 0) { owner.TransactionPaused.TrySetResult(); }
                 await owner.ResumeTransaction.Task.WaitAsync(cancellationToken);
             }
             public async ValueTask DisposeAsync()
