@@ -2412,6 +2412,8 @@ public sealed partial class CloudContentConfirmationTests
                             .Any(checkpoint => RemoteMoveIntent.Decode(checkpoint.Value).ProjectedAtTicks is null),
                         "directory-move-prepared" or "directory-move-preparation-after" =>
                             (await Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)).Count != 0,
+                        "move-projection-paused-after" => (await Items.GetByRelativePathAsync(PreparedDirectoryMoveTarget,
+                            cancellationToken))?.RemoteRevision == "revision-2",
                         "directory-move-outcome-before" =>
                             (await RemoteBatches.GetAsync(DirectoryMoveOutcomeBatchId, cancellationToken))?.AppliedEntryCount == 1,
                         "remote-creation-prepared" or "remote-creation-prepare-after" =>
@@ -2453,7 +2455,7 @@ public sealed partial class CloudContentConfirmationTests
                     return;
                 }
                 if (owner._boundary is "preparation-paused-after" or "native-projection-paused-after" or
-                    "rescan-awaiting-authorization" or "staging-paused-after" or "size-publication-committed" or
+                    "rescan-awaiting-authorization" or "staging-paused-after" or "size-publication-committed" or "move-projection-paused-after" or
                     "file-move-prepared" or "directory-move-prepared" or "remote-creation-prepared")
                 {
                     await inner.CommitAsync(cancellationToken);

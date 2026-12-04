@@ -1097,6 +1097,68 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(batch.FinalCursor.ToArray(), replay.SafeCursor.ToArray());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemoteMoveCannotPublishAppliedForReplacedProjectedTarget(bool directory)
+    {
+        const string boundary = "move-projection-paused-after";
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, boundary));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string original = PreparedDirectoryMoveSource;
+        const string target = PreparedDirectoryMoveTarget;
+        string targetPath = Path.Combine(fixture.Root, target);
+        string relocatedPath = Path.Combine(fixture.Root, "relocated-after-projection");
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "move-outcome-target", "revision-1");
+        CloudPlaceholderSpec spec = directory
+            ? CloudDirectoryPlaceholderSpec.CreateBuilder(original, identity).WithInSyncState(true).Build()
+            : CloudFilePlaceholderSpec.CreateBuilder(original, identity, 0).WithInSyncState(true).Build();
+        (await fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudItemKind kind = directory ? CloudItemKind.Directory : CloudItemKind.File;
+        CloudItem originalItem = directory ? fixture.System.GetDirectory(original) : fixture.System.GetFile(original);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await originalItem.InspectAsync(token)).LocalBinding);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, identity.RemoteId, "revision-2",
+            kind, target, identity.ItemId, previousRelativePath: original);
+        CloudRemoteChangeBatch batch = new("move-outcome-target", new byte[] { 7 }, [change], new byte[] { 8 });
+        factory!.Armed = true;
+        Task<CloudRemoteApplyResult> apply = fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask();
+        try
+        {
+            await factory.OutcomePaused.Task.WaitAsync(token);
+            factory.PauseNextTransaction();
+            factory.ResumeOutcome.TrySetResult();
+            await factory.TransactionPaused.Task.WaitAsync(token);
+            Assert.False(Path.Exists(Path.Combine(fixture.Root, original)));
+            if (directory)
+            {
+                Directory.Move(targetPath, relocatedPath);
+                Directory.CreateDirectory(targetPath);
+            }
+            else
+            {
+                File.Move(targetPath, relocatedPath);
+                File.WriteAllBytes(targetPath, [42]);
+            }
+        }
+        finally
+        {
+            factory.ResumeOutcome.TrySetResult();
+            factory.ResumeTransaction.TrySetResult();
+        }
+
+        await Assert.ThrowsAsync<IOException>(() => apply);
+        await using ICloudStateTransaction read = await factory.Store!.BeginTransactionAsync(token);
+        Assert.Equal(batch.InitialCursor.ToArray(), (await read.RemoteBatches.GetAsync(batch.BatchId, token))!.Cursor.ToArray());
+        Assert.NotNull(await read.Checkpoints.GetAsync(directory ? RemoteMoveIntent.DirectoryName(batch.BatchId, 0) :
+            RemoteMoveIntent.Name(batch.BatchId, 0), token));
+        await read.RollbackAsync(token);
+        CloudItem retained = directory ? fixture.System.GetDirectory("relocated-after-projection") : fixture.System.GetFile("relocated-after-projection");
+        Assert.Equal(binding, (await retained.InspectAsync(token)).LocalBinding);
+        Assert.True(Path.Exists(targetPath));
+    }
+
     private static async Task InterruptPreparedMoveAsync(Fixture fixture, MetadataFaultFactory factory,
         CloudRemoteChangeBatch batch, CancellationToken token)
     {

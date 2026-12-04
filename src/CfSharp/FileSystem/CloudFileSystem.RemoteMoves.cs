@@ -369,6 +369,96 @@ public sealed partial class CloudFileSystem
         return RemoteEntryOutcome.AppliedResult;
     }
 
+    private async ValueTask<RemoteMoveOutcomeLease?> HoldRemoteMoveOutcomeAsync(ICloudStateTransaction transaction,
+        CloudRemoteChange change, string name, bool resolvingConflict, CancellationToken cancellationToken)
+    {
+        if (change.ItemKind == CloudItemKind.File)
+        {
+            CloudStateCheckpoint checkpoint = await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false)
+                ?? throw new IOException("The projected file move has no retained preparation.");
+            RemoteMoveIntent intent = RemoteMoveIntent.Decode(checkpoint.Value);
+            await ValidateRemoteMoveIntentAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false);
+            CloudItemState? state = await transaction.Items.GetByItemIdAsync(intent.Original.ItemId, cancellationToken).ConfigureAwait(false);
+            if (intent.ProjectedAtTicks is not long ticks || !SameRemoteItemState(state, new(intent.Original.ItemId,
+                change.RemoteId, change.RelativePath, CloudItemKind.File, change.RemoteRevision, intent.Original.LocalFileId,
+                false, new DateTimeOffset(ticks, TimeSpan.Zero))))
+            {
+                throw RemoteMoveUnresolved(intent, "terminal durable projection");
+            }
+
+            string target = ToFullPath(intent.TargetRelativePath);
+            return HoldRemoteMoveOutcome(target, (handle, parents) =>
+            {
+                RemoteNamespaceObject observed = ObserveRemoteNamespaceObject(handle, false, requireInSync: false, intent.RequireInSync);
+                if (observed.RelativePath != intent.TargetRelativePath ||
+                    !SameRemoteNamespaceObject(intent.Object, observed, compareCreationTime: !resolvingConflict) ||
+                    (intent.ProjectedUsn.HasValue && WindowsFileUsn.Read(target, expectedDirectory: false) != intent.ProjectedUsn) ||
+                    parents.Any(actual => !intent.Parents.Any(expected => actual.RelativePath == expected.RelativePath &&
+                        SameRemoteNamespaceBinding(expected, actual))))
+                {
+                    throw RemoteMoveUnresolved(intent, "terminal native target validation");
+                }
+            });
+        }
+
+        RemoteDirectoryMoveIntent? directory = await ReadRemoteDirectoryMoveIntentCoreAsync(transaction.Checkpoints,
+            name, change, preserveContent: null, cancellationToken).ConfigureAwait(false);
+        // An exact-path directory no-op reports success without preparing a native rename.
+        if (directory is null) { return null; }
+        CloudDirectoryMoveProof proof = directory.Proof;
+        CloudStateCheckpoint? receipt = await transaction.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId),
+            cancellationToken).ConfigureAwait(false);
+        CloudItemState? owner = await transaction.Items.GetByItemIdAsync(proof.RootItemId, cancellationToken).ConfigureAwait(false);
+        if (receipt is null || !receipt.Value.Span.SequenceEqual(proof.Encode()) ||
+            owner is not { IsTombstone: false, Kind: CloudItemKind.Directory } || owner.RemoteId != change.RemoteId ||
+            owner.RemoteRevision != change.RemoteRevision || !CloudDirectoryStateProjection.SamePath(owner.RelativePath, change.RelativePath))
+        {
+            throw new IOException("The original directory move projection changed before outcome publication.");
+        }
+
+        return HoldRemoteMoveOutcome(ToFullPath(proof.DestinationRelativePath), (handle, parents) =>
+        {
+            RemoteNamespaceObject observed = ObserveRemoteNamespaceObject(handle, true, requireInSync: false);
+            RemoteNamespaceObject parent = parents[^1];
+            if (observed.RelativePath != proof.DestinationRelativePath || observed.Binding != proof.ExpectedBinding ||
+                !observed.Identity.AsSpan().SequenceEqual(proof.ExpectedPlaceholderIdentity.Span) ||
+                (directory.TargetParent is { } expected && expected != new RemoteDirectoryMoveParent(parent.Binding, parent.CreationTime)))
+            {
+                throw new IOException("The original directory move target changed before outcome publication.");
+            }
+        });
+    }
+
+    private RemoteMoveOutcomeLease HoldRemoteMoveOutcome(string target, Action<SafeFileHandle, RemoteNamespaceObject[]> validate)
+    {
+        RemoteNamespaceParentLease parents = HoldRemoteNamespaceParents(target, target);
+        SafeFileHandle? handle = null;
+        try
+        {
+            handle = WindowsFileMetadata.OpenNamespaceGuard(target);
+            validate(handle, parents.Parents);
+            return new(parents, handle, validate);
+        }
+        catch
+        {
+            handle?.Dispose();
+            parents.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class RemoteMoveOutcomeLease(RemoteNamespaceParentLease parents, SafeFileHandle handle,
+        Action<SafeFileHandle, RemoteNamespaceObject[]> validate) : IDisposable
+    {
+        internal void Validate() => validate(handle, parents.Parents);
+
+        public void Dispose()
+        {
+            handle.Dispose();
+            parents.Dispose();
+        }
+    }
+
     private static async ValueTask<bool> HasPendingMoveObservationAsync(ICloudStateTransaction transaction,
         CloudItemState source, string targetRelativePath, CancellationToken cancellationToken) =>
         await HasPendingLocalObservationAsync(transaction, source.ItemId, source.RelativePath, cancellationToken).ConfigureAwait(false) ||

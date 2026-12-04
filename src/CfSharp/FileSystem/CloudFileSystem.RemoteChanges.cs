@@ -433,7 +433,7 @@ public sealed partial class CloudFileSystem
                 outcome.Conflict);
         }
 
-        using IDisposable? publication = outcome.MetadataIntent is null ? null :
+        using IDisposable? publication = outcome.MetadataIntent is null && retry.Kind != CloudRemoteChangeKind.Move ? null :
             await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
         await using (ICloudStateTransaction transaction = await (_stateStore ?? throw new InvalidOperationException(
                 "The cloud file system has no open state store.")).BeginTransactionAsync(cancellationToken)
@@ -450,6 +450,9 @@ public sealed partial class CloudFileSystem
             RequireRemoteCreationBatchOwner(creationIntent, batch: null, entryIndex: -1);
             using RemoteCreationOutcomeLease? creation = creationIntent is not null
                 ? await HoldRemoteCreationOutcomeAsync(transaction, conflict.Change, creationIntent, cancellationToken).ConfigureAwait(false) : null;
+            using RemoteMoveOutcomeLease? move = retry.Kind == CloudRemoteChangeKind.Move
+                ? await HoldRemoteMoveOutcomeAsync(transaction, retry, resolveFileMove ? RemoteMoveIntent.FileResolutionName(conflictId) :
+                    RemoteMoveIntent.DirectoryConflictName(conflictId), resolvingConflict: true, cancellationToken).ConfigureAwait(false) : null;
             if (deleteRequest is not null && deleteParents is not null)
             {
                 await ValidateRemoteDeleteOutcomeAsync(transaction, deleteRequest.Batch, 0, deleteParents.Parents, cancellationToken)
@@ -480,6 +483,7 @@ public sealed partial class CloudFileSystem
                 creation.Validate();
             }
             await CompleteRemoteMetadataIntentAsync(transaction, outcome, cancellationToken).ConfigureAwait(false);
+            move?.Validate();
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         _metadataEchoCall?.RecordCommittedOutcome(outcome.MetadataIntent);
@@ -1829,7 +1833,8 @@ public sealed partial class CloudFileSystem
                 $"Remote batch '{batch.BatchId}' cannot publish an incomplete applied state.");
         }
 
-        using IDisposable? publication = outcome.MetadataIntent is null ? null :
+        bool completedMove = change.Kind == CloudRemoteChangeKind.Move && outcome.Status == CloudRemoteApplyEntryStatus.Applied;
+        using IDisposable? publication = outcome.MetadataIntent is null && !completedMove ? null :
             await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
         await using ICloudStateTransaction transaction = await (_stateStore ?? throw new InvalidOperationException(
                 "The cloud file system has no open state store.")).BeginTransactionAsync(cancellationToken)
@@ -1848,6 +1853,10 @@ public sealed partial class CloudFileSystem
         RequireRemoteCreationBatchOwner(creationIntent, batch, appliedEntryCount - 1);
         using RemoteCreationOutcomeLease? creation = outcome.Conflict is null && creationIntent is not null
             ? await HoldRemoteCreationOutcomeAsync(transaction, change, creationIntent, cancellationToken).ConfigureAwait(false) : null;
+        using RemoteMoveOutcomeLease? move = completedMove
+            ? await HoldRemoteMoveOutcomeAsync(transaction, change, change.ItemKind == CloudItemKind.File
+                ? RemoteMoveIntent.Name(batch.BatchId, appliedEntryCount - 1) : RemoteMoveIntent.DirectoryName(batch.BatchId, appliedEntryCount - 1),
+                resolvingConflict: false, cancellationToken).ConfigureAwait(false) : null;
         if (deleteParents is not null)
         {
             await ValidateRemoteDeleteOutcomeAsync(transaction, batch, appliedEntryCount - 1, deleteParents.Parents, cancellationToken)
@@ -1919,6 +1928,7 @@ public sealed partial class CloudFileSystem
         await transaction.Checkpoints.RemoveAsync(RemoteDeleteIntent.Name(batch.BatchId, appliedEntryCount - 1), cancellationToken)
             .ConfigureAwait(false);
         creation?.Validate();
+        move?.Validate();
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return next;
     }
