@@ -626,8 +626,9 @@ durable `RemoteCreationReconciliationRequired` conflict. The call is also applic
 attempt marker may have committed just before process exit and the native outcome is unknown.
 If the native receipt is durable, the same call can close the entry after confirming that
 the object, parent, or durable local state fails ordinary replay validation. This includes a
-last-write time change on the original object. Closure archives the original receipt and
-retires its creation echo ticket if projection committed. Use ordinary replay when those
+last-write time change on the original object. Closure archives the original receipt, protects
+both identifiers of any verified replacement that shares either identifier with the original,
+and retires the creation echo ticket if projection committed. Use ordinary replay when those
 checks still pass. A native query failure leaves the preparation available for retry.
 For an unstarted preparation, the call requires retained identity protection or verification
 that a placeholder at the prepared target shares its item ID or remote ID. Replay records a

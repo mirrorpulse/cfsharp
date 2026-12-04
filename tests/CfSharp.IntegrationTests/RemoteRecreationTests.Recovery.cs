@@ -574,6 +574,8 @@ public sealed partial class RemoteRecreationTests
     [InlineData(false, true, "ordinary")]
     [InlineData(false, false, "timestamp")]
     [InlineData(false, true, "timestamp")]
+    [InlineData(false, false, "shared-item")]
+    [InlineData(true, false, "shared-remote")]
     public async Task ReconcileReceiptedCreationAfterOriginalPlaceholderLeavesTheTarget(bool directory, bool projected, string target)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
@@ -617,9 +619,16 @@ public sealed partial class RemoteRecreationTests
 
         string path = Path.Combine(root.FileSystem.SyncRootPath, root.Target);
         byte[] localBytes = [3, 2, 1];
-        if (target == "copied")
+        CloudPlaceholderIdentity? replacement = target switch
         {
-            ReplaceNative(root, CloudPlaceholderIdentity.Decode(original.PlaceholderIdentity.Span));
+            "copied" => CloudPlaceholderIdentity.Decode(original.PlaceholderIdentity.Span),
+            "shared-item" => new(root.SuccessorId, "replacement-remote", "replacement-revision"),
+            "shared-remote" => new(Guid.NewGuid(), change.RemoteId, "replacement-revision"),
+            _ => null,
+        };
+        if (replacement is not null)
+        {
+            ReplaceNative(root, replacement);
         }
         else if (target == "timestamp")
         {
@@ -646,7 +655,7 @@ public sealed partial class RemoteRecreationTests
             Assert.NotEqual(original.LocalBinding, before.LocalBinding);
         }
 
-        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new RecreationSource());
         await feed.StartAsync(token);
         CloudRemoteApplyResult blocked = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
         Assert.True(blocked.RequiresRetry);
@@ -686,6 +695,20 @@ public sealed partial class RemoteRecreationTests
         CloudLocalChange retained = Assert.Single((await feed.ReadPageAsync(scan, 0, 10, token)).Changes);
         Assert.Equal((observation.OperationId, observation.Sequence), (retained.OperationId, retained.Sequence));
         await feed.AcknowledgeAsync([retained.OperationId], token);
+
+        if (replacement is not null && target is ("shared-item" or "shared-remote"))
+        {
+            Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+            const string aliasPath = "replacement-alias";
+            // Request only the replacement's key that was absent from the original receipt.
+            CloudRemoteChangeBatch alias = root.Birth(aliasPath, target == "shared-item" ? Guid.NewGuid() : replacement.ItemId,
+                target == "shared-remote" ? "alias-remote" : replacement.RemoteId, "v4", 7, 3, 4, aliasPath);
+            CloudRemoteApplyEntryResult rejected = Assert.Single((await root.FileSystem.ApplyRemoteChangesAsync(
+                alias, cancellationToken: token)).Entries);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, rejected.Status);
+            Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, rejected.Conflict!.Reason);
+            Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, aliasPath)));
+        }
 
         CloudItemSnapshot after = await root.Item.InspectAsync(token);
         Assert.Equal((before.Exists, before.LocalBinding), (after.Exists, after.LocalBinding));
@@ -757,7 +780,7 @@ public sealed partial class RemoteRecreationTests
         CloudFile occupant = root.FileSystem.GetFile(localPath);
         CloudItemSnapshot before = await occupant.InspectAsync(token);
         Assert.NotNull(before.LocalBinding);
-        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new RecreationSource());
         await feed.StartAsync(token);
         CloudLocalChangeRescan stale = feed.BeginFullRescan();
         await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());

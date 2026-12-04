@@ -196,6 +196,11 @@ public sealed partial class CloudFileSystem
     private async ValueTask ArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
         RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
     {
+        if (intent.CreatedObject is not null && FindRelatedRemoteCreationOccupant(intent) is { } occupant &&
+            (occupant.ItemId != intent.Identity.ItemId || occupant.RemoteId != intent.Identity.RemoteId))
+        {
+            await RetainRemoteCreationIdentityProtectionAsync(transaction, occupant, now, cancellationToken).ConfigureAwait(false);
+        }
         await transaction.Checkpoints.UpsertAsync(new(RemoteCreationIntent.ReconciledName(change), intent.Encode(), now),
             cancellationToken).ConfigureAwait(false);
         await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, cancellationToken).ConfigureAwait(false);
