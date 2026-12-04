@@ -120,6 +120,13 @@ public sealed partial class CloudFileSystem
         }
 
         CloudDirectoryMoveProof proof = RemoteDirectoryMoveIntent.Decode(saved.Value.Span).Proof;
+        await RetireUnfinishedDirectoryMoveIndexAsync(checkpoints, proof, cancellationToken).ConfigureAwait(false);
+        await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask RetireUnfinishedDirectoryMoveIndexAsync(ICloudCheckpointRepository checkpoints,
+        CloudDirectoryMoveProof proof, CancellationToken cancellationToken)
+    {
         string indexName = CloudDirectoryMoveEvidence.IntentName(proof.SourceRelativePath, proof.DestinationRelativePath);
         CloudStateCheckpoint? indexed = await checkpoints.GetAsync(indexName, cancellationToken).ConfigureAwait(false);
         // A completed move still needs its index for late rename notifications. A later
@@ -129,8 +136,6 @@ public sealed partial class CloudFileSystem
         {
             await checkpoints.RemoveAsync(indexName, cancellationToken).ConfigureAwait(false);
         }
-
-        await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<bool> DismissRemoteFileMoveEvidenceAsync(ICloudStateTransaction transaction, Guid conflictId,

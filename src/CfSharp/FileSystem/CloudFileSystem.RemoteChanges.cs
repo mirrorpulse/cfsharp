@@ -346,6 +346,7 @@ public sealed partial class CloudFileSystem
         if (conflict.Reason is CloudRemoteConflictReason.LocalDeleteReconciliationRequired or
             CloudRemoteConflictReason.RemoteMetadataReconciliationRequired or
             CloudRemoteConflictReason.RemoteCreationReconciliationRequired or
+            CloudRemoteConflictReason.RemoteDirectoryMoveReconciliationRequired or
             CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable)
         {
             // These conflicts require application reconciliation before new native work.
@@ -2049,7 +2050,8 @@ public sealed partial class CloudFileSystem
         reason switch
         {
             CloudRemoteConflictReason.Content => CloudStateConflictKind.Content,
-            CloudRemoteConflictReason.Move or CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable => CloudStateConflictKind.Move,
+            CloudRemoteConflictReason.Move or CloudRemoteConflictReason.DirectoryMoveRecoveryUnavailable or
+                CloudRemoteConflictReason.RemoteDirectoryMoveReconciliationRequired => CloudStateConflictKind.Move,
             CloudRemoteConflictReason.Delete or CloudRemoteConflictReason.LocalDeleteReconciliationRequired => CloudStateConflictKind.Delete,
             _ => CloudStateConflictKind.Metadata,
         };

@@ -45,7 +45,14 @@ public sealed partial class CloudFileSystem
     {
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
-        CloudStateCheckpoint? checkpoint = await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
+        return await ReadRemoteDirectoryMoveIntentCoreAsync(transaction.Checkpoints, name, change, preserveContent, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async ValueTask<RemoteDirectoryMoveIntent?> ReadRemoteDirectoryMoveIntentCoreAsync(
+        ICloudCheckpointRepository checkpoints, string name, CloudRemoteChange change, bool? preserveContent, CancellationToken cancellationToken)
+    {
+        CloudStateCheckpoint? checkpoint = await checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
         if (checkpoint is null)
         {
             return null;

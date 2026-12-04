@@ -63,6 +63,10 @@ public enum CloudRemoteConflictReason
     /// <summary>An uncertain native creation was closed without certifying whether the object was created.</summary>
     /// <remarks>Resolving or dismissing the conflict leaves the original creation identity protected from another native birth.</remarks>
     RemoteCreationReconciliationRequired = 10,
+
+    /// <summary>An interrupted remote directory move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteDirectoryMoveReconciliationRequired = 11,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>

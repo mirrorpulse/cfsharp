@@ -513,6 +513,14 @@ ID leave it unresolved. Reconcile the observed paths before issuing a fresh move
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
+If the host has examined both paths and elects to abandon an interrupted directory move,
+call `ReconcileRemoteDirectoryMoveAsync(originalBatch, entryIndex)`. The call authenticates
+the original batch and preparation, records a `RemoteDirectoryMoveReconciliationRequired`
+conflict, and commits one entry of progress while retiring the active preparation. It preserves
+the namespace, official item state, local journal, and any newer path-pair index. The result
+does not certify native success. `KeepRemote` cannot perform the move from this conflict.
+Start and acknowledge a fresh full rescan to resume local journal delivery. Use ordinary
+replay when the original move can still be completed.
 Directory preparation also retains the destination parent's native identity. Replay checks it
 before recovery and holds the parent through rename and projection. The same parent evidence
 is used for explicit resolution if the move becomes a conflict. A legacy preparation without
