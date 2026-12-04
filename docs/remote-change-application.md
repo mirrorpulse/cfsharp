@@ -645,9 +645,12 @@ archives the preparation and retains its identity against another birth. A relat
 observed during a resolution retry continues to protect the identity if it moves before dismissal.
 For a preparation from an older owner that already dismissed the conflict, call
 `ReconcileRemoteCreationAsync` with the exact original batch and entry. It closes the retained
-resolution without advancing the already processed cursor, including when legacy confirmation
-recorded the creation as unstarted and a related placeholder occupies the target. After archiving
-either preparation, complete a fresh full rescan before resuming local journal delivery.
+resolution at the already processed cursor. This covers a native receipt left by preview.16
+after dismissal, whether the placeholder remains at the original path or has moved. A matching
+conflict that is still open retains its preparation and can be handled by conflict ID.
+Legacy confirmation can also leave an unstarted preparation eligible for closure when a
+related placeholder occupies the target. After archiving a preparation, complete a fresh
+full rescan before resuming local journal delivery.
 The guards authenticate namespace objects; they do not claim atomic exclusion of arbitrary future
 external metadata writes. Late path-only Delete notifications with a present successor require
 reconciliation instead of tombstoning the successor. Old journal and ACK identities remain bound

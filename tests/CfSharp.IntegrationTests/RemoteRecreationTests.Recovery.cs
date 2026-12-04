@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace CfSharp.IntegrationTests;
 
 public sealed partial class RemoteRecreationTests
@@ -565,6 +567,109 @@ public sealed partial class RemoteRecreationTests
         Assert.Equal(before.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
         Assert.Equal(before.LastWriteTime, after.LastWriteTime);
         if (target == "ordinary") { Assert.Equal(localBytes, await File.ReadAllBytesAsync(path, token)); }
+        Assert.Equal(0, root.Reads);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ReconcileLegacyCreationReceiptAfterConflictDismissal(bool moved, bool dismissed)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory: false);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(35));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChange original = root.SuccessorBatch.Changes[0];
+        CloudRemoteChange change = new(original.ChangeId, original.Kind, original.RemoteId, original.RemoteRevision,
+            original.ItemKind, original.RelativePath, original.ItemId, previousRemoteRevision: "missing-revision",
+            length: original.Length, metadata: original.Metadata);
+        CloudRemoteChangeBatch batch = new("successor", new byte[] { 2 }, [change], new byte[] { 3 });
+        CloudRemoteApplyResult processed = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Guid oldConflict = Assert.Single(processed.ConflictIds);
+        root.Factory.Boundary = "projection-after";
+        Assert.Same(root.Factory.Error, await Assert.ThrowsAsync<IOException>(() => root.FileSystem.ResolveRemoteConflictAsync(
+            oldConflict, new(CloudRemoteConflictDecision.KeepRemote), token).AsTask()));
+
+        string name = RemoteCreationIntent.Name(change);
+        byte[] legacy;
+        CloudOperationJournalEntry local;
+        await using (ICloudStateTransaction seed = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            CloudStateCheckpoint current = Assert.IsType<CloudStateCheckpoint>(await seed.Checkpoints.GetAsync(name, token));
+            RemoteCreationIntent intent = RemoteCreationIntent.Decode(current.Value);
+            Assert.True(intent.Committed);
+            Assert.NotNull(intent.CreatedObject);
+            Assert.Equal(oldConflict, intent.ResolutionConflictId);
+            legacy = (intent with { NativeCreateStarted = null, ResolutionConflictId = null }).Encode();
+            Assert.Equal(4, BitConverter.ToInt32(legacy));
+            await seed.Checkpoints.UpsertAsync(new(name, legacy, current.UpdatedAt), token);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (dismissed)
+            {
+                // preview.16 closed the conflict and left its creation receipt active.
+                await seed.Checkpoints.UpsertAsync(new("cfsharp/remote-conflict-dismissals/v1/" + oldConflict.ToString("N"), [1], now), token);
+                await seed.Conflicts.RemoveAsync(oldConflict, token);
+            }
+            local = await seed.Operations.EnqueueAsync(new(Guid.NewGuid(), CloudStateOperationKind.Create, null,
+                new LocalChangePayload("local-pending.bin", null, false, now).Encode(), now), token);
+            await seed.CommitAsync(token);
+        }
+        string localPath = moved ? "relocated-receipt.bin" : root.Target;
+        if (moved)
+        {
+            File.Move(Path.Combine(root.FileSystem.SyncRootPath, root.Target), Path.Combine(root.FileSystem.SyncRootPath, localPath));
+        }
+        await root.FileSystem.DisposeAsync();
+        await using (SqliteConnection connection = new(new SqliteConnectionStringBuilder { DataSource = root.Database, Pooling = false }.ToString()))
+        {
+            await connection.OpenAsync(token);
+            await using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "UPDATE cfsharp_schema SET version = 10;";
+            await command.ExecuteNonQueryAsync(token);
+        }
+        await root.RestartAsync();
+
+        CloudFile occupant = root.FileSystem.GetFile(localPath);
+        CloudItemSnapshot before = await occupant.InspectAsync(token);
+        Assert.NotNull(before.LocalBinding);
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await feed.StartAsync(token);
+        CloudLocalChangeRescan stale = feed.BeginFullRescan();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());
+        CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
+        Assert.Equal(processed.AppliedEntryCount, closed.AppliedEntryCount);
+        Assert.Equal(processed.SafeCursor.ToArray(), closed.SafeCursor.ToArray());
+        CloudRemoteApplyEntryResult entry = Assert.Single(closed.Entries);
+        if (!dismissed)
+        {
+            Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, entry.Status);
+            await using ICloudStateTransaction retained = await root.Factory.Store!.BeginTransactionAsync(token);
+            Assert.Equal(legacy, Assert.IsType<CloudStateCheckpoint>(await retained.Checkpoints.GetAsync(name, token)).Value.ToArray());
+            Assert.NotNull(await retained.Conflicts.GetAsync(oldConflict, token));
+            return;
+        }
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, entry.Status);
+        Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, entry.Conflict!.Reason);
+        Assert.Single(closed.ConflictIds);
+        Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied,
+            Assert.Single((await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token)).Entries).Status);
+        await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.Null(await verify.Checkpoints.GetAsync(name, token));
+            CloudStateCheckpoint archived = Assert.IsType<CloudStateCheckpoint>(
+                await verify.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledName(change), token));
+            Assert.Equal(legacy, archived.Value.ToArray());
+            Assert.Null(await verify.Conflicts.GetAsync(oldConflict, token));
+        }
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(stale, token).AsTask());
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChangeScan scan = await feed.BeginScanAsync(token);
+        Assert.False(scan.RequiresFullRescan);
+        CloudLocalChange retainedLocal = Assert.Single((await feed.ReadPageAsync(scan, 0, 10, token)).Changes);
+        Assert.Equal((local.OperationId, local.Sequence), (retainedLocal.OperationId, retainedLocal.Sequence));
+        CloudItemSnapshot after = await occupant.InspectAsync(token);
+        Assert.Equal(before.LocalBinding, after.LocalBinding);
+        Assert.Equal(before.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
         Assert.Equal(0, root.Reads);
     }
 

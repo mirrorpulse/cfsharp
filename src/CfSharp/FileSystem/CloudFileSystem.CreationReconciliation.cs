@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 namespace CfSharp;
 
 public sealed partial class CloudFileSystem
@@ -29,9 +31,9 @@ public sealed partial class CloudFileSystem
     /// nor dismissing the conflict authorizes another native creation with either of the retained identities.
     /// Complete a new full-rescan boundary and acknowledge it before resuming local journal delivery.
     /// Dismiss a standalone resolution using its original conflict ID. For an older unscoped resolution whose
-    /// original batch entry has already been processed, this method can close a matching preparation with no receipt
-    /// and leave the cursor at its current position. This also works if an older owner already dismissed the conflict
-    /// and an unstarted preparation has an observed placeholder sharing its item or remote ID.
+    /// original batch entry has already been processed, this method can close a matching preparation and leave
+    /// the cursor at its current position. For a legacy native receipt, the corresponding conflict must already
+    /// be closed. An unstarted preparation still requires an observed placeholder sharing its item or remote ID.
     /// </remarks>
     public async ValueTask<CloudRemoteApplyResult> ReconcileRemoteCreationAsync(CloudRemoteChangeBatch batch,
         int entryIndex, CancellationToken cancellationToken = default)
@@ -62,8 +64,10 @@ public sealed partial class CloudFileSystem
             {
                 RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
                     ignoreMismatchedChange: true).ConfigureAwait(false);
-                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null, BatchOwner: null } &&
-                    await RequiresRemoteCreationArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false))
+                if (abandoned is { Resolution: not null, ResolutionConflictId: null, BatchOwner: null } &&
+                    (abandoned.CreatedObject is null
+                        ? await RequiresRemoteCreationArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false)
+                        : !await HasOpenLegacyCreationConflictAsync(transaction, change, cancellationToken).ConfigureAwait(false)))
                 {
                     return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
                         .ConfigureAwait(false);
@@ -97,6 +101,30 @@ public sealed partial class CloudFileSystem
                 .ConfigureAwait(false);
         }
         finally { _remoteApplyGate.Release(); }
+    }
+
+    private static async ValueTask<bool> HasOpenLegacyCreationConflictAsync(ICloudStateTransaction transaction,
+        CloudRemoteChange change, CancellationToken cancellationToken)
+    {
+        // Older preparations have no conflict ID. Match the same creation key that selects the preparation.
+        foreach (CloudConflictState conflict in await transaction.Conflicts.ListAsync(cancellationToken).ConfigureAwait(false))
+        {
+            try
+            {
+                RemoteConflictEnvelope? envelope = JsonSerializer.Deserialize(conflict.Payload.Span,
+                    RemoteChangesJsonContext.Default.RemoteConflictEnvelope);
+                if (envelope is not null && envelope.Kind == (int)change.Kind &&
+                    envelope.ChangeId == change.ChangeId && envelope.RemoteId == change.RemoteId)
+                {
+                    return true;
+                }
+            }
+            catch (JsonException)
+            {
+                // Custom stores can keep application conflicts with a different payload format.
+            }
+        }
+        return false;
     }
 
     private async ValueTask<CloudRemoteApplyResult> CloseUnresolvedRemoteCreationAsync(ICloudStateTransaction transaction,
