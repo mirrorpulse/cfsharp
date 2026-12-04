@@ -138,11 +138,22 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<bool> RequiresRemoteCreationArchiveAsync(ICloudStateTransaction transaction,
-        RemoteCreationIntent intent, CancellationToken cancellationToken) =>
-        intent.NativeCreateStarted != false ||
-        await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
-            .ConfigureAwait(false) ||
-        HasRelatedRemoteCreationOccupant(intent);
+        RemoteCreationIntent intent, CancellationToken cancellationToken)
+    {
+        if (intent.NativeCreateStarted != false ||
+            await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
+                .ConfigureAwait(false))
+        {
+            return true;
+        }
+        if (FindRelatedRemoteCreationOccupant(intent) is not { } occupant)
+        {
+            return false;
+        }
+        await RetainRemoteCreationIdentityProtectionAsync(transaction, occupant, DateTimeOffset.UtcNow, cancellationToken)
+            .ConfigureAwait(false);
+        return true;
+    }
 
     private async ValueTask ArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
         RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)

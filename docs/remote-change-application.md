@@ -623,9 +623,10 @@ verified overlap before reporting the retryable error. That evidence still permi
 closure after the occupant moves, and replay retains the original safe cursor until closure.
 Explicit closure preserves the occupant and its identity. Use ordinary replay for an empty or
 unrelated target when the preparation has no recorded overlap.
-Explicit closure advances only the current entry and leaves native objects, official rows and the local journal
-intact. The preparation is archived outside the active recovery fence. The original item ID and
-remote ID remain protected from another native birth, including after conflict dismissal.
+Explicit closure advances only the current entry and leaves native objects, official rows and the
+local journal intact. The preparation is archived outside the active recovery fence. When an
+overlap is verified, both the intended and observed item IDs and remote IDs are protected from
+another native birth, including after conflict dismissal.
 Repeat the unchanged call to read the durable prefix after an uncertain commit. Start a fresh
 full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
 For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use

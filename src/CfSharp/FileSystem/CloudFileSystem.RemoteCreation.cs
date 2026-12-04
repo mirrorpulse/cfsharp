@@ -389,8 +389,9 @@ public sealed partial class CloudFileSystem
             if (occupantIdentity is not null && SharesRemoteCreationIdentity(occupantIdentity, intent.Identity))
             {
                 // Keep the verified overlap effective if the occupant moves before reconciliation.
-                await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, DateTimeOffset.UtcNow, CancellationToken.None)
-                    .ConfigureAwait(false);
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, CancellationToken.None).ConfigureAwait(false);
+                await RetainRemoteCreationIdentityProtectionAsync(transaction, occupantIdentity, now, CancellationToken.None).ConfigureAwait(false);
                 await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
                 throw RemoteCreationIdentityReconciliationRequired(intent);
             }
@@ -453,14 +454,14 @@ public sealed partial class CloudFileSystem
     private static bool SharesRemoteCreationIdentity(CloudPlaceholderIdentity actual, CloudPlaceholderIdentity expected) =>
         actual.ItemId == expected.ItemId || actual.RemoteId == expected.RemoteId;
 
-    private bool HasRelatedRemoteCreationOccupant(RemoteCreationIntent intent)
+    private CloudPlaceholderIdentity? FindRelatedRemoteCreationOccupant(RemoteCreationIntent intent)
     {
         string path = ToFullPath(intent.RelativePath);
         using CloudPathHandleLease parents = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
         return occupant is not null &&
             TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity) &&
-            identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity);
+            identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity) ? identity : null;
     }
 
     private static async ValueTask<CloudRemoteConflict?> GetProtectedRemoteCreationConflictAsync(ICloudStateTransaction transaction,

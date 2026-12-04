@@ -204,6 +204,8 @@ public sealed partial class RemoteRecreationTests
     [InlineData(false, true, false, "leaf")]
     [InlineData(true, false, true, "leaf")]
     [InlineData(true, true, true, "parent")]
+    [InlineData(false, true, false, "direct")]
+    [InlineData(true, false, true, "direct")]
     public async Task ReconcileUnstartedCreationWithAnOverlappingPlaceholder(bool directory, bool sameItem, bool sameRemote, string movement)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
@@ -238,14 +240,18 @@ public sealed partial class RemoteRecreationTests
             await seed.CommitAsync(token);
         }
 
-        CloudRemoteApplyResult failed = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
-        Assert.True(failed.RequiresRetry);
-        Assert.Equal(batch.InitialCursor.ToArray(), failed.SafeCursor.ToArray());
-        Assert.Contains(nameof(CloudFileSystem.ReconcileRemoteCreationAsync), Assert.IsType<IOException>(Assert.Single(failed.Entries).Error).Message);
+        if (movement != "direct")
+        {
+            CloudRemoteApplyResult failed = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+            Assert.True(failed.RequiresRetry);
+            Assert.Equal(batch.InitialCursor.ToArray(), failed.SafeCursor.ToArray());
+            Assert.Contains(nameof(CloudFileSystem.ReconcileRemoteCreationAsync),
+                Assert.IsType<IOException>(Assert.Single(failed.Entries).Error).Message);
+        }
 
         string occupantPath = root.Target;
         string rootPath = root.FileSystem.SyncRootPath;
-        if (movement != "none")
+        if (movement is "parent" or "leaf")
         {
             if (movement == "parent")
             {
@@ -302,6 +308,17 @@ public sealed partial class RemoteRecreationTests
         CloudRemoteApplyEntryResult rejected = Assert.Single((await root.FileSystem.ApplyRemoteChangesAsync(other, cancellationToken: token)).Entries);
         Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, rejected.Conflict!.Reason);
         Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, "duplicate")));
+        if (!sameItem || !sameRemote)
+        {
+            // Share only the untracked occupant's key which the original preparation did not contain.
+            CloudRemoteChangeBatch alias = root.Birth("occupant-alias", sameItem ? Guid.NewGuid() : occupant.ItemId,
+                sameRemote ? "new-remote" : occupant.RemoteId, "v4", 7, 4, 5, "occupant-alias");
+            CloudRemoteApplyEntryResult aliasResult = Assert.Single((await root.FileSystem.ApplyRemoteChangesAsync(
+                alias, cancellationToken: token)).Entries);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, aliasResult.Status);
+            Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, aliasResult.Conflict!.Reason);
+            Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, "occupant-alias")));
+        }
         CloudItem currentOccupant = directory ? root.FileSystem.GetDirectory(occupantPath) : root.FileSystem.GetFile(occupantPath);
         CloudItemSnapshot after = await currentOccupant.InspectAsync(token);
         Assert.Equal(before.LocalBinding, after.LocalBinding);
