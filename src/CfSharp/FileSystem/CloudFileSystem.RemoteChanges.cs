@@ -435,8 +435,11 @@ public sealed partial class CloudFileSystem
             using RemoteNamespaceParentLease? deleteParents = deleteRequest is not null
                 ? await HoldRemoteDeleteOutcomeParentsAsync(transaction, deleteRequest.Batch, 0, cancellationToken).ConfigureAwait(false)
                 : null;
-            using RemoteCreationOutcomeLease? creation = retry.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert
-                ? await HoldRemoteCreationOutcomeAsync(transaction, conflict.Change, cancellationToken).ConfigureAwait(false) : null;
+            RemoteCreationIntent? creationIntent = retry.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert
+                ? await ReadRemoteCreationIntentCoreAsync(transaction, conflict.Change, cancellationToken).ConfigureAwait(false) : null;
+            RequireRemoteCreationBatchOwner(creationIntent, batch: null, entryIndex: -1);
+            using RemoteCreationOutcomeLease? creation = creationIntent is not null
+                ? await HoldRemoteCreationOutcomeAsync(transaction, conflict.Change, creationIntent, cancellationToken).ConfigureAwait(false) : null;
             if (deleteRequest is not null && deleteParents is not null)
             {
                 await ValidateRemoteDeleteOutcomeAsync(transaction, deleteRequest.Batch, 0, deleteParents.Parents, cancellationToken)
@@ -698,7 +701,7 @@ public sealed partial class CloudFileSystem
         if (change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert)
         {
             CloudRemoteChange original = creationResolution?.Original ?? change;
-            (RemoteCreationIntent? pending, bool reconciled, bool identityProtected) = await ReadRemoteCreationReplayAsync(original, cancellationToken)
+            (RemoteCreationIntent? pending, bool reconciled, bool identityProtected) = await ReadRemoteCreationReplayAsync(original, request, cancellationToken)
                 .ConfigureAwait(false);
             if (reconciled)
             {
@@ -724,7 +727,7 @@ public sealed partial class CloudFileSystem
                     throw RemoteCreationIdentityReconciliationRequired(pending);
                 }
                 return await CreateRemotePlaceholderCoordinatedAsync(pending.EffectiveChange(original), pending.Identity.ItemId,
-                    options, pending, original, pending.Resolution, pending.ResolutionConflictId, cancellationToken).ConfigureAwait(false);
+                    options, pending, original, pending.Resolution, pending.ResolutionConflictId, request, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -888,7 +891,7 @@ public sealed partial class CloudFileSystem
         {
             return await CreateRemotePlaceholderCoordinatedAsync(change, itemId, options, pending: null,
                 creationResolution?.Original ?? change, creationResolution?.Decision, creationResolution?.ConflictId,
-                cancellationToken).ConfigureAwait(false);
+                request, cancellationToken).ConfigureAwait(false);
         }
 
         // Register suppression only after all conflict checks that can return
@@ -1781,9 +1784,11 @@ public sealed partial class CloudFileSystem
         using RemoteNamespaceParentLease? deleteParents = change.Kind == CloudRemoteChangeKind.Delete && outcome.Conflict is null
             ? await HoldRemoteDeleteOutcomeParentsAsync(transaction, batch, appliedEntryCount - 1, cancellationToken).ConfigureAwait(false)
             : null;
-        using RemoteCreationOutcomeLease? creation = outcome.Conflict is null &&
-            change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert
-            ? await HoldRemoteCreationOutcomeAsync(transaction, change, cancellationToken).ConfigureAwait(false) : null;
+        RemoteCreationIntent? creationIntent = change.Kind is CloudRemoteChangeKind.FileUpsert or CloudRemoteChangeKind.DirectoryUpsert
+            ? await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false) : null;
+        RequireRemoteCreationBatchOwner(creationIntent, batch, appliedEntryCount - 1);
+        using RemoteCreationOutcomeLease? creation = outcome.Conflict is null && creationIntent is not null
+            ? await HoldRemoteCreationOutcomeAsync(transaction, change, creationIntent, cancellationToken).ConfigureAwait(false) : null;
         if (deleteParents is not null)
         {
             await ValidateRemoteDeleteOutcomeAsync(transaction, batch, appliedEntryCount - 1, deleteParents.Parents, cancellationToken)
@@ -1841,8 +1846,10 @@ public sealed partial class CloudFileSystem
         {
             await transaction.Checkpoints.RemoveAsync(metadataProjectionName, cancellationToken).ConfigureAwait(false);
         }
-        await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken)
-            .ConfigureAwait(false);
+        if (creationIntent is not null)
+        {
+            await transaction.Checkpoints.RemoveAsync(RemoteCreationIntent.Name(change), cancellationToken).ConfigureAwait(false);
+        }
         await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.Name(batch.BatchId, appliedEntryCount - 1), cancellationToken)
             .ConfigureAwait(false);
         if (change is { Kind: CloudRemoteChangeKind.Move, ItemKind: CloudItemKind.Directory })

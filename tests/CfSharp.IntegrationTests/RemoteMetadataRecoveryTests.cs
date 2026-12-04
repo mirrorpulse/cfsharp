@@ -228,7 +228,7 @@ public sealed partial class CloudContentConfirmationTests
             await using ICloudStateTransaction write = await factory.Store!.BeginTransactionAsync(token);
             CloudStateCheckpoint prepared = Assert.IsType<CloudStateCheckpoint>(
                 await write.Checkpoints.GetAsync(RemoteCreationIntent.Name(change), token));
-            RemoteCreationIntent legacy = RemoteCreationIntent.Decode(prepared.Value) with { NativeCreateStarted = null };
+            RemoteCreationIntent legacy = RemoteCreationIntent.Decode(prepared.Value) with { NativeCreateStarted = null, BatchOwner = null };
             await write.Checkpoints.UpsertAsync(new(prepared.Name, legacy.Encode(), prepared.UpdatedAt), token);
             if (pendingPathObservation)
             {

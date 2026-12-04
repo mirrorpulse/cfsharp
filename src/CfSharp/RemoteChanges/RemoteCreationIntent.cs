@@ -8,7 +8,7 @@ internal sealed record RemoteCreationIntent(
     Guid StoreScope = default, string? RootPath = null, IReadOnlyList<RemoteNamespaceObject>? Parents = null,
     RemoteNamespaceObject? CreatedObject = null, bool PreserveContent = true,
     CloudRemoteConflictDecision? Resolution = null, uint? Attributes = null, byte[]? LocalOperationsFingerprint = null,
-    bool? NativeCreateStarted = null, Guid? ResolutionConflictId = null)
+    bool? NativeCreateStarted = null, Guid? ResolutionConflictId = null, RemoteCreationBatchOwner? BatchOwner = null)
 {
     internal const string Prefix = "cfsharp/remote-creation/v1";
     internal const string ObservationsPrefix = "cfsharp/remote-creation-observations/v1";
@@ -49,9 +49,15 @@ internal sealed record RemoteCreationIntent(
         {
             throw new InvalidDataException("The creation lacks a resolution to bind to this conflict.");
         }
+        if (BatchOwner is { } owner && (Parents is null || !NativeCreateStarted.HasValue ||
+            ResolutionConflictId.GetValueOrDefault() != Guid.Empty || Resolution.HasValue != ResolutionConflictId.HasValue ||
+            owner.EntryIndex < 0 || owner.Fingerprint.Length != 32))
+        {
+            throw new InvalidDataException("The creation has invalid original batch ownership.");
+        }
         using MemoryStream stream = new();
         using BinaryWriter writer = new(stream, CloudDirectoryEvidenceCodec.Utf8, leaveOpen: true);
-        writer.Write(Parents is null ? 1 : ResolutionConflictId.HasValue ? 6 : NativeCreateStarted.HasValue ? 5 : 4);
+        writer.Write(BatchOwner is not null ? 7 : Parents is null ? 1 : ResolutionConflictId.HasValue ? 6 : NativeCreateStarted.HasValue ? 5 : 4);
         writer.Write(RelativePath);
         writer.Write((int)Kind);
         writer.Write(Committed);
@@ -77,7 +83,12 @@ internal sealed record RemoteCreationIntent(
             if (LocalOperationsFingerprint is not { Length: 32 }) { throw new InvalidDataException("The creation preparation lacks its local journal binding."); }
             writer.Write(LocalOperationsFingerprint);
             if (NativeCreateStarted is bool started) { writer.Write(started); }
-            if (ResolutionConflictId is Guid conflictId) { writer.Write(conflictId.ToByteArray()); }
+            if (BatchOwner is { } batch)
+            {
+                writer.Write(batch.EntryIndex);
+                writer.Write(batch.Fingerprint);
+            }
+            else if (ResolutionConflictId is Guid conflictId) { writer.Write(conflictId.ToByteArray()); }
         }
         long preparedLength = stream.Length;
         if (Parents is not null && CreatedObject is null)
@@ -107,7 +118,7 @@ internal sealed record RemoteCreationIntent(
             using MemoryStream stream = new(bytes.ToArray(), writable: false);
             using BinaryReader reader = new(stream, CloudDirectoryEvidenceCodec.Utf8);
             int version = reader.ReadInt32();
-            if (version is < 1 or > 6)
+            if (version is < 1 or > 7)
             {
                 throw new InvalidDataException("Unsupported remote creation intent version.");
             }
@@ -180,15 +191,20 @@ internal sealed record RemoteCreationIntent(
                 throw new InvalidDataException("The creation attempt state is invalid.");
             }
             bool? nativeCreateStarted = attempt.HasValue ? attempt == 1 : null;
-            Guid? conflictId = version >= 6 ? new Guid(reader.ReadBytes(16)) : null;
+            // A batch-owned resolution is inline. Standalone conflict IDs use version 6.
+            Guid? conflictId = version == 6 ? new Guid(reader.ReadBytes(16)) :
+                version == 7 && resolution.HasValue ? Guid.Empty : null;
             if (conflictId.HasValue && resolution is null)
             { throw new InvalidDataException("The creation conflict has no original resolution."); }
+            RemoteCreationBatchOwner? batch = version == 7 ? new(reader.ReadInt32(), reader.ReadBytes(32)) : null;
+            if (batch is { } owner && (owner.EntryIndex < 0 || owner.Fingerprint.Length != 32))
+            { throw new InvalidDataException("The creation has invalid original batch ownership."); }
             if (stream.Position != stream.Length || fingerprint.Length != 32)
             {
                 throw new InvalidDataException("Invalid creation evidence boundary.");
             }
             return new(path, kind, identity, fingerprint, committed, scope, root, parents, created, preserve, resolution, attributes, operations,
-                nativeCreateStarted, conflictId);
+                nativeCreateStarted, conflictId, batch);
         }
         catch (Exception exception) when (exception is EndOfStreamException or ArgumentException or NotSupportedException or FormatException)
         {
@@ -204,4 +220,10 @@ internal sealed record RemoteCreationIntent(
 
     internal static CloudPlaceholderIdentity EchoIdentity(CloudEchoSuppressionState suppression) =>
         CloudPlaceholderIdentity.Decode(suppression.Payload.Span[EchoMarker.Length..]);
+}
+
+internal sealed record RemoteCreationBatchOwner(int EntryIndex, byte[] Fingerprint)
+{
+    internal bool Matches(CloudRemoteChangeBatch batch, int entryIndex) =>
+        EntryIndex == entryIndex && Fingerprint.AsSpan().SequenceEqual(batch.Fingerprint.Span);
 }

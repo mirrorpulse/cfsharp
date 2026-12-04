@@ -69,7 +69,7 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<(RemoteCreationIntent? Pending, bool Reconciled, bool IdentityProtected)> ReadRemoteCreationReplayAsync(
-        CloudRemoteChange change, CancellationToken cancellationToken)
+        CloudRemoteChange change, RemoteChangeRequest? request, CancellationToken cancellationToken)
     {
         await using ICloudStateTransaction transaction = await _stateStore!
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -80,6 +80,7 @@ public sealed partial class CloudFileSystem
                 .ConfigureAwait(false) is not null;
             return (null, reconciled, false);
         }
+        RequireRemoteCreationBatchOwner(pending, request?.Batch, request?.EntryIndex ?? -1);
         bool identityProtected = pending is { NativeCreateStarted: false, CreatedObject: null } &&
             pending.ResolutionConflictId.GetValueOrDefault() == Guid.Empty &&
             await RequiresRemoteCreationReconciliationAsync(transaction, pending.Identity.ItemId, pending.Identity.RemoteId, cancellationToken)
@@ -113,10 +114,18 @@ public sealed partial class CloudFileSystem
         return intent;
     }
 
+    private static void RequireRemoteCreationBatchOwner(RemoteCreationIntent? intent, CloudRemoteChangeBatch? batch, int entryIndex)
+    {
+        if (intent?.BatchOwner is { } owner && (batch is null || !owner.Matches(batch, entryIndex)))
+        {
+            throw new IOException("The pending creation belongs to its original batch and entry ordinal.");
+        }
+    }
+
     private async ValueTask<RemoteEntryOutcome> CreateRemotePlaceholderCoordinatedAsync(
         CloudRemoteChange change, Guid itemId, CloudRemoteApplyOptions options,
         RemoteCreationIntent? pending, CloudRemoteChange original,
-        CloudRemoteConflictDecision? resolution, Guid? resolutionConflictId, CancellationToken cancellationToken)
+        CloudRemoteConflictDecision? resolution, Guid? resolutionConflictId, RemoteChangeRequest? request, CancellationToken cancellationToken)
     {
         string fullPath = ToFullPath(change.RelativePath);
         using CloudFileSystemOperationLease operation = await AcquireOperationAsync(
@@ -166,7 +175,8 @@ public sealed partial class CloudFileSystem
                 LocalOperationsFingerprint: RemoteNamespaceEvidence.FingerprintOperations(
                     await ReadValidatedRemoteLocalOperationsAsync(preparation, itemId, int.MaxValue, cancellationToken).ConfigureAwait(false)),
                 NativeCreateStarted: false,
-                ResolutionConflictId: resolution is null ? null : resolutionConflictId ?? Guid.Empty);
+                ResolutionConflictId: resolution is null ? null : resolutionConflictId ?? Guid.Empty,
+                BatchOwner: request is null ? null : new(request.EntryIndex, request.Batch.Fingerprint.ToArray()));
             await preparation.Checkpoints.UpsertAsync(new(name, intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
             await preparation.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -192,6 +202,7 @@ public sealed partial class CloudFileSystem
         await using ICloudStateTransaction transaction = await _stateStore!
             .BeginTransactionAsync(CancellationToken.None).ConfigureAwait(false);
         intent = (await ReadRemoteCreationIntentCoreAsync(transaction, original, CancellationToken.None).ConfigureAwait(false))!;
+        RequireRemoteCreationBatchOwner(intent, request?.Batch, request?.EntryIndex ?? -1);
         if (await HasRemoteCreationCollisionAsync(transaction, change, intent, CancellationToken.None).ConfigureAwait(false))
         {
             throw new IOException("The original creation projection is blocked by incompatible live ownership; retain its preparation.");
@@ -526,11 +537,9 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private async ValueTask<RemoteCreationOutcomeLease?> HoldRemoteCreationOutcomeAsync(
-        ICloudStateTransaction transaction, CloudRemoteChange change, CancellationToken cancellationToken)
+    private async ValueTask<RemoteCreationOutcomeLease> HoldRemoteCreationOutcomeAsync(
+        ICloudStateTransaction transaction, CloudRemoteChange change, RemoteCreationIntent intent, CancellationToken cancellationToken)
     {
-        RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
-        if (intent is null) { return null; }
         change = intent.EffectiveChange(change);
         CloudItemState? state = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
         if (!intent.Committed || state is null || state.IsTombstone || state.RemoteId != change.RemoteId ||

@@ -327,6 +327,67 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ResegmentedBatchCannotConsumeTheOriginalCreationPreparation(bool originalHasPrefix, bool resegmentedHasPrefix)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory: originalHasPrefix || resegmentedHasPrefix);
+        CloudRemoteChangeBatch successor = root.SuccessorBatch;
+        CloudRemoteChange change = Assert.Single(successor.Changes);
+        CloudRemoteChange prefix = new("prefix", CloudRemoteChangeKind.MetadataUpdate, "prefix-remote", "v1",
+            CloudItemKind.File, "prefix", metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteChangeBatch original = originalHasPrefix
+            ? new(successor.BatchId, successor.InitialCursor, [prefix, change], successor.FinalCursor)
+            : successor;
+        int originalIndex = originalHasPrefix ? 1 : 0;
+        root.Factory.Boundary = "native-before";
+        CloudRemoteApplyResult interrupted = await root.FileSystem.ApplyRemoteChangesAsync(original);
+        Assert.True(interrupted.RequiresRetry);
+        Assert.Equal(originalIndex, interrupted.AppliedEntryCount);
+        CloudItemSnapshot before = await root.Item.InspectAsync();
+        Assert.NotNull(before.LocalBinding);
+        string name = RemoteCreationIntent.Name(change);
+        byte[] preparation;
+        await using (ICloudStateTransaction capture = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            preparation = Assert.IsType<CloudStateCheckpoint>(await capture.Checkpoints.GetAsync(name)).Value.ToArray();
+            RemoteCreationBatchOwner owner = Assert.IsType<RemoteCreationBatchOwner>(RemoteCreationIntent.Decode(preparation).BatchOwner);
+            Assert.Equal(originalIndex, owner.EntryIndex);
+            Assert.Equal(original.Fingerprint.ToArray(), owner.Fingerprint);
+        }
+        await root.RestartAsync();
+
+        CloudRemoteChangeBatch resegmented = new("resegmented", original.InitialCursor,
+            resegmentedHasPrefix ? [prefix, change] : [change], new byte[] { 4 });
+        int index = resegmentedHasPrefix ? 1 : 0;
+        CloudRemoteApplyResult foreignReplay = await root.FileSystem.ApplyRemoteChangesAsync(resegmented);
+        Assert.True(foreignReplay.RequiresRetry);
+        Assert.Equal(index, foreignReplay.AppliedEntryCount);
+        Assert.Contains("original batch", Assert.IsType<IOException>(foreignReplay.Entries[index].Error).Message);
+        IOException rejected = await Assert.ThrowsAsync<IOException>(() =>
+            root.FileSystem.ReconcileRemoteCreationAsync(resegmented, index).AsTask());
+        Assert.Contains("original batch", rejected.Message);
+        await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            Assert.Equal(preparation, Assert.IsType<CloudStateCheckpoint>(await verify.Checkpoints.GetAsync(name)).Value.ToArray());
+            Assert.Null(await verify.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledName(change)));
+            CloudRemoteBatchState foreign = Assert.IsType<CloudRemoteBatchState>(await verify.RemoteBatches.GetAsync(resegmented.BatchId));
+            Assert.Equal(index, foreign.AppliedEntryCount);
+            Assert.Equal(foreignReplay.SafeCursor.ToArray(), foreign.Cursor.ToArray());
+        }
+
+        CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(original, originalIndex);
+        Assert.False(closed.RequiresRetry);
+        Assert.Equal(original.FinalCursor.ToArray(), closed.SafeCursor.ToArray());
+        Assert.Single(closed.ConflictIds);
+        Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, closed.Entries[originalIndex].Conflict!.Reason);
+        CloudItemSnapshot after = await root.Item.InspectAsync();
+        Assert.Equal(before.LocalBinding, after.LocalBinding);
+        Assert.Equal(before.PlaceholderIdentity.ToArray(), after.PlaceholderIdentity.ToArray());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LostNativeReceiptDoesNotAdoptAnUnprovenMatchingPlaceholder(bool directory)

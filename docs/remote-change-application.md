@@ -554,6 +554,9 @@ individual paths also have a bounded UTF-8 representation.
 
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
+New batch intents also retain the immutable batch fingerprint and entry ordinal. Replay and
+explicit reconciliation require that original entry, including for inline conflict resolutions.
+Older preparations remain readable with their original single-change evidence.
 The first protected native creation checks the target again for local observations that committed
 after preparation. A pending observation at an empty target records a `Metadata` conflict.
 Before the first protected attempt, a `Created` notification at the prepared path retains an

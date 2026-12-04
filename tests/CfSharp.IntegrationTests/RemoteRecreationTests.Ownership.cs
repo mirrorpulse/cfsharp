@@ -85,7 +85,7 @@ public sealed partial class RemoteRecreationTests
             if (legacyPreparation)
             {
                 // Before v5, an explicit rejection left the original preparation with no attempt flag.
-                RemoteCreationIntent legacy = retained with { NativeCreateStarted = null };
+                RemoteCreationIntent legacy = retained with { NativeCreateStarted = null, BatchOwner = null };
                 await state.Checkpoints.UpsertAsync(new(checkpointName, legacy.Encode(), pending.UpdatedAt), token);
                 await state.CommitAsync(token);
             }

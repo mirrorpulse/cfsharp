@@ -14,7 +14,7 @@ public sealed partial class CloudFileSystem
     /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, the preparation
     /// has a native receipt, or an unstarted preparation has no retained or current evidence of an identity overlap.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
-    /// <exception cref="IOException">The namespace changed or could not be verified during inspection.</exception>
+    /// <exception cref="IOException">The preparation belongs to another batch entry or the namespace could not be verified during inspection.</exception>
     /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
     /// <exception cref="ObjectDisposedException">The owner is stopping or disposed.</exception>
     /// <exception cref="OperationCanceledException">Cancellation was observed before the transaction completed.</exception>
@@ -60,7 +60,7 @@ public sealed partial class CloudFileSystem
             {
                 RemoteCreationIntent? abandoned = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken,
                     ignoreMismatchedChange: true).ConfigureAwait(false);
-                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null } &&
+                if (abandoned is { Resolution: not null, ResolutionConflictId: null, CreatedObject: null, BatchOwner: null } &&
                     await RequiresRemoteCreationArchiveAsync(transaction, abandoned, cancellationToken).ConfigureAwait(false))
                 {
                     return await CloseUnresolvedRemoteCreationAsync(transaction, batch, progress, entryIndex, abandoned, cancellationToken)
@@ -72,6 +72,7 @@ public sealed partial class CloudFileSystem
             { throw new InvalidOperationException("The creation is not the next entry in the original batch."); }
 
             RemoteCreationIntent? intent = await ReadRemoteCreationIntentCoreAsync(transaction, change, cancellationToken).ConfigureAwait(false);
+            RequireRemoteCreationBatchOwner(intent, batch, entryIndex);
             if (intent is null || intent.CreatedObject is not null)
             { throw new InvalidOperationException("The upsert has no unresolved creation without a native receipt. Use ordinary replay."); }
             if (intent.ResolutionConflictId is Guid ownerId && ownerId != Guid.Empty)
