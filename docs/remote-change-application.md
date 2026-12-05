@@ -108,7 +108,7 @@ The official SQLite store upgrades to schema 5 to prevent older versions from ig
 
 ## Recovering remote file moves (CF-007)
 
-File moves and case-only file renames submitted in an immutable batch now retain a versioned
+File moves, including case-only renames and exact-path moves, retain a versioned
 preparation before namespace mutation. Replay the **same batch**, including its ID, entry order,
 fingerprint, IDs, paths, opaque revisions, and cursor envelope. Keep the original
 `PreserveUnsynchronizedLocalContent`, `SuppressLocalEcho`, echo lifetime, and observation count.
@@ -129,10 +129,29 @@ Replay authenticates the preparation **before** applying ordinary stale-revision
 | Durable/native boundary | Replay behavior |
 | --- | --- |
 | Preparation committed, original object still at source | Revalidate original conditions and issue the original rename. |
+| Local observation requires reconciliation and the original object is still at the source | Keep the object and its local journal, even if the local write changed its length, write time, or in-sync state. Retire the preparation when the `Metadata` conflict and batch progress commit. |
 | Original object at exact target, item projection not committed | Verify original binding, identity, metadata, ancestry, and local journal; commit path/revision together without another rename. |
 | Item projection committed, original batch outcome missing | Revalidate the same object and projected state; commit the missing original outcome without another rename. |
 | Outcome committed, reply lost | Read the original committed prefix and return `AlreadyApplied`. |
 | Object, ancestry, state, or local work changed | Return `Failed` with `Error`, `RequiresRetry=true`, and the unchanged safe prefix. Retain evidence for reconciliation; do not manufacture a stale conflict. |
+
+A content notification at either endpoint of a pending file move retains an unbound journal
+entry and reconciliation protection. This includes an equal-length write reported only through
+LastWrite. Replay can then settle a protected move as a conflict once it verifies that the
+original file is still at the source. This also applies when an ordinary object occupies the
+observed target. Replay preserves the target, the source, and the original journal entries.
+A `Created` notification at either endpoint of a prepared file or directory move retains
+an unbound create entry and path protection, including for an empty file or directory. Replay
+can publish a `Metadata` conflict while the original source remains in place. Older file move
+checkpoints for an observed target creation can recover the unbound entry with the same operation ID.
+The original native binding transfers to a durable `Metadata` conflict when a prepared file
+or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
+binding before it can move the source. For a file, an authorized resolution retains its own
+preparation so an interruption can be retried with the same conflict ID. Explicit dismissal of
+an interrupted file resolution leaves both endpoints protected until full reconciliation.
+When a move conflict has no original native evidence, resolving it by conflict ID leaves it
+unresolved. An inline `KeepRemote` for a stale revision can proceed if CfSharp verifies the
+source before the callback and matches the same binding and identity during preparation.
 
 Mismatched policy, store/root, or corrupted preparation is rejected with `InvalidDataException`
 before normalizing progress. A changed batch fingerprint is rejected with `ArgumentException`.
@@ -150,10 +169,19 @@ handles, so NTFS's accumulated close record is included. Replay rejects subseque
 marking the object clean. Before a projected USN exists, recovery requires the original in-sync
 condition under the conservative policy. Thus an early interrupted rename that clears in-sync
 remains explicitly unresolved; roots using `PreserveForSyncEngine` can preserve that proof boundary.
+If ordinary replay cannot verify or finish the original file move, the host can examine the
+namespace and call `ReconcileRemoteFileMoveAsync(originalBatch, entryIndex)` to close the attempt.
+This records `RemoteFileMoveReconciliationRequired` and advances that entry's safe cursor in the
+same transaction that releases the active preparation. Both paths, native objects and local
+journal entries are preserved. Resolve the namespace through a fresh full rescan before acknowledging
+it. `KeepRemote` leaves this conflict unresolved, and dismissal removes its retained move proof.
 The conservative policy rejects nonzero modified content ranges; an explicit force policy retains
 its original dirty content and pending journal without acknowledging or marking them clean.
 
-The path/revision projection and echo suppression commit together. Preparation cleanup and original
+The path/revision projection and echo suppression commit together. Before publishing a file or
+directory move as `Applied`, CfSharp rechecks its projected owner and original native target
+binding. Namespace guards hold the target through the result commit. If validation fails, the
+original safe cursor and move preparation remain available for recovery. Preparation cleanup and original
 outcome/progress commit together. Any pre-commit fault leaves evidence; a late exception after commit
 is resolved by rereading durable state on the next call. Entry storage failures retain a failed,
 retryable prefix and their original exception in `Error`. Outcome storage failures propagate, so a
@@ -167,16 +195,21 @@ and disposal waits for admitted work, including recovery transactions. Use one a
 per root/store. Reopening that pair is supported; simultaneous owners are not a distributed lock.
 No conflict resolver or content-provider callback runs inside the rename/projection transaction.
 
-Local feed observations at either pending path are durably retained and require a full rescan.
-Replay first, reconcile the root, then acknowledge the rescan. Acknowledgement cannot discard a
-pending move. Existing journal rows are never acknowledged by recovery; a changed journal or dirty
-object leaves the operation unresolved. An explicit force policy may retain its original pending
+The feed filters a size observation when it can verify the same clean placeholder. Uncertain local
+feed observations at either pending path are durably retained and require a full rescan. Before its
+first native rename, a protected move checks the source item and both paths within the rename transaction.
+If new protection was recorded after preparation, the resulting `Metadata` conflict is available for
+explicit resolution after publication. Replay first, reconcile the root, then acknowledge the rescan.
+An unfinished file or directory move requires reconciliation in the feed and prevents rescan
+acknowledgement until replay settles the entry. Existing journal rows are never acknowledged by
+recovery. A changed journal or dirty object leaves the operation unresolved. An explicit force policy
+may retain its original pending
 operations while moving, but recovery rejects later operations. This fix conservatively refuses
 to settle a move after later edits instead of clearing or overwriting them.
 
 ### Compatibility and limits
 
-The official SQLite provider upgrades schemas 0–9 in place to **schema 10**, retaining existing
+The official SQLite provider upgrades schemas 0–10 in place to **schema 11**, retaining existing
 repositories and enforcing foreign keys. Schema 9 introduced retained generations at the same path.
 The version check prevents older providers from opening incompatible recovery state. Use matching
 core and provider packages.
@@ -185,10 +218,11 @@ all repositories, preserve opaque checkpoints and their ordinal prefix listing, 
 runtimes themselves. Stores lacking those contracts cannot support this protocol. Only metadata
 queries and synchronous rename occur inside the native/projection transaction.
 
-This recovery protocol covers **files** submitted through `ApplyRemoteChangesAsync`. Directory
-movement keeps its existing subtree/proof APIs; this fix does not claim automatic recovery of a
-directory's missing remote-batch outcome. It does not add a public preparation token or infer an
-outcome from matching present-day paths/revisions. Direct lower-level file moves and explicit
+Remote file and directory moves submitted through `ApplyRemoteChangesAsync` can replay an
+interrupted batch using their durable preparation. For directory moves, replay uses the
+original subtree proof and available parent evidence. Call `ReconcileRemoteDirectoryMoveAsync`
+to close a prepared directory move as a conflict when ordinary replay cannot safely finish it.
+Recovery relies on retained batch and native evidence. Direct lower-level file moves and
 standalone conflict resolutions keep their existing contracts.
 
 Preview.5 file gaps without original preparations remain conservative conflicts. Existing durable
@@ -472,8 +506,103 @@ A same-ID, same-remote-ID resurrection remains an intentional reuse of that iden
 without an ID reuses a matching remote identity; otherwise it allocates a new identity, including
 when only a different remote identity's tombstone is known at that path.
 
+Under the default local preservation policy, an upsert for a live tracked item whose path is
+empty records a Move conflict. A local rename may already have moved the original placeholder
+before its notification was journaled. An unresolved local observation at the upsert path or
+associated with the item takes precedence as a Metadata conflict. The same observation protection
+applies to both paths of a protected remote file or directory Move, even when the placeholder
+still reports in sync.
+After directory preparation, the first native move rechecks protection under the same lock the
+feed uses to publish observations. A pending observation leaves the directory at the source and
+records a `Metadata` conflict.
+If a local rename already assigned the exact destination to another live item, replay verifies
+that the original directory is still at its source and records a `PathCollision` conflict. Both
+objects and the local `Move` entry remain available, and the remote batch advances past the conflict.
+If pending observations, local journal entries, or an out-of-sync placeholder block a move
+before preparation, the conflict has no original native binding. Both an inline `KeepRemote`
+and resolution by conflict ID leave it unresolved. Reconcile the observed paths before issuing
+a fresh move.
+The remote directory rename uses the same native handle for source validation and mutation.
+If the handle cannot authenticate the original directory's native binding, placeholder identity
+and path, the entry remains retryable at the previous safe cursor.
+If the host has examined both paths and elects to abandon an interrupted directory move,
+call `ReconcileRemoteDirectoryMoveAsync(originalBatch, entryIndex)`. The call authenticates
+the original batch and preparation, records a `RemoteDirectoryMoveReconciliationRequired`
+conflict, and commits one entry of progress while retiring the active preparation. It preserves
+the namespace, official item state, local journal, and any newer path-pair index. The result
+does not certify native success. `KeepRemote` cannot perform the move from this conflict.
+Start and acknowledge a fresh full rescan to resume local journal delivery. Use ordinary
+replay when the original move can still be completed.
+Directory preparation also retains the destination parent's native identity. Replay checks it
+before recovery and holds the parent through rename and projection. The same parent evidence
+is used for explicit resolution if the move becomes a conflict. A legacy preparation without
+parent evidence can finish an already-proven rename, or issue a pending rename into its proven
+sync root. A still-unmoved legacy entry targeting a nested directory records a
+`DirectoryMoveRecoveryUnavailable` conflict, which the application can reconcile and dismiss.
+If the prepared destination parent is missing or has been replaced, including by an ordinary
+file, replay can settle the
+entry as `PathCollision` once it verifies the original directory is still at its source and
+its move has no completion receipt. The conflict retains the original parent evidence for
+`KeepRemote`. The batch advances and no longer blocks full-rescan acknowledgement.
+Directory preparation retains the original proof, preservation option, and any inline `KeepRemote`
+authorization for that batch entry. Replay rejects a changed preservation option before moving
+the directory or advancing the cursor. A legacy preparation containing only a proof supports
+protected replay. A newer preparation for the same path pair leaves the original batch proof intact.
+A distinct directory with the same cloud identity cannot satisfy the original native binding.
+When the original directory is still at its exact source and has lost in-sync status, a
+protected move records a `Move` conflict and advances the batch, including when the feed
+is stopped. The conflict retains the original proof. An explicit `KeepRemote` uses it to
+verify the original directory before moving it.
+Dismissal retires the path-pair index if it still selects the conflict's unfinished
+preparation. It preserves the immutable proof and any index for a completed move or
+another preparation, so later local renames can use the appropriate directory binding.
+If the directory preparation exceeds its encoding limits or the filesystem cannot provide
+recovery evidence, the batch records a `DirectoryMoveRecoveryUnavailable` conflict and
+continues. `KeepRemote` leaves this conflict unresolved. Reconcile the current native and
+durable namespace, then use `DismissRemoteConflictAsync`. If a remote move is still needed,
+issue a new batch once the operation can be prepared. The manifest limit is 64 MiB, and
+individual paths also have a bounded UTF-8 representation.
+
 Before native creation, a versioned intent retains the complete original change fingerprint,
 requested identity, root/store scope, parent object bindings and preservation policy.
+New batch intents also retain the immutable batch fingerprint and entry ordinal. Replay and
+explicit reconciliation require that original entry, including for inline conflict resolutions.
+Older preparations remain readable with their original single-change evidence.
+Pending preparations reserve their item ID and remote ID across changes and batches. A new
+birth sharing either key remains retryable at its previous cursor until the original
+preparation is settled. The check also runs before Windows creation for an existing intent.
+After explicit reconciliation, the archived identity protection still prevents duplicate births.
+The first protected native creation checks the target again for local observations that committed
+after preparation. A pending observation at an empty target records a `Metadata` conflict.
+Before the first protected attempt, a `Created` notification at the prepared path retains an
+unbound `Create` and path protection. A rename arriving at the target also retains an unbound
+`Move`, with both historical paths and the original operation ID.
+A verified ordinary file, directory or unrelated cloud placeholder at an observed target also
+records a `Metadata` conflict. A placeholder must have both a different item ID and a different
+remote ID.
+If preparation proves the native call never started, a verified unrelated occupant also
+settles the entry as a `PathCollision` when the feed has no local observation for the target.
+The local object and journal remain available and the batch advances. Replay can restore older
+`Created` and rename observations that were stored only as checkpoints.
+Creation preparation records when the native call may start under either preservation policy.
+If the preparation proves that the native call never started and replay verifies that a
+retained parent was replaced, is missing, or is now an ordinary file, replay records a
+`PathCollision` and retires the preparation. The batch advances while existing local items
+remain untouched. A later explicit resolution can make a new decision for the current path.
+If this attempt marker persists without the original native receipt, replay keeps the cursor at
+the entry even when the target is empty. The object may have moved or been removed after creation.
+An older preparation without an attempt marker or original receipt also leaves native creation
+unresolved. Such a record cannot establish that Windows was never called. If the application
+has independent evidence that the original native call was rejected before creating the object,
+call `ConfirmLegacyRemoteCreationNotAppliedAsync` with the unchanged original change and replay
+the original batch or conflict resolution. The confirmation only restores a replayable
+preparation; the replay still verifies the original parent, target and local work. An empty
+target alone is insufficient because the original object may have been moved. Full rescan
+acknowledgement remains fenced until the replay settles the preparation. Local observations
+alone cannot settle a creation whose native outcome is still unknown.
+An empty path with a live row for the requested identity records a `Move` conflict, including when
+replaying a preparation written by an older producer.
+Conflict publication retires the preparation and preserves any journaled local observations.
 The same record seals an inline KeepRemote/KeepBoth decision and its effective identity/path
 against the original immutable request. Reopen reuses that authorization without rerunning the
 resolver or allocating another copy identity. Preparation reserves the later native receipt's
@@ -493,11 +622,57 @@ native object and public projection inside the transaction before consuming the 
 advancing progress. These operations do not read provider content.
 Namespace read guards do not require DELETE permission on a newly created file or directory.
 
-Cancellation before native mutation leaves no successful prefix. After native success, receipt
+Cancellation before native mutation leaves no successful prefix. When a running call can establish
+that it never invoked Windows, it can undo its own attempt marker before returning the error.
+The same preparation remains replayable if Windows explicitly rejected creation without a create
+USN, including a base-directory permission failure before processing any entry. The call still
+reports the original native error and retains the preceding safe cursor.
+After native success, receipt
 and projection commits ignore cancellation; the caller may need to replay outcome publication.
 Native creation and the state store are separate resources. A hard kill or lost native-receipt
 commit can leave a placeholder without durable original-object proof. That gap remains unresolved,
 even if its identity matches, instead of adopting a possibly substituted object or creating again.
+The application can call `ReconcileRemoteCreationAsync(batch, entryIndex)` to close that entry as a
+durable `RemoteCreationReconciliationRequired` conflict. The call is also applicable when the
+attempt marker may have committed just before process exit and the native outcome is unknown.
+If the native receipt is durable, the same call can close the entry after confirming that
+the object, parent, or durable local state fails ordinary replay validation. This includes a
+last-write time change on the original object. Closure archives the original receipt and
+retires the creation echo ticket if projection committed. Use ordinary replay when those
+checks still pass. A native query failure leaves the preparation available for retry.
+If a junction or another unsupported reparse point obstructs the prepared parent chain or target,
+explicit closure archives the preparation and protects its identities. The guarded path walk
+stops at that component. This applies to attempted, receipted, and unstarted preparations.
+An undecodable Cloud Files placeholder at the prepared target also permits explicit closure.
+Closure preserves that object and protects the intended creation's item ID and remote ID.
+Without an obstruction, an unstarted preparation requires retained identity protection
+or verification that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
+verified overlap before reporting the retryable error, including when the target's parent
+has been replaced. That evidence still permits explicit
+closure after the occupant moves, and replay retains the original safe cursor until closure.
+Explicit closure preserves the occupant and its identity. Use ordinary replay for an empty or
+unrelated target when the preparation has no recorded overlap.
+Explicit closure advances only the current entry and leaves native objects, official rows and the
+local journal intact. The preparation is archived outside the active recovery fence. Archiving
+checks for a placeholder sharing either identifier at the prepared path, including when the
+original attempt has no receipt. A verified overlap protects both the intended and observed
+item IDs and remote IDs from another native birth, including after conflict dismissal.
+Repeat the unchanged call to read the durable prefix after an uncertain commit. Start a fresh
+full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
+For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use
+`DismissRemoteConflictAsync` with the original conflict ID. Dismissal closes the creation
+preparation and conflict together and preserves native objects. If creation may have run, a supported
+obstruction blocks the path, or the target contains a verified placeholder sharing the prepared item ID
+or remote ID, dismissal archives the preparation and retains its identity against another birth. A related placeholder
+observed during a resolution retry continues to protect the identity if it moves before dismissal.
+For a preparation from an older owner that already dismissed the conflict, call
+`ReconcileRemoteCreationAsync` with the exact original batch and entry. It closes the retained
+resolution at the already processed cursor. This covers a native receipt left by preview.16
+after dismissal, whether the placeholder remains at the original path or has moved. A matching
+conflict that is still open retains its preparation and can be handled by conflict ID.
+Legacy confirmation can also leave an unstarted preparation eligible for closure when a
+related placeholder occupies the target. After archiving a preparation, complete a fresh
+full rescan before resuming local journal delivery.
 The guards authenticate namespace objects; they do not claim atomic exclusion of arbitrary future
 external metadata writes. Late path-only Delete notifications with a present successor require
 reconciliation instead of tombstoning the successor. Old journal and ACK identities remain bound

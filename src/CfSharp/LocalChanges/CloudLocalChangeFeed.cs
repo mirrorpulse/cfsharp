@@ -41,14 +41,9 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly Func<IReadOnlyList<CloudItemOperationScope>, CancellationToken, ValueTask<IDisposable>>? _acquireAttributeOperation;
     private readonly CloudSecurityInspection? _securityInspection;
     private readonly CloudMetadataEchoAuthority? _metadataEchoAuthority;
+    private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
-    private readonly Channel<bool> _availability = Channel.CreateUnbounded<bool>(
-        new UnboundedChannelOptions
-        {
-            SingleReader = false,
-            SingleWriter = false,
-            AllowSynchronousContinuations = false,
-        });
+    private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource<object?> _disposeCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -184,6 +179,9 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         while (true)
         {
             ThrowIfFailed();
+            // All readers of the same durable snapshot share its wake-up. Capture it
+            // before reading state so publication cannot slip between the read and wait.
+            Task<bool>? availability = Volatile.Read(ref _availability)?.Task;
             // Capture the deadline before reading the receipts. If another reader
             // prunes the grant during this read, we still wake by its deadline.
             long? metadataExpiration = _metadataEchoAuthority?.GetNextExpirationTimestamp();
@@ -193,11 +191,11 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
             LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken)
                 .ConfigureAwait(false);
-            bool recovery = await RequiresCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
+            bool recovery = await RequiresNamespaceReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
                 await RequiresMetadataReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
             IReadOnlyList<CloudOperationJournalEntry> operations = await transaction.Operations
                 .ListAsync(_options.BatchSize, cancellationToken).ConfigureAwait(false);
-            int validatedCount = await ValidatedMetadataPrefixLengthAsync(transaction, operations, cancellationToken).ConfigureAwait(false);
+            int validatedCount = await ValidatedObservationPrefixLengthAsync(transaction, operations, cancellationToken).ConfigureAwait(false);
             await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
             ThrowIfFailed();
             // Persistence can clear HasUnpersistedLoss after this snapshot was read. Capture
@@ -219,7 +217,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
             try
             {
-                await WaitForAvailabilityAsync(metadataExpiration, cancellationToken).ConfigureAwait(false);
+                await WaitForAvailabilityAsync(availability, metadataExpiration, cancellationToken).ConfigureAwait(false);
             }
             catch (ChannelClosedException)
             {
@@ -256,7 +254,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Acknowledges local operations and optionally records the remote revision confirmed after
-    /// upload. The journal removal and revision update commit atomically.
+    /// upload. The journal removal, bound content observation boundary, and revision update
+    /// commit atomically.
     /// </summary>
     /// <param name="acknowledgements">Operation acknowledgements from a delivered batch.</param>
     /// <param name="cancellationToken">Token that cancels before the acknowledgement commits.</param>
@@ -281,6 +280,15 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         // metadata recovery verifies and repairs. Order these writes on custom stores too.
         using IDisposable? publication = values.Any(value => value.RemoteRevision is not null)
             ? await AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null;
+        // Parallel transactions must not let an ACK for an older operation replace a
+        // newer content boundary. Do not take the publication lock for revisionless ACKs.
+        await _acknowledgementGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { await CommitAcknowledgementsAsync(values, cancellationToken).ConfigureAwait(false); }
+        finally { _acknowledgementGate.Release(); }
+    }
+
+    private async ValueTask CommitAcknowledgementsAsync(CloudLocalChangeAcknowledgement[] values, CancellationToken cancellationToken)
+    {
         await using ICloudStateTransaction transaction = await _stateStore
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         foreach (CloudLocalChangeAcknowledgement acknowledgement in values)
@@ -290,9 +298,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 .ConfigureAwait(false);
             if (operation is not null)
             {
-                if (await ValidatedMetadataPrefixLengthAsync(transaction, [operation], cancellationToken).ConfigureAwait(false) == 0)
+                if (await ValidatedObservationPrefixLengthAsync(transaction, [operation], cancellationToken).ConfigureAwait(false) == 0)
                 {
-                    throw new InvalidOperationException("The local metadata observation has not completed validation.");
+                    throw new InvalidOperationException("The local observation has not completed validation.");
+                }
+                if (operation.Kind == CloudStateOperationKind.ContentUpdate && operation.ItemId is Guid contentItemId)
+                {
+                    await RecordAcknowledgedContentTimeAsync(transaction, operation, contentItemId, cancellationToken).ConfigureAwait(false);
                 }
                 if (acknowledgement.RemoteRevision is not null && operation.ItemId is Guid itemId)
                 {
@@ -402,11 +414,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         {
             throw new InvalidOperationException("Capture a boundary with BeginFullRescan before reconciling pending remote metadata.");
         }
-        IReadOnlyList<CloudStateCheckpoint> creations = await transaction.Checkpoints
-            .ListAsync(RemoteCreationIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        if (creations.Count != 0 ||
-            (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false)).Count != 0 ||
-            (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false)).Count != 0)
+        if (await HasPendingRemoteNamespaceRecoveryAsync(transaction, cancellationToken).ConfigureAwait(false))
         {
             throw new InvalidOperationException("Replay pending remote creations, moves and deletions before acknowledging reconciliation.");
         }
@@ -465,6 +473,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// <param name="expiresAt">UTC time after which the suppression is ignored.</param>
     /// <param name="itemId">Known item identity, when available.</param>
     /// <param name="cancellationToken">Token that cancels before the suppression commits.</param>
+    /// <remarks>
+    /// A placeholder file is eligible for content suppression only while in sync with no
+    /// modified data. A Size notice filtered as clean does not spend the ticket.
+    /// An ordinary file with a tracked owner must match the owner's native file ID.
+    /// A content notification for a missing path does not spend the ticket.
+    /// </remarks>
     /// <exception cref="NotSupportedException">Metadata suppression requires an explicit remote attribute provenance policy.</exception>
     public async ValueTask SuppressProviderEchoAsync(
         CloudStateOperationKind kind,
@@ -498,6 +512,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     /// <param name="cancellationToken">Token that cancels before the suppression commits.</param>
     /// <remarks>
     /// Independent Windows security and attribute notifications do not consume path/kind tickets.
+    /// A placeholder file is eligible for content suppression only while in sync with no
+    /// modified data. A Size notice filtered as clean does not spend the ticket.
+    /// An ordinary file with a tracked owner must match the owner's native file ID.
+    /// A content notification for a missing path does not spend the ticket.
     /// For remote metadata, use <see cref="CloudRemoteApplyOptions.AttributeEchoPolicy"/> and its
     /// explicit caller-coordination contract. Existing metadata tickets never authorize suppression.
     /// </remarks>
@@ -658,7 +676,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     private void CompleteDispose()
     {
-        _availability.Writer.TryComplete();
+        CloseAvailability();
         _shutdown.Dispose();
         if (!HasUnpersistedLoss)
         {
@@ -719,7 +737,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 // Preserve the worker's original failure when the store also cannot record loss.
             }
             Interlocked.CompareExchange(ref _failure, exception, null);
-            _availability.Writer.TryComplete();
+            CloseAvailability();
         }
     }
 
@@ -783,11 +801,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     cancellationToken).ConfigureAwait(false);
                 break;
             case LocalChangeSourceAction.Modified:
+            case LocalChangeSourceAction.SizeModified:
                 await PersistChangeAsync(
                     CloudLocalChangeKind.ContentUpdate,
                     sourceEvent.RelativePath,
                     previousRelativePath: null,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    sizeChange: sourceEvent.SizeChange).ConfigureAwait(false);
                 break;
             case LocalChangeSourceAction.SecurityModified:
             case LocalChangeSourceAction.AttributesModified:
@@ -816,12 +836,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         string relativePath,
         string? previousRelativePath,
         CancellationToken cancellationToken,
-        LocalChangeSourceEvent? securityObservation = null)
+        LocalChangeSourceEvent? securityObservation = null,
+        LocalSizeChange? sizeChange = null)
     {
         CloudItemPath path;
         try
         {
-            path = securityObservation is null
+            path = securityObservation is null && sizeChange is null
                 ? CloudItemPathResolver.Resolve(_syncRootPath, relativePath, allowRoot: false)
                 : CloudItemPathResolver.ResolveLexically(_syncRootPath, relativePath, allowRoot: false);
         }
@@ -868,9 +889,9 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 ? await AcquireSecurityOperationAsync(path, securityObservation.Value, cancellationToken).ConfigureAwait(false)
                 : null;
             await PersistChangeAttemptAsync(kind, path, previousPath, operationId, observedAt, null,
-                cancellationToken, securityObservation).ConfigureAwait(false);
+                cancellationToken, securityObservation, sizeChange).ConfigureAwait(false);
         }
-        catch (CloudNamespaceObservationUncertainException exception)
+        catch (CloudNamespaceObservationUncertainException exception) when (sizeChange is null)
         {
             // Reuse the observation identity whether the original transaction rolled back
             // or staged the observation before a late native check failed.
@@ -919,22 +940,41 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     private async ValueTask PersistChangeAttemptAsync(CloudLocalChangeKind kind, CloudItemPath path,
         CloudItemPath? previousPath, Guid operationId, DateTimeOffset observedAt, bool? uncertainDirectory,
-        CancellationToken cancellationToken, LocalChangeSourceEvent? securityObservation = null)
+        CancellationToken cancellationToken, LocalChangeSourceEvent? securityObservation = null, LocalSizeChange? sizeChange = null)
     {
         using IDisposable? publication = await AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
-        StagedSecurityObservation? staged = null;
+        try
+        {
+            await PersistChangeTransactionAsync(kind, path, previousPath, operationId, observedAt, uncertainDirectory,
+                securityObservation, sizeChange, cancellationToken).ConfigureAwait(false);
+        }
+        catch (CloudNamespaceObservationUncertainException exception) when (sizeChange is not null && uncertainDirectory is null)
+        {
+            // Keep publication across rollback or staged validation failure so a queued
+            // remote mutation sees the path protection before entering its final checks.
+            SignalLoss();
+            await PersistChangeTransactionAsync(exception.IsDirectory ? CloudLocalChangeKind.MetadataUpdate : kind,
+                path, previousPath, operationId, observedAt, exception.IsDirectory, securityObservation, sizeChange,
+                cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask PersistChangeTransactionAsync(CloudLocalChangeKind kind, CloudItemPath path,
+        CloudItemPath? previousPath, Guid operationId, DateTimeOffset observedAt, bool? uncertainDirectory,
+        LocalChangeSourceEvent? securityObservation, LocalSizeChange? sizeChange, CancellationToken cancellationToken)
+    {
+        IStagedObservation? staged = null;
         try
         {
             await using (ICloudStateTransaction transaction = await _stateStore.BeginTransactionAsync(cancellationToken).ConfigureAwait(false))
             {
                 staged = await PersistChangeCoreAsync(transaction, kind, path, previousPath, operationId, observedAt,
-                    uncertainDirectory, securityObservation, cancellationToken).ConfigureAwait(false);
+                    uncertainDirectory, securityObservation, sizeChange, cancellationToken).ConfigureAwait(false);
             }
 
             if (staged is not null)
             {
-                staged.Projection.Validate();
-                await PublishValidatedSecurityObservationAsync(staged.Entry, staged.Projection, staged.Observation, cancellationToken).ConfigureAwait(false);
+                await staged.PublishAsync(this, cancellationToken).ConfigureAwait(false);
             }
         }
         finally
@@ -943,9 +983,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         }
     }
 
-    private async ValueTask<StagedSecurityObservation?> PersistChangeCoreAsync(ICloudStateTransaction transaction,
+    private async ValueTask<IStagedObservation?> PersistChangeCoreAsync(ICloudStateTransaction transaction,
         CloudLocalChangeKind kind, CloudItemPath path, CloudItemPath? previousPath, Guid operationId, DateTimeOffset observedAt,
-        bool? uncertainDirectory, LocalChangeSourceEvent? securityObservation, CancellationToken cancellationToken)
+        bool? uncertainDirectory, LocalChangeSourceEvent? securityObservation, LocalSizeChange? sizeChange,
+        CancellationToken cancellationToken)
     {
         LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken)
             .ConfigureAwait(false);
@@ -958,19 +999,63 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             : await transaction.Items.GetByRelativePathAsync(previousPath.Value.RelativePath, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<CloudStateCheckpoint> creations = await transaction.Checkpoints
             .ListAsync(RemoteCreationIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        bool pendingCreation = creations.Select(value => RemoteCreationIntent.Decode(value.Value)).Any(intent =>
+        RemoteCreationIntent[] pendingCreations = creations.Select(value => RemoteCreationIntent.Decode(value.Value)).Where(intent =>
             string.Equals(intent.RelativePath, path.RelativePath, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(intent.RelativePath, previousPath?.RelativePath, StringComparison.OrdinalIgnoreCase));
-        IReadOnlyList<CloudStateCheckpoint> moves = await transaction.Checkpoints
-            .ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false);
-        bool pendingMove = moves.Select(value => RemoteMoveIntent.Decode(value.Value)).Any(intent =>
+                string.Equals(intent.RelativePath, previousPath?.RelativePath, StringComparison.OrdinalIgnoreCase)).ToArray();
+        bool pendingCreation = pendingCreations.Length != 0;
+        RemoteMoveIntent[] moves = (await transaction.Checkpoints
+            .ListAsync(RemoteMoveIntent.Prefix, cancellationToken).ConfigureAwait(false))
+            .Select(value => RemoteMoveIntent.Decode(value.Value)).ToArray();
+        bool pendingMove = moves.Any(intent =>
             CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, path.RelativePath) ||
             CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, path.RelativePath) ||
             (previousPath is not null && (CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, previousPath.Value.RelativePath) ||
                 CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, previousPath.Value.RelativePath))));
+        bool directoryArrival = kind == CloudLocalChangeKind.Move &&
+            (uncertainDirectory ?? (previous?.Kind == CloudItemKind.Directory || Directory.Exists(path.FullPath)));
+        RemoteDirectoryMoveIntent[] directoryMoves = kind == CloudLocalChangeKind.Create || directoryArrival
+            ? (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken).ConfigureAwait(false))
+                .Select(value => RemoteDirectoryMoveIntent.Decode(value.Value.Span)).ToArray()
+            : [];
+        bool pendingMoveCreation = kind == CloudLocalChangeKind.Create && (pendingMove || directoryMoves.Any(intent =>
+            CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, path.RelativePath) ||
+            CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath)));
+        // A directory rename without local move evidence cannot project durable ownership.
+        // Protect its arrival just as a Create, while leaving the original move's echo
+        // and ordinary tracked file moves on their existing publication paths.
+        bool unboundDirectoryArrival = directoryArrival && previousPath is { } movedFrom && directoryMoves.Any(intent =>
+            intent.PreserveContent && CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath) &&
+            !CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, movedFrom.RelativePath));
+        pendingMove |= pendingMoveCreation || unboundDirectoryArrival;
+        bool unboundCreate = pendingMoveCreation || (kind == CloudLocalChangeKind.Create &&
+            pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false));
+        bool unboundArrival = unboundDirectoryArrival || (kind == CloudLocalChangeKind.Move && previousPath is { } originPath &&
+            (pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false &&
+                CloudDirectoryStateProjection.SamePath(intent.RelativePath, path.RelativePath)) ||
+             moves.Any(intent => intent.RequireInSync &&
+                CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, path.RelativePath) &&
+                !CloudDirectoryStateProjection.SamePath(intent.Object.RelativePath, originPath.RelativePath))));
         IReadOnlyList<CloudStateCheckpoint> deletes = await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken).ConfigureAwait(false);
         bool pendingDelete = deletes.Select(value => RemoteDeleteIntent.Decode(value.Value)).Any(intent =>
             intent.Contains(path.RelativePath) || (previousPath is not null && intent.Contains(previousPath.Value.RelativePath)));
+        SizeObservationBinding? sizeBinding = null;
+        if (sizeChange is { } size && uncertainDirectory is null)
+        {
+            SizeObservationDisposition disposition = current is null
+                ? SizeObservationDisposition.Unbound
+                : InspectSizeObservation(path, current, size, out sizeBinding);
+            if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
+            // The ordered name source establishes ownership. An unbound Size notice also
+            // needs durable path protection when it arrives before remote preparation.
+            // The live dirty ranges may still belong to an acknowledged write. NTFS can
+            // report identical timestamps for that write and an older allocation notice.
+            if (disposition == SizeObservationDisposition.Unbound || pendingCreation || pendingMove || pendingDelete ||
+                (sizeBinding?.ContentObservation is not null && size.ChangeTime <=
+                    await ReadAcknowledgedContentTimeAsync(transaction, AcknowledgedContentName(current!.ItemId), cancellationToken).ConfigureAwait(false)))
+            {
+                throw new CloudNamespaceObservationUncertainException(size.Identity.IsDirectory);
+            }
+        }
         bool uncertainFileContent = false;
         if (kind == CloudLocalChangeKind.ContentUpdate)
         {
@@ -980,13 +1065,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 cancellationToken).ConfigureAwait(false)).Count != 0;
             bool historicalDirectory = await transaction.Checkpoints.GetAsync(RemoteMetadataIntent.DirectoryTimeObservationName(path.RelativePath),
                 cancellationToken).ConfigureAwait(false) is not null;
-            if (!historicalFile && uncertainDirectory is null && Directory.Exists(path.FullPath))
+            if (!historicalFile && uncertainDirectory is null && (sizeChange?.Identity.IsDirectory ?? Directory.Exists(path.FullPath)))
             {
                 kind = CloudLocalChangeKind.MetadataUpdate;
             }
             else
             {
-                uncertainFileContent = historicalFile || historicalDirectory;
+                uncertainFileContent = historicalFile || historicalDirectory || (sizeChange is not null && uncertainDirectory is not null);
             }
         }
         bool metadataObservation = kind == CloudLocalChangeKind.MetadataUpdate &&
@@ -1045,24 +1130,39 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             // Do not assign or relocate a local identity while native remote work is pending. Retain
             // the observation durably and require reconciliation after remote replay; its
             // origin cannot be proved solely from a path, timestamp, or notification kind.
-            bool directoryObservation = !uncertainFileContent && (uncertainDirectory ?? (securityObservation is { } security
+            // An equal-length write can arrive only as a LastWrite notification. Retain
+            // the same protection as for Size while a file move is prepared.
+            bool unboundContent = uncertainFileContent || (pendingMove && kind == CloudLocalChangeKind.ContentUpdate);
+            bool directoryObservation = !unboundContent && (uncertainDirectory ?? (securityObservation is { } security
                     ? security.SecurityIdentity?.IsDirectory ?? current?.Kind == CloudItemKind.Directory
                     : Directory.Exists(path.FullPath)));
             LocalChangePayload uncertain = new(path.RelativePath, previousPath?.RelativePath, directoryObservation, observedAt);
-            if (uncertainFileContent)
+            Guid? originalItemId = null;
+            if (unboundCreate || unboundArrival)
             {
-                await transaction.Operations.EnqueueAsync(new(operationId, CloudStateOperationKind.ContentUpdate, null,
+                await transaction.Operations.EnqueueAsync(new(operationId,
+                    unboundArrival ? CloudStateOperationKind.Move : CloudStateOperationKind.Create, null,
                     uncertain.Encode(), observedAt), cancellationToken).ConfigureAwait(false);
+            }
+            else if (unboundContent)
+            {
+                originalItemId = await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
+                    cancellationToken, CloudStateOperationKind.ContentUpdate).ConfigureAwait(false);
             }
             else if (securityObservation is not null || pendingMetadata)
             {
-                await RetainUnboundSecurityObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
+                await RetainUnboundObservationAsync(transaction, operationId, uncertain.Encode(), observedAt,
                     cancellationToken).ConfigureAwait(false);
             }
-            if (uncertainFileContent || ambiguousDirectoryGeneration)
+            if (unboundContent || ambiguousDirectoryGeneration || unboundCreate || unboundArrival)
             {
-                await RetainMetadataObservationProtectionAsync(transaction.Checkpoints, path.RelativePath, current, observedAt,
-                    cancellationToken).ConfigureAwait(false);
+                await RetainMetadataObservationProtectionAsync(transaction, path.RelativePath, current, originalItemId,
+                    observedAt, cancellationToken).ConfigureAwait(false);
+            }
+            if (unboundArrival && previousPath is { } origin)
+            {
+                await RetainMetadataObservationProtectionAsync(transaction, origin.RelativePath, previous, null,
+                    observedAt, cancellationToken).ConfigureAwait(false);
             }
             if (pendingMetadata)
             {
@@ -1112,7 +1212,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             ? current
             : previous ?? current;
         // A retained uncertain kind must not be reclassified through a rejected namespace.
-        bool directory = uncertainDirectory ?? (observedState?.Kind == CloudItemKind.Directory || Directory.Exists(path.FullPath));
+        bool directory = uncertainDirectory ?? sizeChange?.Identity.IsDirectory ??
+            (observedState?.Kind == CloudItemKind.Directory || Directory.Exists(path.FullPath));
         using DirectoryFeedProjection? directoryProjection = uncertainDirectory is null && kind == CloudLocalChangeKind.Move && previousPath is not null
             ? await TryProjectDirectoryAsync().ConfigureAwait(false) : null;
         if (uncertainDirectory is null && kind == CloudLocalChangeKind.Move && previous is not null && current is not null &&
@@ -1142,9 +1243,30 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     CloudDirectoryStateProjection.SamePath(candidate.RelativePath, path.RelativePath)) &&
                 (await ReadMetadataIntentsAsync(transaction, cancellationToken, observedState.ItemId).ConfigureAwait(false))
                     .Any(intent => intent.Passthrough && !intent.Superseded && intent.Covers(path.RelativePath));
-            suppression = suppressions.FirstOrDefault(candidate => candidate.Kind != CloudStateOperationKind.MetadataUpdate && (RemoteCreationIntent.IsCreationEcho(candidate)
-                ? !bypassCreationContentEcho && MatchesRemoteCreationEcho(candidate, operationKind, path, observedState)
-                : candidate.Matches(operationKind, path.RelativePath, previousPath?.RelativePath, observedState?.ItemId)));
+            ContentEchoTarget? contentEchoTarget = null;
+            suppression = suppressions.FirstOrDefault(MatchesSuppression);
+
+            bool MatchesSuppression(CloudEchoSuppressionState candidate)
+            {
+                if (candidate.Kind == CloudStateOperationKind.MetadataUpdate) { return false; }
+                if (RemoteCreationIntent.IsCreationEcho(candidate))
+                {
+                    return !bypassCreationContentEcho && MatchesRemoteCreationEcho(candidate, operationKind, path, observedState);
+                }
+                if (!candidate.Matches(operationKind, path.RelativePath, previousPath?.RelativePath, observedState?.ItemId))
+                {
+                    return false;
+                }
+                if (operationKind == CloudStateOperationKind.ContentUpdate)
+                {
+                    // A clean Size notice can be the provider's only notification. A
+                    // remaining content ticket must not consume a dirty placeholder's write.
+                    ContentEchoTarget target = contentEchoTarget ??= InspectContentEchoTarget(path, observedState);
+                    return target == ContentEchoTarget.CleanPlaceholder ||
+                        (target == ContentEchoTarget.OrdinaryFile && !candidate.IsRemoteUpsertContentEcho);
+                }
+                return true;
+            }
         }
 
         if (suppression is not null)
@@ -1170,6 +1292,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 observedAt,
                 cancellationToken).ConfigureAwait(false);
             directoryProjection?.Validate();
+            if (sizeBinding is not null) { ValidateSizeObservationBinding(path, sizeBinding); }
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
             directoryProjection?.Validate();
             SignalAvailable();
@@ -1230,13 +1353,23 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             observedAt);
         byte[] encoded = payload.Encode();
         CloudOperationJournalEntry entry = new(operationId, operationKind, itemId, encoded, observedAt);
+        StagedSizeObservation? stagedSize = null;
         if (securityObservation is not null)
         {
-            await RetainUnboundSecurityObservationAsync(transaction, operationId, encoded, observedAt, cancellationToken).ConfigureAwait(false);
+            await RetainUnboundObservationAsync(transaction, operationId, encoded, observedAt, cancellationToken).ConfigureAwait(false);
         }
         else if (await transaction.Operations.GetAsync(operationId, cancellationToken).ConfigureAwait(false) is null)
         {
-            await transaction.Operations.EnqueueAsync(entry, cancellationToken).ConfigureAwait(false);
+            CloudOperationJournalEntry appended = await transaction.Operations.EnqueueAsync(entry, cancellationToken).ConfigureAwait(false);
+            if (sizeBinding is not null)
+            {
+                RequireJournalAssociationUpdates(transaction);
+                // Commit the row and its validation receipt together. The worker
+                // rechecks the binding after the store releases the transaction.
+                await transaction.Checkpoints.UpsertAsync(new(SecurityValidationName(operationId), encoded, observedAt),
+                    cancellationToken).ConfigureAwait(false);
+                stagedSize = new(path, sizeBinding, appended);
+            }
         }
 
         bool requiresRescan = uncertainDirectory is not null || directoryProjection?.RequiresRescan == true;
@@ -1254,6 +1387,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             observedAt,
             cancellationToken).ConfigureAwait(false);
         directoryProjection?.Validate();
+        if (sizeBinding is not null) { ValidateSizeObservationBinding(path, sizeBinding); }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         if (requiresRescan)
         {
@@ -1261,6 +1395,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         }
 
         directoryProjection?.Validate();
+        if (stagedSize is not null) { return stagedSize; }
         SignalAvailable();
         return null;
 
@@ -1327,7 +1462,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     private async ValueTask PublishAsync(LocalChangeSourceEvent sourceEvent)
     {
-        if (sourceEvent.Action is LocalChangeSourceAction.SecuritySubscriptionFailed or LocalChangeSourceAction.AttributeSubscriptionFailed)
+        if (sourceEvent.Action is LocalChangeSourceAction.SecuritySubscriptionFailed or LocalChangeSourceAction.AttributeSubscriptionFailed or
+            LocalChangeSourceAction.SizeSubscriptionFailed)
         {
             if (Interlocked.Exchange(ref _terminalSourceSignaled, 1) != 0) { return; }
             // Fail readers out of band, but close the input only after every subscription
@@ -1337,7 +1473,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             Win32Exception failure = new(sourceEvent.ErrorCode);
             SignalLoss();
             Interlocked.CompareExchange(ref _failure, failure, null);
-            _availability.Writer.TryComplete();
+            CloseAvailability();
             _ = CompleteFailedSourceAsync(failure);
             return;
         }
@@ -1384,8 +1520,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             await RecoverMetadataIntentsAsync(transaction, cancellationToken).ConfigureAwait(false);
         (bool retiredTimeMarkers, bool timeMarkersRequireReconciliation) = await RetireTimeObservationsBeforeStartingAsync(transaction.Checkpoints,
             cancellationToken).ConfigureAwait(false);
-        bool recoveredObservations = await RecoverStagedSecurityObservationsAsync(transaction, cancellationToken).ConfigureAwait(false);
-        if (recoveredObservations || metadataRequiresReconciliation || timeMarkersRequireReconciliation)
+        bool recoveredObservations = await RecoverStagedObservationsAsync(transaction, cancellationToken).ConfigureAwait(false);
+        if (!recoveredObservations && (metadataRequiresReconciliation || timeMarkersRequireReconciliation))
         {
             await UpsertCheckpointAsync(transaction, checkpoint.Observation, true, DateTimeOffset.UtcNow, cancellationToken).ConfigureAwait(false);
         }
@@ -1399,6 +1535,14 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         }
         _nextObservation = checkpoint.Observation;
         Volatile.Write(ref _rescanNoticeDelivered, 0);
+    }
+
+    internal static async ValueTask RetainFullRescanRequirementAsync(ICloudStateTransaction transaction,
+        DateTimeOffset observedAt, CancellationToken cancellationToken)
+    {
+        LocalChangeCheckpoint checkpoint = await ReadCheckpointAsync(transaction, cancellationToken).ConfigureAwait(false);
+        await UpsertCheckpointAsync(transaction, checkpoint.Observation, RequiresFullRescan: true, observedAt, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private static async ValueTask<LocalChangeCheckpoint> ReadCheckpointAsync(
@@ -1446,7 +1590,25 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             payload.ObservedAt);
     }
 
-    private void SignalAvailable() => _availability.Writer.TryWrite(true);
+    internal void SignalAvailable()
+    {
+        lock (_gate)
+        {
+            if (_availability is not { } waiting) { return; }
+            Volatile.Write(ref _availability, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            waiting.TrySetResult(true);
+        }
+    }
+
+    private void CloseAvailability()
+    {
+        lock (_gate)
+        {
+            TaskCompletionSource<bool>? waiting = _availability;
+            Volatile.Write(ref _availability, null);
+            waiting?.TrySetResult(false);
+        }
+    }
 
     private void EnsureStarted()
     {

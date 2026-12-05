@@ -150,6 +150,70 @@ public sealed partial class CloudContentConfirmationTests
         output.WriteLine($"Native attribute observation {observationId}: directory={directory}; placeholder={placeholder}; move={move}; boundary={boundary}; original={before.LocalBinding}; rename succeeded without retry.");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AttributeObservationRechecksPathAfterReadingTheFinalSnapshot(bool directory)
+    {
+        const string relative = "original";
+        AttributeCommitFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "publication-committed") { RelativePath = relative });
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        string path = Path.Combine(fixture.Root, relative);
+        string moved = Path.Combine(fixture.Root, "moved");
+        if (directory) { Directory.CreateDirectory(path); }
+        else { await File.WriteAllBytesAsync(path, [42], token); }
+        CloudItem item = directory ? fixture.System.GetDirectory(relative) : fixture.System.GetFile(relative);
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "attribute-final-snapshot", "revision-1");
+        await item.ConvertToPlaceholderAsync(identity, cancellationToken: token);
+        CloudLocalFileBinding? original = (await item.InspectAsync(token)).LocalBinding;
+        Assert.NotNull(original);
+        LocalChangeSourceEvent observation = await CaptureNativeModificationAsync(fixture.Root, relative, () =>
+        {
+            File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden);
+            return Task.CompletedTask;
+        }, token, LocalChangeSourceAction.AttributesModified);
+
+        ControlledMetadataSource source = new();
+        CloudSecurityInspection inspect = (handle, fullPath, kind, root) =>
+        {
+            LocalCloudItemInspection snapshot = CloudItemInspector.Inspect(handle, fullPath, kind, root);
+            if (factory!.Resume.Task.IsCompleted)
+            {
+                // Replace the path after the last snapshot has read the original handle.
+                Assert.Equal(original, snapshot.LocalBinding);
+                if (directory)
+                {
+                    Directory.Move(path, moved);
+                    Directory.CreateDirectory(path);
+                }
+                else
+                {
+                    File.Move(path, moved);
+                    File.WriteAllBytes(path, [43]);
+                }
+            }
+            return snapshot;
+        };
+        await using CloudLocalChangeFeed feed = CloudLocalChangeFeed.CreateForTesting(fixture.Root, factory!.Store!, new(), source, inspect);
+        await feed.StartAsync(token);
+        Guid operationId;
+        try
+        {
+            await source.EmitAsync(observation);
+            operationId = await factory.Paused.Task.WaitAsync(token);
+        }
+        finally { factory.Resume.TrySetResult(); }
+
+        Assert.True((await feed.ReadBatchAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChange change = Assert.Single((await feed.ReadBatchAsync(token)).Changes);
+        Assert.Equal((operationId, factory.PublishedSequence, relative, (Guid?)null),
+            (change.OperationId, (long?)change.Sequence, change.RelativePath, change.ItemId));
+        Assert.NotEqual(original, (await item.InspectAsync(token)).LocalBinding);
+    }
+
     private sealed class AttributeCommitFactory(string path, string boundary) : ICloudStateStoreFactory
     {
         private readonly string _boundary = boundary;
@@ -157,6 +221,7 @@ public sealed partial class CloudContentConfirmationTests
         private Guid? _committed;
         internal string? RelativePath { get; set; }
         internal ICloudStateStore? Inner { get; private set; }
+        internal ICloudStateStore? Store { get; private set; }
         internal long? PublishedSequence { get; set; }
         internal TaskCompletionSource<Guid> Paused { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -164,7 +229,7 @@ public sealed partial class CloudContentConfirmationTests
         public async ValueTask<ICloudStateStore> OpenAsync(CloudStateStoreContext context, CancellationToken cancellationToken = default)
         {
             Inner = await new SqliteCloudStateStoreFactory(path).OpenAsync(context, cancellationToken);
-            return new AttributeCommitStore(Inner, this);
+            return Store = new AttributeCommitStore(Inner, this);
         }
 
         private async ValueTask PauseAsync(Guid operationId, CancellationToken cancellationToken)

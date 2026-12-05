@@ -19,9 +19,10 @@ public sealed class CloudLocalChangeScanTests
             HashSet<string> deferredPaths = Enumerable.Range(0, 16)
                 .Select(index => $"Offline\\deferred-{index:D2}.txt")
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // Use native creates without a resize so pagination starts with name observations.
             foreach (string path in deferredPaths)
             {
-                await File.WriteAllTextAsync(Path.Combine(first.RootPath, path), "deferred");
+                File.Create(Path.Combine(first.RootPath, path)).Dispose();
             }
 
             await WaitForChangesAsync(first.Feed, changes => deferredPaths.All(path =>
@@ -33,14 +34,14 @@ public sealed class CloudLocalChangeScanTests
             }
 
             Assert.True(deferred.Length >= 16);
-            await File.WriteAllTextAsync(Path.Combine(first.RootPath, "Active", "live.txt"), "active");
-            await File.WriteAllTextAsync(Path.Combine(second.RootPath, "Active", "isolated.txt"), "other root");
+            File.Create(Path.Combine(first.RootPath, "Active", "live.txt")).Dispose();
+            File.Create(Path.Combine(second.RootPath, "Active", "isolated.txt")).Dispose();
             IReadOnlyList<CloudLocalChange> all = await WaitForChangesAsync(first.Feed,
                 changes => changes.Any(change => change.RelativePath == "Active\\live.txt"));
             CloudLocalChange accepted = all.First(change => change.RelativePath == "Active\\live.txt");
             Assert.True(accepted.Sequence > deferred[^1].Sequence);
             Assert.DoesNotContain(all, change => change.RelativePath == "Active\\isolated.txt");
-            // Native notifications can include parent-directory metadata as well as file writes.
+            // Native creates can also produce parent-directory metadata notifications.
             // Treat every captured head operation as deferred and retain its original identity.
             Assert.Equal(deferred.Take(16).Select(row => row.OperationId),
                 all.Take(16).Select(change => change.OperationId));
@@ -84,7 +85,7 @@ public sealed class CloudLocalChangeScanTests
             await using NativeScanRoot root = await NativeScanRoot.OpenAsync(area, "root");
             string before = Path.Combine(root.RootPath, "Active", "before.txt");
             string after = Path.Combine(root.RootPath, "Active", "after.txt");
-            await File.WriteAllTextAsync(before, "local");
+            File.Create(before).Dispose();
             IReadOnlyList<CloudLocalChange> created = await WaitForChangesAsync(root.Feed,
                 changes => changes.Any(change => change.Kind == CloudLocalChangeKind.Create));
             Guid itemId = created.First(change => change.Kind == CloudLocalChangeKind.Create).ItemId!.Value;

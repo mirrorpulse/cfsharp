@@ -36,6 +36,96 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    public async Task ReplaysTheSameBirthAfterWindowsDeniesCreation(bool directory, bool preserveContent, bool legacyPreparation)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChangeBatch batch = root.SuccessorBatch;
+        CloudRemoteApplyOptions options = new() { PreserveUnsynchronizedLocalContent = preserveContent };
+        CloudRemoteChange change = Assert.Single(batch.Changes);
+        string checkpointName = RemoteCreationIntent.Name(change);
+        DirectoryInfo parent = new(Path.Combine(root.FileSystem.SyncRootPath, "Docs"));
+        DirectorySecurity restricted = parent.GetAccessControl(AccessControlSections.Access);
+        RawAcl original = new RawSecurityDescriptor(restricted.GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl!;
+        byte[] originalDacl = new byte[original.BinaryLength];
+        original.GetBinaryForm(originalDacl, 0);
+        using SafeFileHandle restore = OpenFileProbe(parent.FullName, 0x00060000, 7, 0, 3, 0x02200000, 0);
+        Assert.False(restore.IsInvalid);
+        using WindowsIdentity caller = WindowsIdentity.GetCurrent();
+        restricted.AddAccessRule(new FileSystemAccessRule(caller.User!,
+            FileSystemRights.CreateFiles | FileSystemRights.CreateDirectories | FileSystemRights.ChangePermissions,
+            AccessControlType.Deny));
+        // An OWNER RIGHTS entry removes the owner's implicit WRITE_DAC grant.
+        restricted.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-3-4"),
+            FileSystemRights.ChangePermissions, AccessControlType.Deny));
+        parent.SetAccessControl(restricted);
+        try
+        {
+            CloudRemoteApplyResult rejected = await root.FileSystem.ApplyRemoteChangesAsync(batch, options, token);
+            CloudRemoteApplyEntryResult entry = Assert.Single(rejected.Entries);
+            Assert.True(entry.Status == CloudRemoteApplyEntryStatus.Failed, $"Expected native rejection, got {entry.Status}: {entry.Error}");
+            CloudFilesException error = Assert.IsType<CloudFilesException>(entry.Error);
+            Assert.Equal("CloudFileSystem.CreateRemotePlaceholder", error.Operation);
+            Assert.True(error.Win32ErrorCode is 5 or 395, error.Message);
+            Assert.True(rejected.RequiresRetry);
+            Assert.Equal(batch.InitialCursor.ToArray(), rejected.SafeCursor.ToArray());
+            Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, root.Target)));
+            await using ICloudStateTransaction state = await root.Factory.Store!.BeginTransactionAsync(token);
+            CloudStateCheckpoint pending = Assert.IsType<CloudStateCheckpoint>(await state.Checkpoints.GetAsync(checkpointName, token));
+            RemoteCreationIntent retained = RemoteCreationIntent.Decode(pending.Value);
+            Assert.False(retained.NativeCreateStarted);
+            Assert.Null(retained.CreatedObject);
+            if (legacyPreparation)
+            {
+                // Before v5, an explicit rejection left the original preparation with no attempt flag.
+                RemoteCreationIntent legacy = retained with { NativeCreateStarted = null, BatchOwner = null };
+                await state.Checkpoints.UpsertAsync(new(checkpointName, legacy.Encode(), pending.UpdatedAt), token);
+                await state.CommitAsync(token);
+            }
+        }
+        finally
+        {
+            Assert.Equal(0u, SetSecurityInfo(restore, 1, 4, 0, 0, originalDacl, 0));
+        }
+
+        await root.RestartAsync();
+        if (legacyPreparation)
+        {
+            CloudRemoteApplyResult uncertain = await root.FileSystem.ApplyRemoteChangesAsync(batch, options, token);
+            Assert.True(uncertain.RequiresRetry);
+            Assert.Equal(batch.InitialCursor.ToArray(), uncertain.SafeCursor.ToArray());
+            Assert.IsType<IOException>(Assert.Single(uncertain.Entries).Error);
+            CloudRemoteChange different = Assert.Single(root.Birth("successor", root.SuccessorId,
+                "successor-remote", "different", 7, 2, 3).Changes);
+            await Assert.ThrowsAsync<ArgumentException>(() => root.FileSystem
+                .ConfirmLegacyRemoteCreationNotAppliedAsync(different, token).AsTask());
+
+            // The original Windows access-denied result was verified before the owner reopened.
+            Assert.True(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+            Assert.True(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+            Assert.False(Path.Exists(Path.Combine(root.FileSystem.SyncRootPath, root.Target)));
+            await root.RestartAsync();
+        }
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed();
+        await feed.StartAsync(token);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
+        CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(batch, options, token);
+        CloudRemoteApplyEntryResult outcome = Assert.Single(replay.Entries);
+        Assert.True(outcome.Status == CloudRemoteApplyEntryStatus.Applied, $"Replay returned {outcome.Status}: {outcome.Error}");
+        AssertApplied(replay, batch);
+        await root.AssertGenerationsAsync();
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        Assert.False(await root.FileSystem.ConfirmLegacyRemoteCreationNotAppliedAsync(change, token));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MetadataOnlyBirthDoesNotRequireDeletePermissionOnItsNewObject(bool directory)
@@ -55,7 +145,7 @@ public sealed partial class RemoteRecreationTests
             AssertApplied(await root.FileSystem.ApplyRemoteChangesAsync(root.SuccessorBatch), root.SuccessorBatch);
             // Probe DELETE independently: the successful metadata birth must not have relied
             // on a permission the fixture explicitly denies. This open never mutates the object.
-            using SafeFileHandle denied = OpenDeleteProbe(Path.Combine(root.FileSystem.SyncRootPath, root.Target),
+            using SafeFileHandle denied = OpenFileProbe(Path.Combine(root.FileSystem.SyncRootPath, root.Target),
                 0x10080, 3, 0, 3, 0x02200000, 0);
             int error = Marshal.GetLastPInvokeError();
             Assert.True(denied.IsInvalid);
@@ -406,8 +496,12 @@ public sealed partial class RemoteRecreationTests
     }
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial SafeFileHandle OpenDeleteProbe(string path, uint access, uint share, nint security,
+    private static partial SafeFileHandle OpenFileProbe(string path, uint access, uint share, nint security,
         uint disposition, uint flags, nint template);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "SetSecurityInfo")]
+    private static partial uint SetSecurityInfo(SafeFileHandle handle, uint objectType, uint securityInformation,
+        nint owner, nint group, byte[] dacl, nint sacl);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateHardLinkW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]

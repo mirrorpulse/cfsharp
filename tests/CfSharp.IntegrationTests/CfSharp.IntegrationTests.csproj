@@ -26,6 +26,7 @@
 
   <ItemGroup>
     <Compile Include="..\CfSharp.Storage.Sqlite.Tests\PreviewThreeStateFixture.cs" Link="Persistence\PreviewThreeStateFixture.cs" />
+    <Compile Include="..\CfSharp.Tests\Persistence\EmptyCheckpointRepository.cs" Link="Persistence\EmptyCheckpointRepository.cs" />
     <EmbeddedResource Include="..\CfSharp.Storage.Sqlite.Tests\Fixtures\preview3-state.zip" LogicalName="CfSharp.PreviewThreeStateFixture.zip" />
   </ItemGroup>
 </Project>

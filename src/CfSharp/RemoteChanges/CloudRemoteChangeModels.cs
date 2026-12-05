@@ -52,6 +52,25 @@ public enum CloudRemoteConflictReason
 
     /// <summary>An uncertain metadata write was explicitly closed after full reconciliation without certifying native success.</summary>
     RemoteMetadataReconciliationRequired = 8,
+
+    /// <summary>The original directory move exceeds the supported recovery evidence capacity or the filesystem cannot supply the evidence.</summary>
+    /// <remarks>
+    /// The remote directory move performed no native rename. Reconcile the managed namespace
+    /// and dismiss the conflict before issuing a new remote change that can be prepared.
+    /// </remarks>
+    DirectoryMoveRecoveryUnavailable = 9,
+
+    /// <summary>An uncertain native creation was closed without certifying whether the object was created.</summary>
+    /// <remarks>Resolving or dismissing the conflict leaves the original creation identity protected from another native birth.</remarks>
+    RemoteCreationReconciliationRequired = 10,
+
+    /// <summary>An interrupted remote directory move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteDirectoryMoveReconciliationRequired = 11,
+
+    /// <summary>An interrupted remote file move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteFileMoveReconciliationRequired = 12,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>
@@ -506,6 +525,10 @@ public sealed record CloudRemoteApplyOptions
     public int MaximumEntries { get; init; } = 256;
 
     /// <summary>Gets the optional application conflict resolver; null means durable defer.</summary>
+    /// <remarks>
+    /// If local preservation stops a prepared creation or file move before native mutation,
+    /// its conflict is persisted for explicit resolution by conflict ID.
+    /// </remarks>
     public ICloudRemoteConflictResolver? ConflictResolver { get; init; }
 
     internal void Validate()

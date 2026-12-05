@@ -323,7 +323,7 @@ public sealed partial class CloudLocalChangeFeedTests
         bool move = kind == "move";
         bool delete = kind == "delete";
         await using ICloudStateStore store = await OpenStoreAsync();
-        await SeedChangesAsync(store, 2);
+        CloudOperationJournalEntry[] originalRows = await SeedChangesAsync(store, 2);
         FakeSource source = new();
         await using CloudLocalChangeFeed feed = CreateFeed(store, source);
         await feed.StartAsync();
@@ -378,7 +378,16 @@ public sealed partial class CloudLocalChangeFeedTests
         Assert.False((await feed.BeginScanAsync()).RequiresFullRescan);
         await using ICloudStateTransaction verify = await store.BeginTransactionAsync();
         Assert.Null(await verify.Checkpoints.GetAsync(observationName));
-        Assert.Equal(2, (await verify.Operations.ListAsync(10)).Count);
+        IReadOnlyList<CloudOperationJournalEntry> retained = await verify.Operations.ListAsync(10);
+        Assert.Equal(originalRows.Length + (move ? 1 : 0), retained.Count);
+        Assert.Equal(originalRows.Select(row => row.OperationId), retained.Take(originalRows.Length).Select(row => row.OperationId));
+        if (move)
+        {
+            CloudOperationJournalEntry observation = retained[^1];
+            Assert.Equal(CloudStateOperationKind.ContentUpdate, observation.Kind);
+            Assert.Null(observation.ItemId);
+            Assert.Equal("target.bin", LocalChangePayload.Decode(observation.Payload).RelativePath);
+        }
     }
 
     [Fact]

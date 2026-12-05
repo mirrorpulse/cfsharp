@@ -40,6 +40,43 @@ public sealed partial class CloudFileSystem
         (CloudDirectory)CreateItemReference(Path.GetRelativePath(SyncRootPath,
             Path.Combine(ReadDirectoryMovePath(destination), name)), CloudItemKind.Directory);
 
+    private async ValueTask<RemoteDirectoryMoveIntent?> ReadRemoteDirectoryMoveIntentAsync(string name,
+        CloudRemoteChange change, bool? preserveContent, CancellationToken cancellationToken)
+    {
+        await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadRemoteDirectoryMoveIntentCoreAsync(transaction.Checkpoints, name, change, preserveContent, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private static async ValueTask<RemoteDirectoryMoveIntent?> ReadRemoteDirectoryMoveIntentCoreAsync(
+        ICloudCheckpointRepository checkpoints, string name, CloudRemoteChange change, bool? preserveContent, CancellationToken cancellationToken)
+    {
+        CloudStateCheckpoint? checkpoint = await checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
+        if (checkpoint is null)
+        {
+            return null;
+        }
+
+        RemoteDirectoryMoveIntent intent = RemoteDirectoryMoveIntent.Decode(checkpoint.Value.Span);
+        if (preserveContent.HasValue && intent.PreserveContent != preserveContent.Value)
+        {
+            throw new InvalidDataException("The remote directory move preparation does not match the requested preservation policy.");
+        }
+
+        CloudDirectoryMoveProof proof = intent.Proof;
+        CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(proof.ExpectedPlaceholderIdentity.Span);
+        if (identity.RemoteId != change.RemoteId || (change.ItemId.HasValue && change.ItemId != proof.RootItemId) ||
+            !CloudDirectoryStateProjection.SamePath(proof.SourceRelativePath, change.PreviousRelativePath!) ||
+            !CloudDirectoryStateProjection.SamePath(proof.DestinationRelativePath, change.RelativePath) ||
+            Path.GetFileName(proof.DestinationRelativePath) != Path.GetFileName(change.RelativePath))
+        {
+            throw new InvalidDataException("The directory move preparation does not match this remote batch entry.");
+        }
+
+        return intent;
+    }
+
     private static string ReadDirectoryMovePath(CloudDirectory directory)
     {
         using SafeFileHandle guard = WindowsFileMetadata.Open(directory.FullPath, preventDelete: true);
@@ -55,7 +92,8 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<CloudDirectoryMoveProof> PrepareDirectoryMoveCoreAsync(CloudDirectory source,
-        CloudDirectory target, CloudFileSystemOperationLease operation, CancellationToken cancellationToken)
+        CloudDirectory target, CloudFileSystemOperationLease operation, CancellationToken cancellationToken,
+        RemoteDirectoryMove? remoteMove = null, RemoteDirectoryMoveParent? targetParent = null)
     {
         // A metadata-only no-delete guard stabilizes this object during preparation. It does not
         // freeze descendant writes or placeholder identity changes and is never CFAPI protection.
@@ -64,6 +102,16 @@ public sealed partial class CloudFileSystem
         if (!string.Equals(captured.ActualPath, source.FullPath, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("The captured directory is outside the requested namespace path.");
+        }
+
+        if (remoteMove?.Source is { } expected && (captured.Binding != expected.LocalBinding ||
+            !captured.Identity.AsSpan().SequenceEqual(expected.PlaceholderIdentity.Span)))
+        {
+            if (remoteMove.ForceApply)
+            {
+                throw new RemoteDirectoryMoveConflictException(CloudRemoteConflictReason.Move);
+            }
+            throw new IOException("The source changed before the remote directory move was prepared.");
         }
 
         CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(captured.Identity);
@@ -88,15 +136,36 @@ public sealed partial class CloudFileSystem
         await transaction.Checkpoints.UpsertAsync(new CloudStateCheckpoint(
             CloudDirectoryMoveEvidence.IntentName(proof.SourceRelativePath, proof.DestinationRelativePath),
             proof.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
+        if (remoteMove?.Request is { } request)
+        {
+            string remoteName = RemoteMoveIntent.DirectoryName(request.Batch.BatchId, request.EntryIndex);
+            if (await transaction.Checkpoints.GetAsync(remoteName, cancellationToken).ConfigureAwait(false) is not null)
+            {
+                throw new InvalidOperationException("A remote directory move must reuse its original preparation.");
+            }
+            RemoteDirectoryMoveIntent intent = new(proof, request.Options.PreserveUnsynchronizedLocalContent, remoteMove.ForceApply,
+                targetParent ?? throw new InvalidOperationException("A remote directory move requires target parent evidence."));
+            await transaction.Checkpoints.UpsertAsync(new(remoteName, intent.Encode(), DateTimeOffset.UtcNow),
+                cancellationToken).ConfigureAwait(false);
+        }
         if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
         {
             throw new InvalidOperationException("The native directory changed during preparation.");
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
+        try
         {
-            throw new InvalidOperationException("The native directory changed after preparation committed; capture a new proof.");
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
+            {
+                throw new InvalidOperationException("The native directory changed after preparation committed; capture a new proof.");
+            }
+        }
+        catch (CloudDirectoryEvidenceUnavailableException exception) when (remoteMove is not null)
+        {
+            // The preparation may already be durable. Keep the batch at this entry so
+            // replay can authenticate it rather than recording a preparation conflict.
+            throw new IOException("Replay the original remote move after the directory preparation commit was attempted.", exception);
         }
 
         return proof;

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Threading.Channels;
 
 using CfSharp.Native;
 
@@ -29,10 +30,15 @@ public sealed partial class CloudLocalChangeFeed
             .Where(intent => intent.ItemId != itemId && intent.Covers(path))).ToArray();
     }
 
-    private static async ValueTask RetainMetadataObservationProtectionAsync(ICloudCheckpointRepository checkpoints,
-        string path, CloudItemState? owner, DateTimeOffset observedAt, CancellationToken cancellationToken)
+    internal static async ValueTask RetainMetadataObservationProtectionAsync(ICloudStateTransaction transaction,
+        string path, CloudItemState? pathOwner, Guid? originalItemId, DateTimeOffset observedAt, CancellationToken cancellationToken)
     {
         // Unbound rows cannot protect an occupant through the journal's item lookup.
+        // A staged row's original owner can move independently of the observed path.
+        CloudItemState? owner = originalItemId is Guid itemId && pathOwner?.ItemId != itemId
+            ? await transaction.Items.GetByItemIdAsync(itemId, cancellationToken).ConfigureAwait(false)
+            : pathOwner;
+        ICloudCheckpointRepository checkpoints = transaction.Checkpoints;
         await checkpoints.UpsertAsync(new(RemoteMetadataIntent.PendingObservationPathName(path), [1], observedAt),
             cancellationToken).ConfigureAwait(false);
         if (owner is { IsTombstone: false })
@@ -104,27 +110,31 @@ public sealed partial class CloudLocalChangeFeed
         return (retired, reconcile);
     }
 
-    internal void NotifyRemoteMetadataCallEnded() => SignalAvailable();
-
-    private async ValueTask WaitForAvailabilityAsync(long? metadataExpiration, CancellationToken cancellationToken)
+    private static async ValueTask WaitForAvailabilityAsync(Task<bool>? signal, long? metadataExpiration, CancellationToken cancellationToken)
     {
-        if (metadataExpiration is not long expires)
+        if (signal is null) { throw new ChannelClosedException(); }
+        try
         {
-            await _availability.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            if (metadataExpiration is not long expires)
+            {
+                if (!await signal.WaitAsync(cancellationToken).ConfigureAwait(false)) { throw new ChannelClosedException(); }
+                return;
+            }
+
+            TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), expires);
+            if (remaining <= TimeSpan.Zero) { return; }
+            if (!await signal.WaitAsync(remaining + TimeSpan.FromMilliseconds(1), cancellationToken).ConfigureAwait(false))
+            { throw new ChannelClosedException(); }
         }
-
-        TimeSpan remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), expires);
-        if (remaining <= TimeSpan.Zero) { return; }
-
-        // Cancel the channel read at expiry so it cannot consume a later signal
-        // after this reader has begun another durable scan.
-        using CancellationTokenSource wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        wait.CancelAfter(remaining + TimeSpan.FromMilliseconds(1));
-        try { await _availability.Reader.ReadAsync(wait.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (wait.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (TimeoutException)
         {
             // The next iteration checks the actual monotonic deadline and receipts.
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Keep the cancellation exception and token used by existing batch readers.
+            cancellationToken.ThrowIfCancellationRequested();
+            throw;
         }
     }
 

@@ -197,7 +197,7 @@ public sealed class CloudItemCoordinationFailureTests
 
             public ICloudItemStateRepository Items => this;
 
-            public ICloudCheckpointRepository Checkpoints { get; } = new EmptyCheckpoints();
+            public ICloudCheckpointRepository Checkpoints => EmptyCheckpointRepository.Instance;
 
             public ICloudOperationJournal Operations => throw new NotSupportedException();
 
@@ -296,23 +296,6 @@ public sealed class CloudItemCoordinationFailureTests
 
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-            private sealed class EmptyCheckpoints : ICloudCheckpointRepository
-            {
-                public ValueTask<CloudStateCheckpoint?> GetAsync(string name, CancellationToken cancellationToken = default)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    return ValueTask.FromResult<CloudStateCheckpoint?>(null);
-                }
-
-                // This fault fixture has no captured provenance. Reads must report absence;
-                // unexpected metadata writes still fail before the deliberate commit fault.
-                public ValueTask<IReadOnlyList<CloudStateCheckpoint>> ListAsync(string namePrefix, CancellationToken cancellationToken = default) =>
-                    throw new NotSupportedException();
-                public ValueTask UpsertAsync(CloudStateCheckpoint checkpoint, CancellationToken cancellationToken = default) =>
-                    throw new NotSupportedException();
-                public ValueTask RemoveAsync(string name, CancellationToken cancellationToken = default) =>
-                    throw new NotSupportedException();
-            }
         }
     }
 }
