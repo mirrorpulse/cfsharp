@@ -208,6 +208,8 @@ public sealed partial class RemoteRecreationTests
     [InlineData(true, true, true, "parent")]
     [InlineData(false, true, false, "direct")]
     [InlineData(true, false, true, "direct")]
+    [InlineData(false, true, false, "replacement-parent")]
+    [InlineData(true, false, true, "replacement-parent-then-leaf")]
     public async Task ReconcileUnstartedCreationWithAnOverlappingPlaceholder(bool directory, bool sameItem, bool sameRemote, string movement)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
@@ -219,6 +221,13 @@ public sealed partial class RemoteRecreationTests
         Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token)).RequiresRetry);
         Assert.False((await root.Item.InspectAsync(token)).Exists);
         await Assert.ThrowsAsync<InvalidOperationException>(() => root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token).AsTask());
+        string rootPath = root.FileSystem.SyncRootPath;
+        if (movement is "replacement-parent" or "replacement-parent-then-leaf")
+        {
+            string parent = Path.Combine(rootPath, "Docs");
+            Directory.Move(parent, Path.Combine(rootPath, "retained-original-parent"));
+            Directory.CreateDirectory(parent);
+        }
         CloudPlaceholderIdentity occupant = new(sameItem ? root.SuccessorId : Guid.NewGuid(),
             sameRemote ? "successor-remote" : "other-remote", "local-revision");
         CreateNativeOccupant(root, occupant);
@@ -247,13 +256,22 @@ public sealed partial class RemoteRecreationTests
             CloudRemoteApplyResult failed = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
             Assert.True(failed.RequiresRetry);
             Assert.Equal(batch.InitialCursor.ToArray(), failed.SafeCursor.ToArray());
+            Assert.Empty(failed.ConflictIds);
             Assert.Contains(nameof(CloudFileSystem.ReconcileRemoteCreationAsync),
                 Assert.IsType<IOException>(Assert.Single(failed.Entries).Error).Message);
+            await using ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync(token);
+            RemoteCreationIntent pending = RemoteCreationIntent.Decode(Assert.IsType<CloudStateCheckpoint>(
+                await read.Checkpoints.GetAsync(name, token)).Value);
+            Assert.False(pending.NativeCreateStarted);
+            Assert.Null(pending.CreatedObject);
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledItemName(pending.Identity.ItemId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledRemoteName(pending.Identity.RemoteId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledItemName(occupant.ItemId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledRemoteName(occupant.RemoteId), token));
         }
 
         string occupantPath = root.Target;
-        string rootPath = root.FileSystem.SyncRootPath;
-        if (movement is "parent" or "leaf")
+        if (movement is "parent" or "leaf" or "replacement-parent-then-leaf")
         {
             if (movement == "parent")
             {

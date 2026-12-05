@@ -134,15 +134,6 @@ public sealed partial class CloudFileSystem
         using RemoteNamespaceParentLease? parents = canSettleParentCollision
             ? HoldRemoteNamespaceParentsCore(fullPath, fullPath, allowMissingDirectory: true)
             : HoldRemoteNamespaceParents(fullPath, fullPath);
-        if (parents is null || (canSettleParentCollision && !MatchesRemoteCreationParents(pending!, parents.Parents)))
-        {
-            // No native attempt took place under the retained parent. Close this request
-            // before allowing a later decision to prepare a creation under new ancestry.
-            return RemoteEntryOutcome.ConflictResult(CreateConflict(original, localState: null, CloudRemoteConflictReason.PathCollision)) with
-            {
-                DeferConflictResolution = true,
-            };
-        }
         if (pending is null && (File.Exists(fullPath) || Directory.Exists(fullPath)))
         {
             // A known pre-existing occupant is a conflict, not an uncertain result of this
@@ -152,6 +143,25 @@ public sealed partial class CloudFileSystem
         bool preparationMayBeDurable = pending is not null;
         try
         {
+            if (parents is null || (canSettleParentCollision && !MatchesRemoteCreationParents(pending!, parents.Parents)))
+            {
+                if (parents is not null)
+                {
+                    using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
+                    if (occupant is not null)
+                    {
+                        await using ICloudStateTransaction verification = await operation.StateStore.BeginTransactionAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                        await VerifyUnrelatedRemoteCreationOccupantAsync(verification, pending!, fullPath, occupant).ConfigureAwait(false);
+                    }
+                }
+                // No native attempt took place under the retained parent. Close this request
+                // before allowing a later decision to prepare a creation under new ancestry.
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(original, localState: null, CloudRemoteConflictReason.PathCollision)) with
+                {
+                    DeferConflictResolution = true,
+                };
+            }
             RemoteCreationIntent intent;
             string name = RemoteCreationIntent.Name(original);
             if (pending is null)
@@ -408,19 +418,7 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(fullPath);
         if (occupant is not null)
         {
-            if (!TryReadRemoteCreationOccupant(occupant, fullPath, out CloudPlaceholderIdentity? occupantIdentity))
-            {
-                throw new IOException("The native occupant could not be verified; retain the creation preparation.");
-            }
-            if (occupantIdentity is not null && SharesRemoteCreationIdentity(occupantIdentity, intent.Identity))
-            {
-                // Keep the verified overlap effective if the occupant moves before reconciliation.
-                DateTimeOffset now = DateTimeOffset.UtcNow;
-                await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, CancellationToken.None).ConfigureAwait(false);
-                await RetainRemoteCreationIdentityProtectionAsync(transaction, occupantIdentity, now, CancellationToken.None).ConfigureAwait(false);
-                await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
-                throw RemoteCreationIdentityReconciliationRequired(intent);
-            }
+            await VerifyUnrelatedRemoteCreationOccupantAsync(transaction, intent, fullPath, occupant).ConfigureAwait(false);
 
             if (intent.PreserveContent && await CloudLocalChangeFeed.RestoreLegacyTargetObservationsAsync(transaction,
                     RemoteCreationIntent.ObservationsPrefix, change.RelativePath, cancellationToken).ConfigureAwait(false))
@@ -448,6 +446,23 @@ public sealed partial class CloudFileSystem
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         return conflict;
+    }
+
+    private static async ValueTask VerifyUnrelatedRemoteCreationOccupantAsync(ICloudStateTransaction transaction,
+        RemoteCreationIntent intent, string fullPath, SafeFileHandle occupant)
+    {
+        if (!TryReadRemoteCreationOccupant(occupant, fullPath, out CloudPlaceholderIdentity? identity))
+        {
+            throw new IOException("The native occupant could not be verified; retain the creation preparation.");
+        }
+        if (identity is null || !SharesRemoteCreationIdentity(identity, intent.Identity)) { return; }
+
+        // Keep the verified overlap effective if the occupant moves before reconciliation.
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await RetainRemoteCreationIdentityProtectionAsync(transaction, intent.Identity, now, CancellationToken.None).ConfigureAwait(false);
+        await RetainRemoteCreationIdentityProtectionAsync(transaction, identity, now, CancellationToken.None).ConfigureAwait(false);
+        await transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+        throw RemoteCreationIdentityReconciliationRequired(intent);
     }
 
     private static async ValueTask RequireAvailableRemoteCreationIdentityAsync(ICloudStateTransaction transaction,

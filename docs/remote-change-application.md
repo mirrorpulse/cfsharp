@@ -642,7 +642,8 @@ retires the creation echo ticket if projection committed. Use ordinary replay wh
 checks still pass. A native query failure leaves the preparation available for retry.
 For an unstarted preparation, the call requires retained identity protection or verification
 that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
-verified overlap before reporting the retryable error. That evidence still permits explicit
+verified overlap before reporting the retryable error, including when the target's parent
+has been replaced. That evidence still permits explicit
 closure after the occupant moves, and replay retains the original safe cursor until closure.
 Explicit closure preserves the occupant and its identity. Use ordinary replay for an empty or
 unrelated target when the preparation has no recorded overlap.
