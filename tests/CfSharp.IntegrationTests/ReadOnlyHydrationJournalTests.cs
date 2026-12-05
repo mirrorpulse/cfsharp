@@ -2584,9 +2584,11 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DelayedHydrationSizeNoticeStaysUnboundAfterAcknowledgingTheWrite(bool restoreLastWrite)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task DelayedHydrationSizeNoticeStaysUnboundAfterAcknowledgingTheWrite(bool collideTimestamps,
+        bool acknowledgeRevision)
     {
         byte[] bytes = new byte[65_537];
         new Random(20261125).NextBytes(bytes);
@@ -2623,16 +2625,20 @@ public sealed partial class CloudContentConfirmationTests
             writer.WriteByte(bytes[0]);
             await writer.FlushAsync(token);
         }, token);
-        if (restoreLastWrite) { File.SetLastWriteTimeUtc(path, originalWrite.UtcDateTime); }
+        if (collideTimestamps) { File.SetLastWriteTimeUtc(path, originalWrite.UtcDateTime); }
         CloudItemSnapshot edited = await fixture.File.InspectAsync(token);
         Assert.Equal((hydrated.Length, hydrated.LocalBinding, hydrated.SynchronizationState),
             (edited.Length, edited.LocalBinding, edited.SynchronizationState));
         Assert.True(edited.ModifiedDataSize > 0);
-        Assert.Equal(restoreLastWrite, hydrated.LastWriteTime == edited.LastWriteTime);
-        if (restoreLastWrite)
+        Assert.Equal(collideTimestamps, hydrated.LastWriteTime == edited.LastWriteTime);
+        if (collideTimestamps)
         {
-            Assert.NotEqual(hydration.SizeChange!.Value.ChangeTime,
-                SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value.ChangeTime);
+            // Model NTFS reporting the same change time for both operations independently
+            // of the runner's timestamp granularity and scheduling.
+            LocalSizeChange captured = hydration.SizeChange!.Value;
+            LocalSizeChange afterWrite = SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value;
+            Assert.Equal(captured.LastWriteTime, afterWrite.LastWriteTime);
+            hydration = hydration with { SizeChange = captured with { ChangeTime = afterWrite.ChangeTime } };
         }
 
         await source.EmitAsync(write);
@@ -2640,7 +2646,8 @@ public sealed partial class CloudContentConfirmationTests
         Assert.False(writeBatch.RequiresFullRescan);
         CloudLocalChange content = Assert.Single(writeBatch.Changes);
         Assert.Equal((CloudLocalChangeKind.ContentUpdate, identity.ItemId), (content.Kind, content.ItemId));
-        await feed.AcknowledgeAsync([new CloudLocalChangeAcknowledgement(content.OperationId, "revision-2")], token);
+        await feed.AcknowledgeAsync([new CloudLocalChangeAcknowledgement(content.OperationId,
+            acknowledgeRevision ? "revision-2" : null)], token);
         Assert.Empty(await AccessRowsAsync(factory!));
 
         await source.EmitAsync(hydration);

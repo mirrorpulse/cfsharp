@@ -41,6 +41,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly Func<IReadOnlyList<CloudItemOperationScope>, CancellationToken, ValueTask<IDisposable>>? _acquireAttributeOperation;
     private readonly CloudSecurityInspection? _securityInspection;
     private readonly CloudMetadataEchoAuthority? _metadataEchoAuthority;
+    private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
     private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
@@ -253,7 +254,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Acknowledges local operations and optionally records the remote revision confirmed after
-    /// upload. The journal removal and revision update commit atomically.
+    /// upload. The journal removal, bound content observation boundary, and revision update
+    /// commit atomically.
     /// </summary>
     /// <param name="acknowledgements">Operation acknowledgements from a delivered batch.</param>
     /// <param name="cancellationToken">Token that cancels before the acknowledgement commits.</param>
@@ -278,6 +280,15 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         // metadata recovery verifies and repairs. Order these writes on custom stores too.
         using IDisposable? publication = values.Any(value => value.RemoteRevision is not null)
             ? await AcquirePublicationAsync(cancellationToken).ConfigureAwait(false) : null;
+        // Parallel transactions must not let an ACK for an older operation replace a
+        // newer content boundary. Do not take the publication lock for revisionless ACKs.
+        await _acknowledgementGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { await CommitAcknowledgementsAsync(values, cancellationToken).ConfigureAwait(false); }
+        finally { _acknowledgementGate.Release(); }
+    }
+
+    private async ValueTask CommitAcknowledgementsAsync(CloudLocalChangeAcknowledgement[] values, CancellationToken cancellationToken)
+    {
         await using ICloudStateTransaction transaction = await _stateStore
             .BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         foreach (CloudLocalChangeAcknowledgement acknowledgement in values)
@@ -290,6 +301,10 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 if (await ValidatedObservationPrefixLengthAsync(transaction, [operation], cancellationToken).ConfigureAwait(false) == 0)
                 {
                     throw new InvalidOperationException("The local observation has not completed validation.");
+                }
+                if (operation.Kind == CloudStateOperationKind.ContentUpdate && operation.ItemId is Guid contentItemId)
+                {
+                    await RecordAcknowledgedContentTimeAsync(transaction, operation, contentItemId, cancellationToken).ConfigureAwait(false);
                 }
                 if (acknowledgement.RemoteRevision is not null && operation.ItemId is Guid itemId)
                 {
@@ -1032,7 +1047,11 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
             // The ordered name source establishes ownership. An unbound Size notice also
             // needs durable path protection when it arrives before remote preparation.
-            if (disposition == SizeObservationDisposition.Unbound || pendingCreation || pendingMove || pendingDelete)
+            // The live dirty ranges may still belong to an acknowledged write. NTFS can
+            // report identical timestamps for that write and an older allocation notice.
+            if (disposition == SizeObservationDisposition.Unbound || pendingCreation || pendingMove || pendingDelete ||
+                (sizeBinding?.ContentObservation is not null && size.ChangeTime <=
+                    await ReadAcknowledgedContentTimeAsync(transaction, AcknowledgedContentName(current!.ItemId), cancellationToken).ConfigureAwait(false)))
             {
                 throw new CloudNamespaceObservationUncertainException(size.Identity.IsDirectory);
             }

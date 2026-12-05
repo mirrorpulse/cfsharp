@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 
 using CfSharp.Native;
@@ -8,6 +9,8 @@ namespace CfSharp;
 
 public sealed partial class CloudLocalChangeFeed
 {
+    private static readonly long FileTimeEpochTicks = DateTime.FromFileTimeUtc(0).Ticks;
+
     private enum SizeObservationDisposition { Content, CleanPlaceholder, Unbound }
 
     private enum ContentEchoTarget { Unverified, OrdinaryFile, CleanPlaceholder }
@@ -149,6 +152,28 @@ public sealed partial class CloudLocalChangeFeed
         item.Length == size.Length && item.ModifiedDataSize is > 0 &&
         size.LastWriteTime > 0 && item.LastWriteTime?.ToFileTime() == size.LastWriteTime &&
         size.ChangeTime > 0 && item.ChangeTime == size.ChangeTime;
+
+    private static string AcknowledgedContentName(Guid itemId) => "cfsharp/local-content-ack/v1/" + itemId.ToString("N");
+
+    private static async ValueTask<long> ReadAcknowledgedContentTimeAsync(ICloudStateTransaction transaction, string name,
+        CancellationToken cancellationToken)
+    {
+        CloudStateCheckpoint? checkpoint = await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
+        return checkpoint is null ? 0 : BinaryPrimitives.ReadInt64LittleEndian(checkpoint.Value.Span);
+    }
+
+    private static async ValueTask RecordAcknowledgedContentTimeAsync(ICloudStateTransaction transaction,
+        CloudOperationJournalEntry operation, Guid itemId, CancellationToken cancellationToken)
+    {
+        // Use observation time so an edit that occurs while an upload is in flight
+        // can still have a newer native timestamp when its separate notice arrives.
+        string name = AcknowledgedContentName(itemId);
+        long time = operation.CreatedAt.UtcTicks - FileTimeEpochTicks;
+        if (time <= await ReadAcknowledgedContentTimeAsync(transaction, name, cancellationToken).ConfigureAwait(false)) { return; }
+        byte[] value = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64LittleEndian(value, time);
+        await transaction.Checkpoints.UpsertAsync(new(name, value, DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
+    }
 
     private ContentEchoTarget InspectContentEchoTarget(CloudItemPath path, CloudItemState? owner)
     {
