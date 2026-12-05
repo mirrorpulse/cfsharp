@@ -23,12 +23,15 @@ public sealed partial class RemoteMoveRecoveryTests
     [InlineData(true, false, "outcome-after")]
     [InlineData(false, false, "outcome-default")]
     [InlineData(true, false, "outcome-default")]
+    [InlineData(false, false, "outcome-same-path")]
+    [InlineData(false, true, "outcome-same-path")]
     public async Task OriginalBatchRecoversAcrossSqliteReopenWithoutRenamingOrHydratingAgain(
         bool caseOnly, bool equalRevisions, string boundary)
     {
-        await using MoveRoot root = await MoveRoot.OpenAsync(caseOnly, equalRevisions, preserveInSync: boundary != "outcome-default");
+        bool samePath = boundary == "outcome-same-path";
+        await using MoveRoot root = await MoveRoot.OpenAsync(caseOnly, equalRevisions, preserveInSync: boundary != "outcome-default", samePath);
         CloudItemSnapshot original = await root.FileSystem.GetFile("Docs/remote.bin").InspectAsync();
-        root.Factory.Boundary = boundary == "outcome-default" ? "outcome" : boundary;
+        root.Factory.Boundary = boundary is "outcome-default" or "outcome-same-path" ? "outcome" : boundary;
         root.Factory.FailuresRemaining = 1;
         if (boundary.StartsWith("outcome", StringComparison.Ordinal))
         {
@@ -63,6 +66,16 @@ public sealed partial class RemoteMoveRecoveryTests
             Assert.Empty(await verify.Conflicts.ListAsync());
             Assert.Equal(boundary == "outcome-after" ? 0 : 1,
                 (await verify.Checkpoints.ListAsync(RemoteMoveIntent.Prefix)).Count);
+            if (samePath)
+            {
+                Assert.Empty(progress.Cursor.ToArray());
+                CloudStateCheckpoint preparation = Assert.IsType<CloudStateCheckpoint>(await verify.Checkpoints.GetAsync(
+                    RemoteMoveIntent.Name(root.Batch.BatchId, 0)));
+                RemoteMoveIntent intent = RemoteMoveIntent.Decode(preparation.Value);
+                Assert.NotNull(intent.ProjectedAtTicks);
+                Assert.NotNull(intent.ProjectedUsn);
+                Assert.Equal(intent.Object.RelativePath, intent.TargetRelativePath);
+            }
         }
 
         // A no-delete target handle makes a second native rename fail, including a case-only
@@ -368,7 +381,7 @@ public sealed partial class RemoteMoveRecoveryTests
         Assert.Contains(root.Target, children, StringComparer.Ordinal);
     }
 
-    private static SafeFileHandle OpenNoRename(string path) => CreateFile(path, 0x80, 3, 0, 3, 0x02200000, 0);
+    private static SafeFileHandle OpenNoRename(string path) => CreateFile(path, 0x81, 3, 0, 3, 0x02200000, 0);
 
     [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial SafeFileHandle CreateFile(string path, uint access, uint share, nint security, uint disposition, uint flags, nint template);
@@ -395,7 +408,7 @@ public sealed partial class RemoteMoveRecoveryTests
             await fileSystem.StartAsync();
         }
 
-        internal static async Task<MoveRoot> OpenAsync(bool caseOnly, bool equalRevisions, bool preserveInSync = true)
+        internal static async Task<MoveRoot> OpenAsync(bool caseOnly, bool equalRevisions, bool preserveInSync = true, bool samePath = false)
         {
             string area = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "CfSharp-remote-move", Guid.NewGuid().ToString("N"));
             string root = System.IO.Path.Combine(area, "root");
@@ -416,10 +429,10 @@ public sealed partial class RemoteMoveRecoveryTests
                 CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "remote-file", "v1");
                 await fileSystem.GetDirectory("Docs").CreatePlaceholderAsync(
                     CloudFilePlaceholderSpec.CreateBuilder("remote.bin", identity, 512).WithInSyncState(true).Build());
-                string target = caseOnly ? "Docs\\REMOTE.bin" : "Docs\\right\\remote.bin";
+                string target = samePath ? "Docs\\remote.bin" : caseOnly ? "Docs\\REMOTE.bin" : "Docs\\right\\remote.bin";
                 CloudRemoteChange move = new("move", CloudRemoteChangeKind.Move, identity.RemoteId,
                     equalRevisions ? "v1" : "v2", CloudItemKind.File, target, identity.ItemId,
-                    previousRemoteRevision: "v1", previousRelativePath: "Docs/remote.bin");
+                    previousRemoteRevision: "v1", previousRelativePath: samePath ? target : "Docs/remote.bin");
                 CloudRemoteChangeBatch batch = new("stable-original-batch", ReadOnlyMemory<byte>.Empty, [move], new byte[] { 9 });
                 return new(area, fileSystem, factory, provider, identity, batch, target);
             }

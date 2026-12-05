@@ -108,7 +108,7 @@ The official SQLite store upgrades to schema 5 to prevent older versions from ig
 
 ## Recovering remote file moves (CF-007)
 
-File moves and case-only file renames submitted in an immutable batch now retain a versioned
+File moves, including case-only renames and exact-path moves, retain a versioned
 preparation before namespace mutation. Replay the **same batch**, including its ID, entry order,
 fingerprint, IDs, paths, opaque revisions, and cursor envelope. Keep the original
 `PreserveUnsynchronizedLocalContent`, `SuppressLocalEcho`, echo lifetime, and observation count.

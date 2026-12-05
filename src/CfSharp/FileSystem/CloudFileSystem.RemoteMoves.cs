@@ -194,11 +194,13 @@ public sealed partial class CloudFileSystem
         using SafeFileHandle? sourceHandle = TryOpenRemoteNamespaceObject(source);
         RemoteNamespaceObject? atSource = sourceHandle is null ? null :
             ObserveRemoteNamespaceObject(sourceHandle, false, requireInSync: false, preserveContent: false);
-        bool notMoved = atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
+        // An exact-path move leaves the file at its source spelling. A committed projection
+        // still requires target and USN validation without issuing that rename again.
+        bool projectedAtSamePath = intent.ProjectedAtTicks.HasValue && intent.Object.RelativePath == intent.TargetRelativePath;
+        bool notMoved = !projectedAtSamePath && atSource is not null && SameRemoteNamespaceBinding(intent.Object, atSource) &&
             atSource.RelativePath == intent.Object.RelativePath;
-        // A proven source allows local observations to settle the move before examining
-        // an unrelated target. Only interpret the target as move evidence if the source
-        // cannot establish that the original file remains there.
+        // A proven unmoved source allows local observations to settle the move before
+        // examining an unrelated target.
         using SafeFileHandle? targetHandle = notMoved ? null : TryOpenRemoteNamespaceObject(target);
         RemoteNamespaceObject? atTarget = targetHandle is null ? null :
             ObserveRemoteNamespaceObject(targetHandle, false, requireInSync: false, preserveContent: false);
