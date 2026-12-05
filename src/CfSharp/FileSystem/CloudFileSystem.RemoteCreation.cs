@@ -453,7 +453,7 @@ public sealed partial class CloudFileSystem
     private static async ValueTask VerifyUnrelatedRemoteCreationOccupantAsync(ICloudStateTransaction transaction,
         RemoteCreationIntent intent, string fullPath, SafeFileHandle occupant)
     {
-        if (!TryReadRemoteCreationOccupant(occupant, fullPath, out CloudPlaceholderIdentity? identity))
+        if (!TryReadRemoteCreationOccupant(occupant, fullPath, out CloudPlaceholderIdentity? identity, out _))
         {
             throw new IOException("The native occupant could not be verified; retain the creation preparation.");
         }
@@ -495,9 +495,11 @@ public sealed partial class CloudFileSystem
         return new IOException("The prepared creation identity is protected pending reconciliation. " + recovery);
     }
 
-    private static bool TryReadRemoteCreationOccupant(SafeFileHandle occupant, string fullPath, out CloudPlaceholderIdentity? identity)
+    private static bool TryReadRemoteCreationOccupant(SafeFileHandle occupant, string fullPath, out CloudPlaceholderIdentity? identity,
+        out bool blockedByReparsePoint)
     {
         identity = null;
+        blockedByReparsePoint = false;
         nint handle = occupant.DangerousGetHandle();
         NativeFileMetadata metadata = WindowsFileMetadata.Read(handle);
         if (metadata.DeletePending ||
@@ -508,9 +510,12 @@ public sealed partial class CloudFileSystem
 
         if (metadata.ReparseTag == 0 && metadata.PlaceholderState == CfPlaceholderState.None) { return true; }
 
-        return metadata.PlaceholderState != CfPlaceholderState.Invalid &&
-            metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder) &&
-            CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out identity);
+        bool placeholder = metadata.PlaceholderState != CfPlaceholderState.Invalid &&
+            metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder);
+        // The no-follow handle identifies the leaf itself. A junction can block this
+        // creation without providing any identity evidence from its target.
+        blockedByReparsePoint = !placeholder && metadata.ReparseTag != 0;
+        return placeholder && CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out identity);
     }
 
     // Either official lookup key can alias the intended birth, regardless of revision.
@@ -545,7 +550,7 @@ public sealed partial class CloudFileSystem
         if (parents is null) { return null; }
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
         return occupant is not null &&
-            TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity) &&
+            TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity, out blockedByReparsePoint) &&
             identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity) ? identity : null;
     }
 

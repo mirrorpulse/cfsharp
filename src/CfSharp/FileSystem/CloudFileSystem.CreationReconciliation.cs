@@ -25,7 +25,8 @@ public sealed partial class CloudFileSystem
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
     /// resolution, and disposal drains admitted work. Use this when the native result is unknown, a receipted creation
     /// fails replay validation, or a placeholder sharing the item or remote ID was verified at an unstarted target.
-    /// A reparse point in the guarded parent chain also permits closure. Inspection stops at that component.
+    /// A reparse obstruction in the guarded parent chain or at the prepared target permits closure.
+    /// Inspection stops at that component.
     /// Use ordinary replay while the receipt and its local state still satisfy replay validation. The conflict, retained
     /// evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving

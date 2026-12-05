@@ -158,11 +158,13 @@ public sealed partial class RemoteRecreationTests
     }
 
     [Theory]
-    [InlineData(false, "prepare-after")]
-    [InlineData(true, "native-before")]
-    [InlineData(false, "projection-before")]
-    [InlineData(true, "outcome-before")]
-    public async Task ReconcileCreationWhenParentIsAnExternalJunction(bool directory, string boundary)
+    [InlineData(false, "prepare-after", false)]
+    [InlineData(true, "native-before", false)]
+    [InlineData(false, "projection-before", false)]
+    [InlineData(true, "outcome-before", false)]
+    [InlineData(false, "prepare-after", true)]
+    [InlineData(true, "prepare-after", true)]
+    public async Task ReconcileCreationWhenPreparedPathHasAnExternalJunction(bool directory, string boundary, bool replaceLeaf)
     {
         await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
@@ -188,7 +190,7 @@ public sealed partial class RemoteRecreationTests
         }
 
         string syncRoot = root.FileSystem.SyncRootPath;
-        string parent = Path.Combine(syncRoot, "Docs");
+        string junctionPath = Path.Combine(syncRoot, replaceLeaf ? root.Target : "Docs");
         string moved = Path.Combine(syncRoot, "retained-parent");
         string area = Path.GetDirectoryName(syncRoot)!;
         string outside = Path.Combine(area, "outside");
@@ -204,14 +206,22 @@ public sealed partial class RemoteRecreationTests
             await junction.WaitForExitAsync(token);
             Assert.Equal(0, junction.ExitCode);
         }
-        Directory.Move(parent, moved);
+        if (!replaceLeaf) { Directory.Move(junctionPath, moved); }
         bool linked = false;
         try
         {
-            Directory.Move(staging, parent);
+            Directory.Move(staging, junctionPath);
             linked = true;
             await root.RestartAsync();
             Assert.Throws<ArgumentException>(() => root.FileSystem.GetFile(root.Target));
+            if (replaceLeaf)
+            {
+                CloudRemoteApplyResult replay = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+                Assert.True(replay.RequiresRetry);
+                Assert.Equal(batch.InitialCursor.ToArray(), replay.SafeCursor.ToArray());
+                Assert.Empty(replay.ConflictIds);
+                Assert.IsType<ArgumentException>(Assert.Single(replay.Entries).Error);
+            }
             await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new RecreationSource());
             await feed.StartAsync(token);
             Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
@@ -236,15 +246,18 @@ public sealed partial class RemoteRecreationTests
             await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
             Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
             Assert.Equal(outsideBytes, await File.ReadAllBytesAsync(outsideLeaf, token));
-            Assert.Equal(outside, new DirectoryInfo(parent).ResolveLinkTarget(true)!.FullName);
-            Assert.Equal(boundary != "prepare-after", Path.Exists(Path.Combine(moved, Path.GetFileName(root.Target))));
+            Assert.Equal(outside, new DirectoryInfo(junctionPath).ResolveLinkTarget(true)!.FullName);
+            if (!replaceLeaf)
+            {
+                Assert.Equal(boundary != "prepare-after", Path.Exists(Path.Combine(moved, Path.GetFileName(root.Target))));
+            }
             Assert.Equal(0, root.Reads);
         }
         finally
         {
-            if (linked) { Directory.Delete(parent); }
+            if (linked) { Directory.Delete(junctionPath); }
             else { Directory.Delete(staging); }
-            Directory.Move(moved, parent);
+            if (!replaceLeaf) { Directory.Move(moved, junctionPath); }
         }
     }
 
