@@ -1,5 +1,7 @@
 using System.Diagnostics;
 
+using CfSharp.Native;
+
 using Microsoft.Data.Sqlite;
 
 namespace CfSharp.IntegrationTests;
@@ -1010,6 +1012,99 @@ public sealed partial class RemoteRecreationTests
         Assert.Equal(0, result.HResult);
         Assert.Equal(1U, result.EntriesProcessed);
         Assert.Equal(0, Assert.Single(result.Entries).HResult);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconcileUnstartedCreationObstructedByAnOpaquePlaceholder(bool directory)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChangeBatch batch = root.SuccessorBatch;
+        CloudRemoteChange change = Assert.Single(batch.Changes);
+        string preparationName = RemoteCreationIntent.Name(change);
+        root.Factory.Boundary = "prepare-after";
+        Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token)).RequiresRetry);
+
+        byte[] identity = "provider-specific identity"u8.ToArray();
+        CreateOpaqueNativeOccupant(root.Item.FullPath, directory, identity);
+        CloudItemSnapshot original = await root.Item.InspectAsync(token);
+        Assert.Equal(identity, original.PlaceholderIdentity.ToArray());
+        Assert.False(CloudPlaceholderIdentity.TryDecode(original.PlaceholderIdentity.Span, out _));
+        Assert.NotNull(original.LocalBinding);
+        await root.RestartAsync();
+
+        CloudRemoteApplyResult retry = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.True(retry.RequiresRetry);
+        Assert.Equal(batch.InitialCursor.ToArray(), retry.SafeCursor.ToArray());
+        Assert.Empty(retry.ConflictIds);
+        Assert.IsType<IOException>(Assert.Single(retry.Entries).Error);
+        CloudStateCheckpoint preparation;
+        await using (ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            preparation = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(preparationName, token));
+            RemoteCreationIntent intent = RemoteCreationIntent.Decode(preparation.Value);
+            Assert.False(intent.NativeCreateStarted);
+            Assert.Null(intent.CreatedObject);
+        }
+
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new RecreationSource());
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
+
+        CloudRemoteApplyResult reconciliation = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
+        Assert.False(reconciliation.RequiresRetry);
+        Assert.Equal(batch.FinalCursor.ToArray(), reconciliation.SafeCursor.ToArray());
+        Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(reconciliation.Entries).Conflict?.Reason);
+        Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, Assert.Single(
+            (await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token)).Entries).Status);
+        await using (ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(Assert.Single(reconciliation.ConflictIds), token));
+            Assert.Null(await read.Checkpoints.GetAsync(preparationName, token));
+            CloudStateCheckpoint archived = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(
+                RemoteCreationIntent.ReconciledName(change), token));
+            Assert.Equal(preparation.Value.ToArray(), archived.Value.ToArray());
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledItemName(root.SuccessorId), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledRemoteName(change.RemoteId), token));
+            Assert.Null(await read.Items.GetByItemIdAsync(root.SuccessorId, token));
+        }
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        CloudItemSnapshot retained = await root.Item.InspectAsync(token);
+        Assert.Equal((original.LocalBinding, original.Kind, original.Length, original.PlaceholderState),
+            (retained.LocalBinding, retained.Kind, retained.Length, retained.PlaceholderState));
+        Assert.Equal(identity, retained.PlaceholderIdentity.ToArray());
+        Assert.Equal(0, root.Reads);
+    }
+
+    private static unsafe void CreateOpaqueNativeOccupant(string path, bool directory, byte[] identity)
+    {
+        string parent = Path.GetDirectoryName(path)!;
+        string name = Path.GetFileName(path);
+        fixed (char* parentPointer = parent, namePointer = name)
+        fixed (byte* identityPointer = identity)
+        {
+            CfPlaceholderCreateInfo entry = new()
+            {
+                RelativeFileName = namePointer,
+                FsMetadata = new()
+                {
+                    BasicInfo = new() { FileAttributes = (uint)(directory ? FileAttributes.Directory : FileAttributes.Normal) },
+                    FileSize = directory ? 0 : 7,
+                },
+                FileIdentity = identityPointer,
+                FileIdentityLength = (uint)identity.Length,
+                Flags = CfPlaceholderCreateFlags.MarkInSync,
+            };
+            uint processed;
+            Assert.Equal(0, CfApi.CfCreatePlaceholders(parentPointer, &entry, 1, CfCreateFlags.StopOnError, &processed));
+            Assert.Equal(1u, processed);
+            Assert.Equal(0, entry.Result);
+        }
     }
 
     [Theory]

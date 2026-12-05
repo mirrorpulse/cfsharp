@@ -643,7 +643,9 @@ checks still pass. A native query failure leaves the preparation available for r
 If a junction or another unsupported reparse point obstructs the prepared parent chain or target,
 explicit closure archives the preparation and protects its identities. The guarded path walk
 stops at that component. This applies to attempted, receipted, and unstarted preparations.
-Without such an obstruction, an unstarted preparation requires retained identity protection
+An undecodable Cloud Files placeholder at the prepared target also permits explicit closure.
+Closure preserves that object and protects the intended creation's item ID and remote ID.
+Without an obstruction, an unstarted preparation requires retained identity protection
 or verification that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
 verified overlap before reporting the retryable error, including when the target's parent
 has been replaced. That evidence still permits explicit
@@ -659,9 +661,9 @@ Repeat the unchanged call to read the durable prefix after an uncertain commit. 
 full-rescan boundary after closing the entry and acknowledge it when filesystem reconciliation is complete.
 For an interrupted standalone `KeepRemote` or `KeepBoth` creation, use
 `DismissRemoteConflictAsync` with the original conflict ID. Dismissal closes the creation
-preparation and conflict together and preserves native objects. If creation may have run or the
-target contains a verified placeholder sharing the prepared item ID or remote ID, dismissal
-archives the preparation and retains its identity against another birth. A related placeholder
+preparation and conflict together and preserves native objects. If creation may have run, a supported
+obstruction blocks the path, or the target contains a verified placeholder sharing the prepared item ID
+or remote ID, dismissal archives the preparation and retains its identity against another birth. A related placeholder
 observed during a resolution retry continues to protect the identity if it moves before dismissal.
 For a preparation from an older owner that already dismissed the conflict, call
 `ReconcileRemoteCreationAsync` with the exact original batch and entry. It closes the retained

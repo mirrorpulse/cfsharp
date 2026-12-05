@@ -496,10 +496,10 @@ public sealed partial class CloudFileSystem
     }
 
     private static bool TryReadRemoteCreationOccupant(SafeFileHandle occupant, string fullPath, out CloudPlaceholderIdentity? identity,
-        out bool blockedByReparsePoint)
+        out bool blockedByUnsupportedOccupant)
     {
         identity = null;
-        blockedByReparsePoint = false;
+        blockedByUnsupportedOccupant = false;
         nint handle = occupant.DangerousGetHandle();
         NativeFileMetadata metadata = WindowsFileMetadata.Read(handle);
         if (metadata.DeletePending ||
@@ -512,10 +512,12 @@ public sealed partial class CloudFileSystem
 
         bool placeholder = metadata.PlaceholderState != CfPlaceholderState.Invalid &&
             metadata.PlaceholderState.HasFlag(CfPlaceholderState.Placeholder);
-        // The no-follow handle identifies the leaf itself. A junction can block this
-        // creation without providing any identity evidence from its target.
-        blockedByReparsePoint = !placeholder && metadata.ReparseTag != 0;
-        return placeholder && CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out identity);
+        if (placeholder && CloudPlaceholderIdentity.TryDecode(metadata.PlaceholderIdentity, out identity)) { return true; }
+
+        // The no-follow handle identifies an obstruction at the leaf even when we
+        // cannot authenticate its cloud identity or follow its reparse target.
+        blockedByUnsupportedOccupant = placeholder || metadata.ReparseTag != 0;
+        return false;
     }
 
     // Either official lookup key can alias the intended birth, regardless of revision.
@@ -543,14 +545,14 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private CloudPlaceholderIdentity? FindRelatedRemoteCreationOccupant(RemoteCreationIntent intent, out bool blockedByReparsePoint)
+    private CloudPlaceholderIdentity? FindRelatedRemoteCreationOccupant(RemoteCreationIntent intent, out bool blockedByUnsupportedOccupant)
     {
         string path = CloudItemPathResolver.ResolveLexically(SyncRootPath, intent.RelativePath, allowRoot: false).FullPath;
-        using CloudPathHandleLease? parents = TryHoldRemoteCreationRecoveryParents(path, out blockedByReparsePoint);
+        using CloudPathHandleLease? parents = TryHoldRemoteCreationRecoveryParents(path, out blockedByUnsupportedOccupant);
         if (parents is null) { return null; }
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
         return occupant is not null &&
-            TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity, out blockedByReparsePoint) &&
+            TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity, out blockedByUnsupportedOccupant) &&
             identity is not null && SharesRemoteCreationIdentity(identity, intent.Identity) ? identity : null;
     }
 
