@@ -41,7 +41,8 @@ internal sealed class CloudPathHandleLease : IDisposable
     internal static CloudPathHandleLease OpenDirectoryChain(
         string syncRootPath,
         string targetDirectory,
-        bool protectRename = false)
+        bool protectRename = false,
+        bool allowSyncRootReparsePoint = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(syncRootPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetDirectory);
@@ -58,7 +59,7 @@ internal sealed class CloudPathHandleLease : IDisposable
         List<SafeFileHandle> handles = [];
         try
         {
-            OpenDirectoryChainInto(root, target, handles, protectRename);
+            OpenDirectoryChainInto(root, target, handles, protectRename, allowSyncRootReparsePoint);
 
             return new CloudPathHandleLease(handles);
         }
@@ -161,7 +162,7 @@ internal sealed class CloudPathHandleLease : IDisposable
         SafeFileHandle handle = protectRename ? WindowsFileMetadata.OpenDirectoryGuard(path) : Open(path, isDirectory);
         try
         {
-            EnsureNotReparsePoint(handle, path, allowReparsePoint);
+            EnsureNotReparsePoint(handle, path, allowReparsePoint, allowCloudPlaceholder: true);
             handles.Add(handle);
         }
         catch
@@ -175,7 +176,8 @@ internal sealed class CloudPathHandleLease : IDisposable
         string root,
         string target,
         List<SafeFileHandle> handles,
-        bool protectRename = false)
+        bool protectRename = false,
+        bool allowSyncRootReparsePoint = true)
     {
         if (!IsSameOrChild(root, target))
         {
@@ -190,8 +192,7 @@ internal sealed class CloudPathHandleLease : IDisposable
             current,
             handles,
             isDirectory: true,
-            allowReparsePoint: string.Equals(current, root, StringComparison.OrdinalIgnoreCase) ||
-                CloudItemInspector.IsCloudPlaceholder(current),
+            allowReparsePoint: allowSyncRootReparsePoint && string.Equals(current, root, StringComparison.OrdinalIgnoreCase),
             protectRename);
         string remainder = target[volumeRoot.Length..];
         foreach (string segment in remainder.Split(
@@ -203,8 +204,7 @@ internal sealed class CloudPathHandleLease : IDisposable
                 current,
                 handles,
                 isDirectory: true,
-                allowReparsePoint: string.Equals(current, root, StringComparison.OrdinalIgnoreCase) ||
-                    CloudItemInspector.IsCloudPlaceholder(current),
+                allowReparsePoint: allowSyncRootReparsePoint && string.Equals(current, root, StringComparison.OrdinalIgnoreCase),
                 protectRename);
         }
     }
@@ -234,7 +234,8 @@ internal sealed class CloudPathHandleLease : IDisposable
     private static unsafe void EnsureNotReparsePoint(
         SafeFileHandle handle,
         string path,
-        bool allowReparsePoint)
+        bool allowReparsePoint,
+        bool allowCloudPlaceholder = false)
     {
         FileAttributeTagInfo info = default;
         if (!GetFileInformationByHandleEx(
@@ -258,10 +259,15 @@ internal sealed class CloudPathHandleLease : IDisposable
             return;
         }
 
-        if ((info.FileAttributes & FileAttributeReparsePoint) != 0 || info.ReparseTag != 0)
+        if (allowCloudPlaceholder && (info.FileAttributes & FileAttributeReparsePoint) != 0)
         {
-            throw new CloudPathReparsePointException(path);
+            // Classify the very directory we are guarding. A separate path query can
+            // observe a placeholder replaced by a junction before the guard is opened.
+            CfPlaceholderState state = CfApi.CfGetPlaceholderStateFromAttributeTag(info.FileAttributes, info.ReparseTag);
+            if (state != CfPlaceholderState.Invalid && state.HasFlag(CfPlaceholderState.Placeholder)) { return; }
         }
+
+        throw new CloudPathReparsePointException(path);
     }
 
     private static bool IsSameOrChild(string parentPath, string candidatePath)

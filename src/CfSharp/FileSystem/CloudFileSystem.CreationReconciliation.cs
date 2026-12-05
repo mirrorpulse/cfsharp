@@ -14,7 +14,7 @@ public sealed partial class CloudFileSystem
     /// <exception cref="ArgumentOutOfRangeException">The entry ordinal is outside the batch.</exception>
     /// <exception cref="ArgumentException">The entry is not an upsert or the batch differs from the durable request.</exception>
     /// <exception cref="InvalidOperationException">The owner is not started, the entry is not next, ordinary replay can
-    /// verify the original receipt, or an unstarted preparation has no evidence of an identity overlap.</exception>
+    /// verify the original receipt, or an unstarted preparation has no identity overlap or reparse obstruction.</exception>
     /// <exception cref="InvalidDataException">Retained progress or creation evidence is incompatible.</exception>
     /// <exception cref="IOException">The preparation belongs to another batch entry or the namespace could not be verified during inspection.</exception>
     /// <exception cref="System.ComponentModel.Win32Exception">Windows rejected a native metadata query.</exception>
@@ -25,6 +25,7 @@ public sealed partial class CloudFileSystem
     /// Requires a started Windows owner with a transactional store. Calls serialize with remote application and
     /// resolution, and disposal drains admitted work. Use this when the native result is unknown, a receipted creation
     /// fails replay validation, or a placeholder sharing the item or remote ID was verified at an unstarted target.
+    /// A reparse point in the guarded parent chain also permits closure. Inspection stops at that component.
     /// Use ordinary replay while the receipt and its local state still satisfy replay validation. The conflict, retained
     /// evidence, identity protection, full-rescan requirement and one entry of progress commit atomically.
     /// No native mutation, provider callback, item projection or local journal acknowledgment occurs. Neither resolving
@@ -33,7 +34,7 @@ public sealed partial class CloudFileSystem
     /// Dismiss a standalone resolution using its original conflict ID. For an older unscoped resolution whose
     /// original batch entry has already been processed, this method can close a matching preparation and leave
     /// the cursor at its current position. For a legacy native receipt, the corresponding conflict must already
-    /// be closed. An unstarted preparation still requires an observed placeholder sharing its item or remote ID.
+    /// be closed. An unstarted preparation requires a reparse obstruction or a verified identity overlap.
     /// </remarks>
     public async ValueTask<CloudRemoteApplyResult> ReconcileRemoteCreationAsync(CloudRemoteChangeBatch batch,
         int entryIndex, CancellationToken cancellationToken = default)
@@ -131,7 +132,7 @@ public sealed partial class CloudFileSystem
             {
                 return CreateReconciliationApplyResult(batch, progress, entryIndex, conflict: null, conflictId: null);
             }
-            throw new InvalidOperationException("The unstarted creation has no verifiable placeholder sharing its identity. Use ordinary replay.");
+            throw new InvalidOperationException("The unstarted creation has no verified identity overlap or blocked reparse path. Use ordinary replay.");
         }
         CloudItemState? owner = await transaction.Items.GetByItemIdAsync(intent.Identity.ItemId, cancellationToken).ConfigureAwait(false);
         CloudRemoteConflict conflict = new(change, owner, CloudRemoteConflictReason.RemoteCreationReconciliationRequired, now);
@@ -174,8 +175,8 @@ public sealed partial class CloudFileSystem
     private async ValueTask<bool> TryArchiveRemoteCreationReconciliationAsync(ICloudStateTransaction transaction, CloudRemoteChange change,
         RemoteCreationIntent intent, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        CloudPlaceholderIdentity? occupant = FindRelatedRemoteCreationOccupant(intent);
-        if (occupant is null && intent is { CreatedObject: null, NativeCreateStarted: false } &&
+        CloudPlaceholderIdentity? occupant = FindRelatedRemoteCreationOccupant(intent, out bool blockedByReparsePoint);
+        if (occupant is null && !blockedByReparsePoint && intent is { CreatedObject: null, NativeCreateStarted: false } &&
             !await RequiresRemoteCreationReconciliationAsync(transaction, intent.Identity.ItemId, intent.Identity.RemoteId, cancellationToken)
                 .ConfigureAwait(false))
         {

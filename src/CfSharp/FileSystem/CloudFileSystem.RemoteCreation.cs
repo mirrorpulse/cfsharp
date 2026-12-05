@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 using CfSharp.Native;
 
 using Microsoft.Win32.SafeHandles;
@@ -515,10 +517,32 @@ public sealed partial class CloudFileSystem
     private static bool SharesRemoteCreationIdentity(CloudPlaceholderIdentity actual, CloudPlaceholderIdentity expected) =>
         actual.ItemId == expected.ItemId || actual.RemoteId == expected.RemoteId;
 
-    private CloudPlaceholderIdentity? FindRelatedRemoteCreationOccupant(RemoteCreationIntent intent)
+    private CloudPathHandleLease? TryHoldRemoteCreationRecoveryParents(string path, out bool blockedByReparsePoint)
     {
-        string path = ToFullPath(intent.RelativePath);
-        using CloudPathHandleLease parents = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
+        blockedByReparsePoint = false;
+        try
+        {
+            // Walk from existing ancestors without resolving link targets or probing through
+            // them. A guarded reparse point is evidence that this path cannot authenticate a creation.
+            return CloudPathHandleLease.OpenDirectoryChain(SyncRootPath, Path.GetDirectoryName(path)!,
+                protectRename: true, allowSyncRootReparsePoint: false);
+        }
+        catch (CloudPathReparsePointException)
+        {
+            blockedByReparsePoint = true;
+            return null;
+        }
+        catch (Win32Exception exception) when (exception.NativeErrorCode is 2 or 3 or 267)
+        {
+            return null;
+        }
+    }
+
+    private CloudPlaceholderIdentity? FindRelatedRemoteCreationOccupant(RemoteCreationIntent intent, out bool blockedByReparsePoint)
+    {
+        string path = CloudItemPathResolver.ResolveLexically(SyncRootPath, intent.RelativePath, allowRoot: false).FullPath;
+        using CloudPathHandleLease? parents = TryHoldRemoteCreationRecoveryParents(path, out blockedByReparsePoint);
+        if (parents is null) { return null; }
         using SafeFileHandle? occupant = TryOpenRemoteNamespaceObject(path);
         return occupant is not null &&
             TryReadRemoteCreationOccupant(occupant, path, out CloudPlaceholderIdentity? identity) &&
@@ -533,8 +557,9 @@ public sealed partial class CloudFileSystem
         {
             return false;
         }
-        string path = ToFullPath(intent.RelativePath);
-        using CloudPathHandleLease ancestors = CloudPathHandleLease.OpenParentChains(SyncRootPath, [path]);
+        string path = CloudItemPathResolver.ResolveLexically(SyncRootPath, intent.RelativePath, allowRoot: false).FullPath;
+        using CloudPathHandleLease? ancestors = TryHoldRemoteCreationRecoveryParents(path, out _);
+        if (ancestors is null) { return false; }
         using RemoteNamespaceParentLease? parents = HoldRemoteNamespaceParentsCore(path, path, allowMissingDirectory: true);
         if (parents is null || !MatchesRemoteCreationParents(intent, parents.Parents))
         {

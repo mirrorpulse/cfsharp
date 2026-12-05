@@ -640,7 +640,10 @@ the object, parent, or durable local state fails ordinary replay validation. Thi
 last-write time change on the original object. Closure archives the original receipt and
 retires the creation echo ticket if projection committed. Use ordinary replay when those
 checks still pass. A native query failure leaves the preparation available for retry.
-For an unstarted preparation, the call requires retained identity protection or verification
+If a junction or another unsupported reparse point obstructs the prepared parent chain,
+explicit closure archives the preparation and protects its identities. The guarded path walk
+stops at that component. This applies to attempted, receipted, and unstarted preparations.
+With a traversable parent chain, an unstarted preparation requires retained identity protection or verification
 that a placeholder at the prepared target shares its item ID or remote ID. Replay records a
 verified overlap before reporting the retryable error, including when the target's parent
 has been replaced. That evidence still permits explicit

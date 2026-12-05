@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 using Microsoft.Data.Sqlite;
 
 namespace CfSharp.IntegrationTests;
@@ -152,6 +154,97 @@ public sealed partial class RemoteRecreationTests
             if (replacement != "missing") { File.Delete(marker); }
             if (replacement == "directory") { Directory.Delete(parent); }
             Directory.Move(retained, parent);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "prepare-after")]
+    [InlineData(true, "native-before")]
+    [InlineData(false, "projection-before")]
+    [InlineData(true, "outcome-before")]
+    public async Task ReconcileCreationWhenParentIsAnExternalJunction(bool directory, string boundary)
+    {
+        await using RecreationRoot root = await RecreationRoot.OpenAsync(directory);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudRemoteChangeBatch batch = root.SuccessorBatch;
+        CloudRemoteChange change = Assert.Single(batch.Changes);
+        string intentName = RemoteCreationIntent.Name(change);
+        root.Factory.Boundary = boundary;
+        if (boundary == "outcome-before")
+        {
+            Assert.Same(root.Factory.Error, await Assert.ThrowsAsync<IOException>(() =>
+                root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token).AsTask()));
+        }
+        else { Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token)).RequiresRetry); }
+
+        CloudStateCheckpoint preparation;
+        await using (ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync(token))
+        {
+            preparation = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(intentName, token));
+            RemoteCreationIntent intent = RemoteCreationIntent.Decode(preparation.Value);
+            Assert.Equal(boundary != "prepare-after", intent.NativeCreateStarted);
+            Assert.Equal(boundary is "projection-before" or "outcome-before", intent.CreatedObject is not null);
+        }
+
+        string syncRoot = root.FileSystem.SyncRootPath;
+        string parent = Path.Combine(syncRoot, "Docs");
+        string moved = Path.Combine(syncRoot, "retained-parent");
+        string area = Path.GetDirectoryName(syncRoot)!;
+        string outside = Path.Combine(area, "outside");
+        string staging = Path.Combine(area, "junction-staging");
+        Directory.CreateDirectory(outside);
+        string outsideLeaf = Path.Combine(outside, Path.GetFileName(root.Target));
+        byte[] outsideBytes = [11, 22, 33];
+        await File.WriteAllBytesAsync(outsideLeaf, outsideBytes, token);
+        ProcessStartInfo start = new("cmd.exe") { UseShellExecute = false, CreateNoWindow = true };
+        foreach (string argument in new[] { "/c", "mklink", "/J", staging, outside }) { start.ArgumentList.Add(argument); }
+        using (Process junction = Process.Start(start)!)
+        {
+            await junction.WaitForExitAsync(token);
+            Assert.Equal(0, junction.ExitCode);
+        }
+        Directory.Move(parent, moved);
+        bool linked = false;
+        try
+        {
+            Directory.Move(staging, parent);
+            linked = true;
+            await root.RestartAsync();
+            Assert.Throws<ArgumentException>(() => root.FileSystem.GetFile(root.Target));
+            await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new RecreationSource());
+            await feed.StartAsync(token);
+            Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token).AsTask());
+
+            CloudRemoteApplyResult closed = await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token);
+            Assert.False(closed.RequiresRetry);
+            Assert.Equal(batch.FinalCursor.ToArray(), closed.SafeCursor.ToArray());
+            Assert.Equal(CloudRemoteConflictReason.RemoteCreationReconciliationRequired, Assert.Single(closed.Entries).Conflict?.Reason);
+            Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, Assert.Single(
+                (await root.FileSystem.ReconcileRemoteCreationAsync(batch, 0, token)).Entries).Status);
+            await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync(token))
+            {
+                Assert.NotNull(await verify.Conflicts.GetAsync(Assert.Single(closed.ConflictIds), token));
+                Assert.Null(await verify.Checkpoints.GetAsync(intentName, token));
+                CloudStateCheckpoint archived = Assert.IsType<CloudStateCheckpoint>(await verify.Checkpoints.GetAsync(
+                    RemoteCreationIntent.ReconciledName(change), token));
+                Assert.Equal(preparation.Value.ToArray(), archived.Value.ToArray());
+                Assert.NotNull(await verify.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledItemName(root.SuccessorId), token));
+                Assert.NotNull(await verify.Checkpoints.GetAsync(RemoteCreationIntent.ReconciledRemoteName(change.RemoteId), token));
+            }
+            await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+            Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+            Assert.Equal(outsideBytes, await File.ReadAllBytesAsync(outsideLeaf, token));
+            Assert.Equal(outside, new DirectoryInfo(parent).ResolveLinkTarget(true)!.FullName);
+            Assert.Equal(boundary != "prepare-after", Path.Exists(Path.Combine(moved, Path.GetFileName(root.Target))));
+            Assert.Equal(0, root.Reads);
+        }
+        finally
+        {
+            if (linked) { Directory.Delete(parent); }
+            else { Directory.Delete(staging); }
+            Directory.Move(moved, parent);
         }
     }
 
