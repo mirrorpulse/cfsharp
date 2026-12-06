@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace CfSharp;
 
 public sealed partial class CloudFileSystem
@@ -26,7 +28,7 @@ public sealed partial class CloudFileSystem
     /// Dismissing an interrupted standalone creation retires its preparation for this conflict.
     /// If native creation may have run or a placeholder was verified to share its item or remote ID,
     /// the evidence and creation identity protections persist and the feed requires a new full rescan.
-    /// Dismissing an interrupted file move resolution leaves both paths protected until full reconciliation.
+    /// Dismissing an unfinished file or directory move resolution leaves both paths protected until full reconciliation.
     /// Dismissing a directory move conflict retires its unfinished path index when it still identifies
     /// that conflict's preparation. Completed evidence and other preparations remain available.
     /// </remarks>
@@ -84,7 +86,8 @@ public sealed partial class CloudFileSystem
             {
                 if (remote.Change.ItemKind == CloudItemKind.Directory)
                 {
-                    await DismissRemoteDirectoryMoveEvidenceAsync(transaction.Checkpoints, conflictId, cancellationToken).ConfigureAwait(false);
+                    signalFeed = await DismissRemoteDirectoryMoveEvidenceAsync(transaction, conflictId, remote.Reason, cancellationToken)
+                        .ConfigureAwait(false);
                 }
                 else
                 {
@@ -111,19 +114,64 @@ public sealed partial class CloudFileSystem
         }
     }
 
-    private static async ValueTask DismissRemoteDirectoryMoveEvidenceAsync(ICloudCheckpointRepository checkpoints,
-        Guid conflictId, CancellationToken cancellationToken)
+    private async ValueTask<bool> DismissRemoteDirectoryMoveEvidenceAsync(ICloudStateTransaction transaction,
+        Guid conflictId, CloudRemoteConflictReason reason, CancellationToken cancellationToken)
     {
+        ICloudCheckpointRepository checkpoints = transaction.Checkpoints;
+        string resolutionName = RemoteMoveIntent.DirectoryResolutionName(conflictId);
         string conflictName = RemoteMoveIntent.DirectoryConflictName(conflictId);
-        CloudStateCheckpoint? saved = await checkpoints.GetAsync(conflictName, cancellationToken).ConfigureAwait(false);
+        CloudStateCheckpoint? resolution = await checkpoints.GetAsync(resolutionName, cancellationToken).ConfigureAwait(false);
+        CloudStateCheckpoint? saved = resolution ?? await checkpoints.GetAsync(conflictName, cancellationToken).ConfigureAwait(false);
         if (saved is null)
         {
-            return;
+            return false;
         }
 
         CloudDirectoryMoveProof proof = RemoteDirectoryMoveIntent.Decode(saved.Value.Span).Proof;
+        bool needsRescan = resolution is not null ||
+            (reason is CloudRemoteConflictReason.Move or CloudRemoteConflictReason.Metadata or CloudRemoteConflictReason.PathCollision &&
+                proof.SourceRelativePath != proof.DestinationRelativePath &&
+                await checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId), cancellationToken).ConfigureAwait(false) is null &&
+                IsLegacyDirectoryMoveAtDestination(proof));
+        if (needsRescan)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            CloudItemState? owner = await transaction.Items.GetByItemIdAsync(proof.RootItemId, cancellationToken).ConfigureAwait(false);
+            await CloudLocalChangeFeed.RetainMetadataObservationProtectionAsync(transaction, proof.SourceRelativePath, owner,
+                originalItemId: null, now, cancellationToken).ConfigureAwait(false);
+            await CloudLocalChangeFeed.RetainMetadataObservationProtectionAsync(transaction, proof.DestinationRelativePath, owner,
+                originalItemId: null, now, cancellationToken).ConfigureAwait(false);
+            await CloudLocalChangeFeed.RetainFullRescanRequirementAsync(transaction, now, cancellationToken).ConfigureAwait(false);
+            _metadataEchoAuthority.TrackReconciliationChange();
+        }
+        if (resolution is not null)
+        {
+            await checkpoints.RemoveAsync(resolutionName, cancellationToken).ConfigureAwait(false);
+        }
         await RetireUnfinishedDirectoryMoveIndexAsync(checkpoints, proof, cancellationToken).ConfigureAwait(false);
         await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
+        return needsRescan;
+    }
+
+    private bool IsLegacyDirectoryMoveAtDestination(CloudDirectoryMoveProof proof)
+    {
+        // Older versions can leave the original object at its destination with only the
+        // conflict's pre-move proof. Check the guarded path without projecting durable state.
+        string path = CloudItemPathResolver.ResolveLexically(SyncRootPath, proof.DestinationRelativePath, allowRoot: false).FullPath;
+        try
+        {
+            using CloudPathHandleLease parents = CloudPathHandleLease.OpenDirectoryChain(SyncRootPath, Path.GetDirectoryName(path)!,
+                protectRename: true, allowSyncRootReparsePoint: false);
+            DirectoryNativeObservation? target = TryObserveDirectory(path, SyncRootPath);
+            return target is not null && MatchesProof(target, proof) &&
+                Path.GetRelativePath(SyncRootPath, target.ActualPath) == proof.DestinationRelativePath;
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException or InvalidDataException or
+            IOException or Win32Exception or CloudFilesException or UnauthorizedAccessException or NotSupportedException)
+        {
+            // Independent occupancy and inaccessible paths cannot prove a legacy rename.
+            return false;
+        }
     }
 
     private static async ValueTask RetireUnfinishedDirectoryMoveIndexAsync(ICloudCheckpointRepository checkpoints,

@@ -77,6 +77,23 @@ public sealed partial class CloudFileSystem
         return intent;
     }
 
+    private async ValueTask BeginRemoteDirectoryMoveResolutionAsync(ICloudStateStore store, Guid conflictId,
+        CancellationToken cancellationToken)
+    {
+        using IDisposable publication = await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
+        await using ICloudStateTransaction transaction = await store.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        string name = RemoteMoveIntent.DirectoryResolutionName(conflictId);
+        if (await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false) is not null) { return; }
+
+        CloudStateCheckpoint evidence = await transaction.Checkpoints.GetAsync(RemoteMoveIntent.DirectoryConflictName(conflictId),
+            cancellationToken).ConfigureAwait(false) ?? throw new InvalidDataException("The directory move conflict lost its original preparation.");
+        // Commit before calling Windows. The active directory move prefix also holds the
+        // feed's reconciliation acknowledgement across a crash in the rename or projection.
+        await transaction.Checkpoints.UpsertAsync(new(name, evidence.Value.Span, DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
+        _metadataEchoAuthority.TrackReconciliationChange();
+        await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
+    }
+
     private static string ReadDirectoryMovePath(CloudDirectory directory)
     {
         using SafeFileHandle guard = WindowsFileMetadata.Open(directory.FullPath, preventDelete: true);

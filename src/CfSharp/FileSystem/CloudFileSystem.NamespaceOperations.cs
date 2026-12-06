@@ -325,6 +325,10 @@ public sealed partial class CloudFileSystem
             {
                 await registerEcho(cancellationToken).ConfigureAwait(false);
             }
+            if (remoteDirectoryMove?.ResolutionConflictId is Guid conflictId)
+            {
+                await BeginRemoteDirectoryMoveResolutionAsync(operation.StateStore, conflictId, cancellationToken).ConfigureAwait(false);
+            }
             try
             {
                 if (item.Kind is CloudItemKind.File)
@@ -464,6 +468,7 @@ public sealed partial class CloudFileSystem
     private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, RemoteChangeRequest? Request, bool ForceApply = false)
     {
         internal RemoteDirectoryMoveParent? OriginalTargetParent { get; init; }
+        internal Guid? ResolutionConflictId { get; init; }
         internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
     }
 

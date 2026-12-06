@@ -396,7 +396,7 @@ public sealed partial class CloudFileSystem
         if (directoryMoveIntent is not null)
         {
             outcome = await CompletePreparedRemoteDirectoryMoveAsync(retry, resolutionOptions, directoryMoveIntent,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, conflictId).ConfigureAwait(false);
         }
         else if (resolveFileMove)
         {
@@ -471,6 +471,7 @@ public sealed partial class CloudFileSystem
             if (directoryMoveIntent is not null)
             {
                 await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken).ConfigureAwait(false);
+                await transaction.Checkpoints.RemoveAsync(RemoteMoveIntent.DirectoryResolutionName(conflictId), cancellationToken).ConfigureAwait(false);
             }
             if (resolveFileMove)
             {
@@ -484,7 +485,14 @@ public sealed partial class CloudFileSystem
             }
             await CompleteRemoteMetadataIntentAsync(transaction, outcome, cancellationToken).ConfigureAwait(false);
             move?.Validate();
-            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            if (directoryMoveIntent is not null)
+            {
+                await CommitAndSignalLocalChangeFeedAsync(transaction, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
         }
         _metadataEchoCall?.RecordCommittedOutcome(outcome.MetadataIntent);
         return new CloudRemoteApplyEntryResult(
@@ -1142,7 +1150,7 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<RemoteEntryOutcome> CompletePreparedRemoteDirectoryMoveAsync(CloudRemoteChange change,
-        CloudRemoteApplyOptions options, RemoteDirectoryMoveIntent intent, CancellationToken cancellationToken)
+        CloudRemoteApplyOptions options, RemoteDirectoryMoveIntent intent, CancellationToken cancellationToken, Guid? conflictId = null)
     {
         CloudDirectoryMoveProof proof = intent.Proof;
         CloudItemState? localState = (await ReadRemoteEntryContextAsync(change, cancellationToken).ConfigureAwait(false)).LocalState;
@@ -1161,7 +1169,8 @@ public sealed partial class CloudFileSystem
         }
 
         return await MoveTrackedRemoteItemAsync(change, localState, options, new(proof),
-            new(null, null) { OriginalTargetParent = intent.TargetParent }, cancellationToken).ConfigureAwait(false);
+            new(null, null) { OriginalTargetParent = intent.TargetParent, ResolutionConflictId = conflictId }, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     private async ValueTask<RemoteEntryOutcome> MoveTrackedRemoteItemAsync(CloudRemoteChange change, CloudItemState localState,

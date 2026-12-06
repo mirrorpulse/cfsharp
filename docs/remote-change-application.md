@@ -146,9 +146,11 @@ can publish a `Metadata` conflict while the original source remains in place. Ol
 checkpoints for an observed target creation can recover the unbound entry with the same operation ID.
 The original native binding transfers to a durable `Metadata` conflict when a prepared file
 or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
-binding before it can move the source. For a file, an authorized resolution retains its own
-preparation so an interruption can be retried with the same conflict ID. Explicit dismissal of
-an interrupted file resolution leaves both endpoints protected until full reconciliation.
+binding before it can move the source. The resolution records its preparation before the native
+rename so an interruption can be retried with the same conflict ID. Dismissing an interrupted
+resolution atomically protects both paths and requires a fresh full rescan. For older directory
+resolutions without a progress record, this also applies when the original directory is verified
+at its prepared destination and the projection receipt is missing.
 When a move conflict has no original native evidence, resolving it by conflict ID leaves it
 unresolved. An inline `KeepRemote` for a stale revision can proceed if CfSharp verifies the
 source before the callback and matches the same binding and identity during preparation.

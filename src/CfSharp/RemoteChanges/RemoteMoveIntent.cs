@@ -21,6 +21,8 @@ internal sealed record RemoteMoveIntent(
     internal static string DirectoryConflictName(Guid conflictId) =>
         $"cfsharp/remote-directory-move/conflicts/v1/{conflictId:N}";
 
+    internal static string DirectoryResolutionName(Guid conflictId) => $"{DirectoryPrefix}conflict/{conflictId:N}";
+
     internal static string FileConflictName(Guid conflictId) =>
         $"cfsharp/remote-move/conflicts/v1/{conflictId:N}";
 

@@ -62,6 +62,113 @@ public sealed partial class CloudDirectoryMoveTests
         Assert.NotNull(await verify.Items.GetByRelativePathAsync("Moved\\child.txt"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DismissInterruptedDirectoryMoveResolutionRequiresRescanAfterRestart(bool legacy)
+    {
+        await using DirectoryMoveTestRoot root = await DirectoryMoveTestRoot.OpenAsync();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        const string sourceName = "Docs";
+        const string destinationName = "Moved";
+        CloudDirectory source = root.FileSystem.GetDirectory(sourceName);
+        string target = Path.Combine(root.RootPath, destinationName);
+        await source.SetInSyncAsync(true, cancellationToken: token);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await source.InspectAsync(token)).LocalBinding);
+        CloudRemoteChange change = new("move", CloudRemoteChangeKind.Move, root.DirectoryIdentity.RemoteId, "r2",
+            CloudItemKind.Directory, destinationName, root.DirectoryIdentity.ItemId, previousRelativePath: sourceName);
+        CloudRemoteChangeBatch batch = new("directory-move-dismiss-resolution", new byte[] { 7 }, [change], new byte[] { 8 });
+        string preparationName = RemoteMoveIntent.DirectoryName(batch.BatchId, 0);
+        bool prepared = false;
+        root.Faults.CheckpointWritten = name => prepared |= name == preparationName;
+        root.Faults.AfterCommit = () =>
+        {
+            if (!prepared) { return; }
+            prepared = false;
+            throw new IOException("Interrupted after directory preparation.");
+        };
+        Assert.True((await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token)).RequiresRetry);
+        root.Faults.AfterCommit = null;
+        root.Faults.CheckpointWritten = null;
+        await source.SetInSyncAsync(false, cancellationToken: token);
+        CloudRemoteApplyResult blocked = await root.FileSystem.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteConflictReason.Move, Assert.Single(blocked.Entries).Conflict?.Reason);
+        Guid conflictId = Assert.Single(blocked.ConflictIds);
+        string resolutionName = RemoteMoveIntent.DirectoryResolutionName(conflictId);
+
+        IOException projectionError = new("SQLite rejected the post-rename directory projection.");
+        root.Faults.CheckpointWritten = name =>
+        {
+            if (name == resolutionName)
+            {
+                Assert.True(Directory.Exists(source.FullPath));
+                Assert.False(Directory.Exists(target));
+            }
+        };
+        root.Faults.BeforeCommit = () =>
+        {
+            if (Directory.Exists(target)) { throw projectionError; }
+        };
+        CloudItemCoordinationException interrupted = await Assert.ThrowsAsync<CloudItemCoordinationException>(() =>
+            root.FileSystem.ResolveRemoteConflictAsync(conflictId, new(CloudRemoteConflictDecision.KeepRemote), token).AsTask());
+        root.Faults.BeforeCommit = null;
+        root.Faults.CheckpointWritten = null;
+        Assert.Same(projectionError, interrupted.InnerException);
+        Assert.True(interrupted.DirectoryReconciliation!.NativeMoveObserved);
+        Assert.False(interrupted.DirectoryReconciliation.DurableProjectionCommitted);
+        Assert.False(Directory.Exists(source.FullPath));
+        Assert.Equal(binding, (await root.FileSystem.GetDirectory(destinationName).InspectAsync(token)).LocalBinding);
+        string originalEvidence = RemoteMoveIntent.DirectoryConflictName(conflictId);
+        string pathIndex = CloudDirectoryMoveEvidence.IntentName(sourceName, destinationName);
+        await using (ICloudStateTransaction read = await root.Store.BeginTransactionAsync(token))
+        {
+            Assert.Equal(sourceName, (await read.Items.GetByItemIdAsync(root.DirectoryIdentity.ItemId, token))!.RelativePath);
+            Assert.Null(await read.Items.GetByRelativePathAsync(destinationName, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(originalEvidence, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(resolutionName, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(pathIndex, token));
+            if (legacy)
+            {
+                await read.Checkpoints.RemoveAsync(resolutionName, token);
+                await read.CommitAsync(token);
+            }
+        }
+
+        IOException dismissalError = new("SQLite rejected directory move dismissal.");
+        root.Faults.BeforeCommit = () => throw dismissalError;
+        Assert.Same(dismissalError, await Assert.ThrowsAsync<IOException>(() => root.FileSystem.DismissRemoteConflictAsync(conflictId, token).AsTask()));
+        root.Faults.BeforeCommit = null;
+        await using (ICloudStateTransaction read = await root.Store.BeginTransactionAsync(token))
+        {
+            Assert.NotNull(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(pathIndex, token));
+            Assert.Equal(!legacy, await read.Checkpoints.GetAsync(resolutionName, token) is not null);
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(sourceName), token));
+            Assert.Null(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(destinationName), token));
+        }
+        Assert.Equal(CloudRemoteConflictDismissalStatus.Dismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+        await root.RestartAsync();
+        await using CloudLocalChangeFeed feed = root.FileSystem.CreateLocalChangeFeed(null, new FeedSource());
+        await feed.StartAsync(token);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        Assert.True((await feed.ReadBatchAsync(token)).RequiresFullRescan);
+        Assert.Equal(CloudRemoteConflictDismissalStatus.AlreadyDismissed, await root.FileSystem.DismissRemoteConflictAsync(conflictId, token));
+        await using (ICloudStateTransaction read = await root.Store.BeginTransactionAsync(token))
+        {
+            Assert.Null(await read.Conflicts.GetAsync(conflictId, token));
+            Assert.Null(await read.Checkpoints.GetAsync(originalEvidence, token));
+            Assert.Null(await read.Checkpoints.GetAsync(resolutionName, token));
+            Assert.Null(await read.Checkpoints.GetAsync(pathIndex, token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(sourceName), token));
+            Assert.NotNull(await read.Checkpoints.GetAsync(RemoteMetadataIntent.PendingObservationPathName(destinationName), token));
+            Assert.Equal(batch.FinalCursor.ToArray(), (await read.RemoteBatches.GetAsync(batch.BatchId, token))!.Cursor.ToArray());
+        }
+        Assert.True(File.Exists(Path.Combine(target, "child.txt")));
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+    }
+
     [Fact]
     public async Task ManagedMoveAutomaticallyPreparesAndRetriesWithoutAnotherNativeMove()
     {
