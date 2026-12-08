@@ -1070,10 +1070,14 @@ public sealed partial class CloudFileSystem
 
         if (options.PreserveUnsynchronizedLocalContent && context.LocalOperations.Count != 0)
         {
-            return RemoteEntryOutcome.ConflictResult(CreateConflict(
-                change,
-                localState,
-                CloudRemoteConflictReason.Move));
+            RemoteMoveIntent? evidence = !directoryMove && request is not null
+                ? await CaptureRemoteFileMoveConflictAsync(change, localState, request, context.LocalOperations, cancellationToken)
+                    .ConfigureAwait(false)
+                : null;
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, localState, CloudRemoteConflictReason.Move)) with
+            {
+                FileMoveIntent = evidence,
+            };
         }
 
         if (context.ByPath is not null &&

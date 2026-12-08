@@ -145,9 +145,11 @@ an unbound create entry and path protection, including for an empty file or dire
 can publish a `Metadata` conflict while the original source remains in place. Older file move
 checkpoints for an observed target creation can recover the unbound entry with the same operation ID.
 The original native binding transfers to a durable `Metadata` conflict when a prepared file
-or directory move is blocked by a local observation. Explicit `KeepRemote` authenticates that
-binding before it can move the source. The resolution records its preparation before the native
-rename so an interruption can be retried with the same conflict ID. Dismissing an interrupted
+or directory move is blocked by a local observation. When pending journal entries block a file
+move before preparation, its durable `Move` conflict includes the source binding and ancestor
+evidence if CfSharp can authenticate them. Explicit `KeepRemote` rechecks the retained binding
+before moving the source, including after restart. The resolution records its preparation before
+the native rename so an interruption can be retried with the same conflict ID. Dismissing an interrupted
 resolution atomically protects both paths and requires a fresh full rescan. For older directory
 resolutions without a progress record, this also applies when the original directory is verified
 at its prepared destination and the projection receipt is missing.

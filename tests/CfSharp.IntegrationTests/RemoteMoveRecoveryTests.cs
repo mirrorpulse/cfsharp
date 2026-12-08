@@ -223,6 +223,87 @@ public sealed partial class RemoteMoveRecoveryTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task KeepRemoteAfterPendingJournalConflictRequiresTheOriginalFile(bool replaceSource, bool dirty)
+    {
+        await using MoveRoot root = await MoveRoot.OpenAsync(false, false);
+        const string sourceName = "Docs\\remote.bin";
+        const string relocatedName = "Docs\\relocated.bin";
+        CloudFile source = root.FileSystem.GetFile(sourceName);
+        if (dirty) { await source.SetInSyncAsync(false); }
+        CloudItemSnapshot original = await source.InspectAsync();
+        Assert.NotNull(original.LocalBinding);
+        if (dirty) { Assert.Equal(CloudSynchronizationState.NotInSync, original.SynchronizationState); }
+
+        CloudOperationJournalEntry pending;
+        await using (ICloudStateTransaction seed = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            pending = await seed.Operations.EnqueueAsync(new(Guid.NewGuid(), CloudStateOperationKind.ContentUpdate,
+                root.ItemId, new LocalChangePayload(sourceName, null, false, now).Encode(), now));
+            await seed.CommitAsync();
+        }
+        CloudRemoteApplyResult apply = await root.ApplyAsync();
+        Assert.False(apply.RequiresRetry);
+        Assert.Equal(CloudRemoteConflictReason.Move, Assert.Single(apply.Entries).Conflict?.Reason);
+        Assert.Equal(root.Batch.FinalCursor.ToArray(), apply.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(apply.ConflictIds);
+        string evidenceName = RemoteMoveIntent.FileConflictName(conflictId);
+        await using (ICloudStateTransaction read = await root.Factory.Store!.BeginTransactionAsync())
+        {
+            CloudStateCheckpoint evidence = Assert.IsType<CloudStateCheckpoint>(await read.Checkpoints.GetAsync(evidenceName));
+            Assert.Equal(original.LocalBinding, RemoteMoveIntent.Decode(evidence.Value).Object.Binding);
+            Assert.Empty(await read.Checkpoints.ListAsync(RemoteMoveIntent.Prefix));
+        }
+
+        string targetPath = Path.Combine(root.Path, root.Target);
+        if (replaceSource)
+        {
+            File.Move(source.FullPath, Path.Combine(root.Path, relocatedName));
+            CloudPlaceholderSpec spec = CloudFilePlaceholderSpec.CreateBuilder("remote.bin", root.Identity, 512).WithInSyncState(true).Build();
+            CloudPlaceholderNativeBatchResult copy = CloudPlaceholderPlatform.CreatePlaceholders(Path.GetDirectoryName(source.FullPath)!, [spec], true);
+            Assert.Equal(0, copy.HResult);
+            Assert.Equal(0, Assert.Single(copy.Entries).HResult);
+        }
+        Assert.False(File.Exists(targetPath));
+        await root.RestartAsync();
+        CloudItemSnapshot beforeResolution = await root.FileSystem.GetFile(sourceName).InspectAsync();
+        Assert.Equal(original.PlaceholderIdentity.ToArray(), beforeResolution.PlaceholderIdentity.ToArray());
+        Assert.Equal(replaceSource, beforeResolution.LocalBinding != original.LocalBinding);
+
+        CloudRemoteApplyEntryResult outcome = await root.FileSystem.ResolveRemoteConflictAsync(conflictId,
+            new(CloudRemoteConflictDecision.KeepRemote));
+        Assert.Equal(replaceSource ? CloudRemoteApplyEntryStatus.Conflict : CloudRemoteApplyEntryStatus.Applied, outcome.Status);
+        Assert.Equal(!replaceSource, File.Exists(targetPath));
+        if (replaceSource)
+        {
+            Assert.Equal(beforeResolution.LocalBinding, (await root.FileSystem.GetFile(sourceName).InspectAsync()).LocalBinding);
+            Assert.Equal(original.LocalBinding, (await root.FileSystem.GetFile(relocatedName).InspectAsync()).LocalBinding);
+        }
+        else
+        {
+            Assert.False(File.Exists(source.FullPath));
+            CloudItemSnapshot moved = await root.FileSystem.GetFile(root.Target).InspectAsync();
+            Assert.Equal(original.LocalBinding, moved.LocalBinding);
+            Assert.Equal(original.SynchronizationState, moved.SynchronizationState);
+        }
+        await using ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync();
+        Assert.Equal(replaceSource, await verify.Conflicts.GetAsync(conflictId) is not null);
+        Assert.Equal(replaceSource, await verify.Checkpoints.GetAsync(evidenceName) is not null);
+        Assert.Empty(await verify.Checkpoints.ListAsync(RemoteMoveIntent.Prefix));
+        CloudOperationJournalEntry retained = Assert.IsType<CloudOperationJournalEntry>(await verify.Operations.GetAsync(pending.OperationId));
+        Assert.Equal(pending.Sequence, retained.Sequence);
+        Assert.Equal(pending.Payload.ToArray(), retained.Payload.ToArray());
+        Assert.Equal(root.Batch.FinalCursor.ToArray(), (await verify.RemoteBatches.GetAsync(root.Batch.BatchId))!.Cursor.ToArray());
+        CloudItemState owner = Assert.IsType<CloudItemState>(await verify.Items.GetByItemIdAsync(root.ItemId));
+        Assert.Equal(replaceSource ? sourceName : root.Target, owner.RelativePath);
+        Assert.Equal(replaceSource ? "v1" : "v2", owner.RemoteRevision);
+        Assert.Equal(0, root.Provider.Reads);
+    }
+
+    [Theory]
     [InlineData("replacement")]
     [InlineData("source-occupant")]
     [InlineData("parent-replaced")]

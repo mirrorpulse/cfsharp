@@ -67,9 +67,9 @@ public sealed partial class CloudFileSystem
                 return RemoteEntryOutcome.ConflictResult(conflict);
             }
             original = RemoteMoveIntent.Decode(checkpoint.Value);
-            if (!original.RequireInSync || original.ProjectedAtTicks.HasValue)
+            if (!original.PreserveContent || original.ProjectedAtTicks.HasValue)
             {
-                throw new InvalidDataException("The file move conflict does not identify an original unprojected preparation.");
+                throw new InvalidDataException("The file move conflict does not identify original, unprojected source evidence.");
             }
             await ValidateRemoteMoveIntentAsync(transaction, change, original, cancellationToken).ConfigureAwait(false);
             sourceState = await transaction.Items.GetByItemIdAsync(original.Original.ItemId, cancellationToken).ConfigureAwait(false);
@@ -86,8 +86,11 @@ public sealed partial class CloudFileSystem
                 throw RemoteMoveUnresolved(original, "conflict owner validation");
             }
             resolution = await PrepareRemoteFileMoveAsync(change, sourceState, options, request,
-                cancellationToken, name, original).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("An authorized file move must have a preparation.");
+                cancellationToken, name, original).ConfigureAwait(false);
+            if (resolution is null)
+            {
+                return RemoteEntryOutcome.ConflictResult(conflict);
+            }
         }
         if (!SameRemoteNamespaceBinding(original.Object, resolution.Object) ||
             original.Object.RelativePath != resolution.Object.RelativePath || !SameRemoteItemOwner(resolution.Original, original.Original))
@@ -95,6 +98,61 @@ public sealed partial class CloudFileSystem
             throw new InvalidDataException("The authorized move does not match the original file conflict.");
         }
         return await CompleteRemoteFileMoveAsync(change, resolution, cancellationToken, name).ConfigureAwait(false);
+    }
+
+    private async ValueTask<RemoteMoveIntent?> CaptureRemoteFileMoveConflictAsync(CloudRemoteChange change, CloudItemState original,
+        RemoteChangeRequest request, IReadOnlyList<CloudOperationJournalEntry> localOperations, CancellationToken cancellationToken)
+    {
+        if (original.IsTombstone || original.Kind != CloudItemKind.File || original.RemoteId != change.RemoteId ||
+            (change.ItemId.HasValue && change.ItemId != original.ItemId))
+        {
+            return null;
+        }
+
+        RemoteNamespaceObject? observed;
+        RemoteNamespaceObject[] parents;
+        string targetRelativePath;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string source = ToFullPath(change.PreviousRelativePath!);
+            string target = ToFullPath(change.RelativePath);
+            using CloudPathHandleLease chains = CloudPathHandleLease.OpenParentChains(SyncRootPath, [source, target]);
+            using RemoteNamespaceParentLease parentLease = HoldRemoteNamespaceParents(source, target);
+            using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
+            observed = TryObserveRemoteNamespaceObject(guard, directory: false, requireInSync: false, preserveContent: false, out _);
+            if (observed is null || !CloudDirectoryStateProjection.SamePath(observed.RelativePath, original.RelativePath) ||
+                !CloudPlaceholderIdentity.TryDecode(observed.Identity, out CloudPlaceholderIdentity? identity) ||
+                identity.ItemId != original.ItemId || identity.RemoteId != original.RemoteId ||
+                (original.LocalFileId is long recorded && CloudItemInspector.Inspect(guard, source, CloudItemKind.File).LocalFileId != recorded))
+            {
+                return null;
+            }
+
+            parents = parentLease.Parents;
+            targetRelativePath = ReadRemoteFileMoveTargetPath(target);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or
+            Win32Exception or CloudFilesException or NotSupportedException)
+        {
+            // A blocked move still records its conflict when the native source cannot be authenticated.
+            return null;
+        }
+
+        // This is conflict evidence. Only a later explicit resolution may prepare or rename the file.
+        await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        if (!SameRemoteItemOwner(await transaction.Items.GetByItemIdAsync(original.ItemId, cancellationToken).ConfigureAwait(false), original))
+        {
+            return null;
+        }
+        Guid scope = await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, false, cancellationToken).ConfigureAwait(false);
+        if (scope == Guid.Empty)
+        {
+            scope = await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, true, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        return CreateRemoteFileMoveIntent(scope, request, original, observed, parents, targetRelativePath,
+            requireInSync: false, localOperations);
     }
 
     private async ValueTask<RemoteMoveIntent?> PrepareRemoteFileMoveAsync(CloudRemoteChange change,
@@ -107,12 +165,30 @@ public sealed partial class CloudFileSystem
         using CloudPathHandleLease chains = CloudPathHandleLease.OpenParentChains(SyncRootPath, [source, target]);
         using RemoteNamespaceParentLease parentLease = HoldRemoteNamespaceParents(source, target);
         using SafeFileHandle guard = WindowsFileMetadata.Open(source, preventDelete: true);
-        RemoteNamespaceObject observed = ObserveRemoteNamespaceObject(guard, directory: false, effectiveOptions.PreserveUnsynchronizedLocalContent,
-            preserveContent: effectiveOptions.PreserveUnsynchronizedLocalContent);
+        // An early conflict can retain a binding while the file is dirty. A later mismatch
+        // leaves that conflict open before any authorized preparation is written.
+        bool bindingOnly = conflictEvidence is { RequireInSync: false };
+        RemoteNamespaceObject? observed = TryObserveRemoteNamespaceObject(guard, directory: false,
+            effectiveOptions.PreserveUnsynchronizedLocalContent, preserveContent: effectiveOptions.PreserveUnsynchronizedLocalContent, out string? mismatch);
+        if (observed is null)
+        {
+            if (bindingOnly) { return null; }
+            throw new IOException(mismatch);
+        }
         if (authorizedSource is not null && (observed.Binding != authorizedSource.LocalBinding ||
             !observed.Identity.AsSpan().SequenceEqual(authorizedSource.PlaceholderIdentity.Span)))
         {
             return null;
+        }
+        if (conflictEvidence is not null)
+        {
+            if (!SameRemoteNamespaceBinding(conflictEvidence.Object, observed) ||
+                observed.RelativePath != conflictEvidence.Object.RelativePath)
+            {
+                if (bindingOnly) { return null; }
+                throw RemoteMoveUnresolved(conflictEvidence, "conflict source validation");
+            }
+            ValidateRemoteMoveParents(conflictEvidence, source, target);
         }
         CloudPlaceholderIdentity identity = CloudPlaceholderIdentity.Decode(observed.Identity);
         if (original.IsTombstone || original.Kind != CloudItemKind.File || original.RemoteId != change.RemoteId ||
@@ -121,20 +197,9 @@ public sealed partial class CloudFileSystem
         {
             throw new IOException("The remote move source does not match its original durable identity.");
         }
-        if (conflictEvidence is not null)
-        {
-            if (!SameRemoteNamespaceBinding(conflictEvidence.Object, observed) ||
-                observed.RelativePath != conflictEvidence.Object.RelativePath)
-            {
-                throw RemoteMoveUnresolved(conflictEvidence, "conflict source validation");
-            }
-            ValidateRemoteMoveParents(conflictEvidence, source, target);
-        }
 
         IReadOnlyList<RemoteNamespaceObject> parents = parentLease.Parents;
-        string destinationParent = Path.GetDirectoryName(target)!;
-        using SafeFileHandle parentHandle = WindowsFileMetadata.Open(destinationParent, preventDelete: true);
-        string actualTarget = Path.Combine(WindowsFileMetadata.ReadFinalPath(parentHandle.DangerousGetHandle()), Path.GetFileName(target));
+        string targetRelativePath = ReadRemoteFileMoveTargetPath(target);
         await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         if (!SameRemoteItemState(await transaction.Items.GetByItemIdAsync(original.ItemId, cancellationToken).ConfigureAwait(false), original))
         {
@@ -150,7 +215,6 @@ public sealed partial class CloudFileSystem
             }
         }
 
-        CloudRemoteApplyOptions policy = request.Options;
         IReadOnlyList<CloudOperationJournalEntry> localOperations = await ReadValidatedRemoteLocalOperationsAsync(
             transaction, original.ItemId, int.MaxValue, cancellationToken).ConfigureAwait(false);
         if (effectiveOptions.PreserveUnsynchronizedLocalContent && localOperations.Count != 0)
@@ -164,18 +228,32 @@ public sealed partial class CloudFileSystem
         }
 
         Guid scope = await CloudDirectoryMoveEvidence.GetScopeAsync(transaction, true, cancellationToken).ConfigureAwait(false);
-        RemoteMoveIntent intent = new(scope, SyncRootPath, request.Batch.BatchId, request.EntryIndex,
-            request.Batch.Fingerprint.ToArray(), Path.GetRelativePath(SyncRootPath, actualTarget),
-            policy.PreserveUnsynchronizedLocalContent, policy.SuppressLocalEcho,
-            policy.EchoSuppressionLifetime.Ticks, policy.EchoSuppressionObservationCount,
-            original, observed, parents, null, effectiveOptions.PreserveUnsynchronizedLocalContent,
-            RemoteNamespaceEvidence.FingerprintOperations(localOperations), null);
+        RemoteMoveIntent intent = CreateRemoteFileMoveIntent(scope, request, original, observed, parents, targetRelativePath,
+            effectiveOptions.PreserveUnsynchronizedLocalContent, localOperations);
         await transaction.Checkpoints.UpsertAsync(new(checkpointName ?? RemoteMoveIntent.Name(intent.BatchId, intent.EntryIndex),
             intent.Encode(), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
         ValidateRemoteMoveParents(intent, source, target);
         RequireSameRemoteNamespaceObject(observed, ObserveRemoteNamespaceObject(guard, false, intent.RequireInSync, intent.RequireInSync));
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return intent;
+    }
+
+    private string ReadRemoteFileMoveTargetPath(string target)
+    {
+        using SafeFileHandle parent = WindowsFileMetadata.Open(Path.GetDirectoryName(target)!, preventDelete: true);
+        string actualTarget = Path.Combine(WindowsFileMetadata.ReadFinalPath(parent.DangerousGetHandle()), Path.GetFileName(target));
+        return Path.GetRelativePath(SyncRootPath, actualTarget);
+    }
+
+    private RemoteMoveIntent CreateRemoteFileMoveIntent(Guid scope, RemoteChangeRequest request, CloudItemState original,
+        RemoteNamespaceObject observed, IReadOnlyList<RemoteNamespaceObject> parents, string targetRelativePath,
+        bool requireInSync, IReadOnlyList<CloudOperationJournalEntry> localOperations)
+    {
+        CloudRemoteApplyOptions policy = request.Options;
+        return new(scope, SyncRootPath, request.Batch.BatchId, request.EntryIndex,
+            request.Batch.Fingerprint.ToArray(), targetRelativePath, policy.PreserveUnsynchronizedLocalContent, policy.SuppressLocalEcho,
+            policy.EchoSuppressionLifetime.Ticks, policy.EchoSuppressionObservationCount, original, observed, parents, null,
+            requireInSync, RemoteNamespaceEvidence.FingerprintOperations(localOperations), null);
     }
 
     private async ValueTask<RemoteEntryOutcome> CompleteRemoteFileMoveAsync(CloudRemoteChange change,
