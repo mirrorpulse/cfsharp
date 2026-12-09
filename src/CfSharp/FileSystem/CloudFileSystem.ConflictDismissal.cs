@@ -149,6 +149,7 @@ public sealed partial class CloudFileSystem
             await checkpoints.RemoveAsync(resolutionName, cancellationToken).ConfigureAwait(false);
         }
         await RetireUnfinishedDirectoryMoveIndexAsync(checkpoints, proof, cancellationToken).ConfigureAwait(false);
+        await checkpoints.RemoveAsync(RemoteDirectoryMoveRevision.Name(proof.ProofId), cancellationToken).ConfigureAwait(false);
         await checkpoints.RemoveAsync(conflictName, cancellationToken).ConfigureAwait(false);
         return needsRescan;
     }

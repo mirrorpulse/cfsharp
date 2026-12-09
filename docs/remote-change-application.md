@@ -182,9 +182,14 @@ it. `KeepRemote` leaves this conflict unresolved, and dismissal removes its reta
 The conservative policy rejects nonzero modified content ranges; an explicit force policy retains
 its original dirty content and pending journal without acknowledging or marking them clean.
 
-The path/revision projection and echo suppression commit together. Before publishing a file or
-directory move as `Applied`, CfSharp rechecks its projected owner and original native target
-binding. Namespace guards hold the target through the result commit. If validation fails, the
+For file moves, the path, revision and echo suppression commit together. For directory moves,
+CfSharp records the source revision at preparation and settles the revision after verifying the
+namespace projection. The revision decision and any revision write commit together. Replay and
+`KeepRemote` use this evidence to preserve later acknowledged revisions. If a legacy directory
+move already has a verified namespace projection, replay preserves the durable revision when
+the original revision decision is unavailable.
+Before publishing a file or directory move as `Applied`, CfSharp rechecks its projected owner and
+original native target binding. Namespace guards hold the target through the result commit. If validation fails, the
 original safe cursor and move preparation remain available for recovery. Preparation cleanup and original
 outcome/progress commit together. Any pre-commit fault leaves evidence; a late exception after commit
 is resolved by rereading durable state on the next call. Entry storage failures retain a failed,

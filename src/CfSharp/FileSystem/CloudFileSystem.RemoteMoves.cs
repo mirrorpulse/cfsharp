@@ -449,6 +449,58 @@ public sealed partial class CloudFileSystem
         return RemoteEntryOutcome.AppliedResult;
     }
 
+    private async ValueTask<bool> HasProjectedRemoteDirectoryMoveAsync(CloudDirectoryMoveProof proof, CloudItemState owner,
+        CancellationToken cancellationToken)
+    {
+        if (!CloudDirectoryStateProjection.SamePath(owner.RelativePath, proof.DestinationRelativePath)) { return false; }
+        await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        return await HasDirectoryMoveReceiptAsync(transaction, proof, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<bool> HasDirectoryMoveReceiptAsync(ICloudStateTransaction transaction, CloudDirectoryMoveProof proof,
+        CancellationToken cancellationToken) =>
+        await transaction.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId), cancellationToken).ConfigureAwait(false)
+            is { } receipt && receipt.Value.Span.SequenceEqual(proof.Encode());
+
+    private async ValueTask SettleRemoteDirectoryMoveRevisionAsync(CloudRemoteChange change, CloudItemState admittedOwner,
+        string preparationName, CloudDirectoryMoveReconciliationResult projection, CancellationToken cancellationToken)
+    {
+        using IDisposable publication = await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
+        await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        RemoteDirectoryMoveIntent intent = await ReadRemoteDirectoryMoveIntentCoreAsync(transaction.Checkpoints,
+            preparationName, change, preserveContent: null, cancellationToken).ConfigureAwait(false)
+            ?? throw new IOException("The projected directory move has no retained preparation.");
+        CloudDirectoryMoveProof proof = intent.Proof;
+        string revisionName = RemoteDirectoryMoveRevision.Name(proof.ProofId);
+        CloudStateCheckpoint? revision = await transaction.Checkpoints.GetAsync(revisionName, cancellationToken).ConfigureAwait(false);
+        if (RemoteDirectoryMoveRevision.IsSettled(revision)) { return; }
+
+        CloudItemState? owner = await transaction.Items.GetByItemIdAsync(proof.RootItemId, cancellationToken).ConfigureAwait(false);
+        if (!await HasDirectoryMoveReceiptAsync(transaction, proof, cancellationToken).ConfigureAwait(false) ||
+            owner is not { IsTombstone: false, Kind: CloudItemKind.Directory } || owner.RemoteId != change.RemoteId ||
+            !CloudDirectoryStateProjection.SamePath(owner.RelativePath, proof.DestinationRelativePath))
+        {
+            throw new IOException("The original directory move projection changed before revision publication.");
+        }
+
+        // Revisions are opaque. A previously projected legacy move lacks evidence that it
+        // still owns the current revision. For new preparations, compare against the revision
+        // captured before the move, and seal the decision atomically with any revision write.
+        bool ownsRevision = revision is not null
+            ? owner.RemoteRevision == RemoteDirectoryMoveRevision.ReadBefore(revision)
+            : projection.Outcome == CloudDirectoryMoveReconciliationOutcome.Projected &&
+                CloudDirectoryStateProjection.SamePath(admittedOwner.RelativePath, proof.SourceRelativePath) &&
+                owner.RemoteRevision == admittedOwner.RemoteRevision;
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (ownsRevision && owner.RemoteRevision != change.RemoteRevision)
+        {
+            await transaction.Items.UpsertAsync(new(owner.ItemId, owner.RemoteId, owner.RelativePath, owner.Kind,
+                change.RemoteRevision, owner.LocalFileId, false, now), cancellationToken).ConfigureAwait(false);
+        }
+        await transaction.Checkpoints.UpsertAsync(RemoteDirectoryMoveRevision.Complete(revisionName, now), cancellationToken).ConfigureAwait(false);
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private async ValueTask<RemoteMoveOutcomeLease?> HoldRemoteMoveOutcomeAsync(ICloudStateTransaction transaction,
         CloudRemoteChange change, string name, bool resolvingConflict, CancellationToken cancellationToken)
     {
@@ -486,16 +538,18 @@ public sealed partial class CloudFileSystem
         // An exact-path directory no-op reports success without preparing a native rename.
         if (directory is null) { return null; }
         CloudDirectoryMoveProof proof = directory.Proof;
-        CloudStateCheckpoint? receipt = await transaction.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId),
-            cancellationToken).ConfigureAwait(false);
+        string revisionName = RemoteDirectoryMoveRevision.Name(proof.ProofId);
+        CloudStateCheckpoint? revision = await transaction.Checkpoints.GetAsync(revisionName, cancellationToken).ConfigureAwait(false);
         CloudItemState? owner = await transaction.Items.GetByItemIdAsync(proof.RootItemId, cancellationToken).ConfigureAwait(false);
-        if (receipt is null || !receipt.Value.Span.SequenceEqual(proof.Encode()) ||
+        if (!RemoteDirectoryMoveRevision.IsSettled(revision) ||
+            !await HasDirectoryMoveReceiptAsync(transaction, proof, cancellationToken).ConfigureAwait(false) ||
             owner is not { IsTombstone: false, Kind: CloudItemKind.Directory } || owner.RemoteId != change.RemoteId ||
-            owner.RemoteRevision != change.RemoteRevision || !CloudDirectoryStateProjection.SamePath(owner.RelativePath, change.RelativePath))
+            !CloudDirectoryStateProjection.SamePath(owner.RelativePath, change.RelativePath))
         {
             throw new IOException("The original directory move projection changed before outcome publication.");
         }
 
+        await transaction.Checkpoints.RemoveAsync(revisionName, cancellationToken).ConfigureAwait(false);
         return HoldRemoteMoveOutcome(ToFullPath(proof.DestinationRelativePath), (handle, parents) =>
         {
             RemoteNamespaceObject observed = ObserveRemoteNamespaceObject(handle, true, requireInSync: false);

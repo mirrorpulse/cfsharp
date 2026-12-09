@@ -162,6 +162,27 @@ internal sealed record RemoteMoveIntent(
 
 internal sealed record RemoteDirectoryMoveParent(CloudLocalFileBinding Binding, long CreationTime);
 
+internal static class RemoteDirectoryMoveRevision
+{
+    internal const string Prefix = "cfsharp/remote-directory-move-revision/v1/";
+    private const byte Settled = 2;
+
+    internal static string Name(Guid proofId) => Prefix + proofId.ToString("N");
+
+    internal static byte[] Before(string? revision) => revision is null ? [0] : [1, .. CloudDirectoryEvidenceCodec.Utf8.GetBytes(revision)];
+
+    internal static CloudStateCheckpoint Complete(string name, DateTimeOffset now) => new(name, [Settled], now);
+
+    internal static bool IsSettled(CloudStateCheckpoint? checkpoint) => checkpoint is not null && checkpoint.Value.Span is [Settled];
+
+    internal static string? ReadBefore(CloudStateCheckpoint checkpoint) => checkpoint.Value.Span switch
+    {
+        [0] => null,
+        [1, .. var revision] => CloudDirectoryEvidenceCodec.Utf8.GetString(revision),
+        _ => throw new InvalidDataException("The remote directory move revision evidence is malformed."),
+    };
+}
+
 internal sealed record RemoteDirectoryMoveIntent(CloudDirectoryMoveProof Proof, bool PreserveContent, bool ForceApply,
     RemoteDirectoryMoveParent? TargetParent)
 {

@@ -114,6 +114,7 @@ public sealed partial class CloudFileSystem
                 await transaction.Checkpoints.UpsertAsync(new(RemoteMoveIntent.DirectoryConflictName(conflictId), intent.Encode(), now),
                     cancellationToken).ConfigureAwait(false);
                 await RetireUnfinishedDirectoryMoveIndexAsync(transaction.Checkpoints, intent.Proof, cancellationToken).ConfigureAwait(false);
+                await transaction.Checkpoints.RemoveAsync(RemoteDirectoryMoveRevision.Name(intent.Proof.ProofId), cancellationToken).ConfigureAwait(false);
             }
             else
             {

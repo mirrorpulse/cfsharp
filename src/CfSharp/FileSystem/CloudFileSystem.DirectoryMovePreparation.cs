@@ -164,6 +164,8 @@ public sealed partial class CloudFileSystem
                 targetParent ?? throw new InvalidOperationException("A remote directory move requires target parent evidence."));
             await transaction.Checkpoints.UpsertAsync(new(remoteName, intent.Encode(), DateTimeOffset.UtcNow),
                 cancellationToken).ConfigureAwait(false);
+            await transaction.Checkpoints.UpsertAsync(new(RemoteDirectoryMoveRevision.Name(proof.ProofId),
+                RemoteDirectoryMoveRevision.Before(root.RemoteRevision), DateTimeOffset.UtcNow), cancellationToken).ConfigureAwait(false);
         }
         if (!captured.Matches(CloudDirectoryMoveEvidence.Capture(guard.DangerousGetHandle(), SyncRootPath)))
         {

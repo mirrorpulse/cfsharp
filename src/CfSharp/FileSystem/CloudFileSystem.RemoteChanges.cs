@@ -182,7 +182,7 @@ public sealed partial class CloudFileSystem
                         PreserveUnsynchronizedLocalContent = pendingDirectoryMove.PreserveContent && !pendingDirectoryMove.ForceApply,
                     };
                     outcome = await CompletePreparedRemoteDirectoryMoveAsync(preparedChange, preparedOptions,
-                        pendingDirectoryMove, cancellationToken).ConfigureAwait(false);
+                        pendingDirectoryMove, RemoteMoveIntent.DirectoryName(batch.BatchId, index), cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
@@ -396,7 +396,7 @@ public sealed partial class CloudFileSystem
         if (directoryMoveIntent is not null)
         {
             outcome = await CompletePreparedRemoteDirectoryMoveAsync(retry, resolutionOptions, directoryMoveIntent,
-                cancellationToken, conflictId).ConfigureAwait(false);
+                RemoteMoveIntent.DirectoryConflictName(conflictId), cancellationToken, conflictId).ConfigureAwait(false);
         }
         else if (resolveFileMove)
         {
@@ -1154,7 +1154,8 @@ public sealed partial class CloudFileSystem
     }
 
     private async ValueTask<RemoteEntryOutcome> CompletePreparedRemoteDirectoryMoveAsync(CloudRemoteChange change,
-        CloudRemoteApplyOptions options, RemoteDirectoryMoveIntent intent, CancellationToken cancellationToken, Guid? conflictId = null)
+        CloudRemoteApplyOptions options, RemoteDirectoryMoveIntent intent, string preparationName,
+        CancellationToken cancellationToken, Guid? conflictId = null)
     {
         CloudDirectoryMoveProof proof = intent.Proof;
         CloudItemState? localState = (await ReadRemoteEntryContextAsync(change, cancellationToken).ConfigureAwait(false)).LocalState;
@@ -1165,15 +1166,16 @@ public sealed partial class CloudFileSystem
         {
             throw new IOException("The remote directory move no longer has its original durable owner.");
         }
+        // The previous revision gates the original rename. A verified projection can
+        // still settle its outcome after a later acknowledgement changes the revision.
         if (change.PreviousRemoteRevision is { } previous && localState.RemoteRevision != previous &&
-            (localState.RemoteRevision != change.RemoteRevision ||
-             !CloudDirectoryStateProjection.SamePath(localState.RelativePath, proof.DestinationRelativePath)))
+            !await HasProjectedRemoteDirectoryMoveAsync(proof, localState, cancellationToken).ConfigureAwait(false))
         {
             throw new IOException("The durable revision changed while the remote directory move was pending.");
         }
 
         return await MoveTrackedRemoteItemAsync(change, localState, options, new(proof),
-            new(null, null) { OriginalTargetParent = intent.TargetParent, ResolutionConflictId = conflictId }, cancellationToken)
+            new(null, null) { OriginalTargetParent = intent.TargetParent, PreparationName = preparationName, ResolutionConflictId = conflictId }, cancellationToken)
             .ConfigureAwait(false);
     }
 
@@ -1198,9 +1200,10 @@ public sealed partial class CloudFileSystem
             }
         }
 
+        CloudItemMoveResult? moved;
         try
         {
-            CloudItemMoveResult? moved = await MoveCoreAsync(source, destination, destinationName, moveOptions,
+            moved = await MoveCoreAsync(source, destination, destinationName, moveOptions,
                 options.PreserveUnsynchronizedLocalContent ? (localState, suppressionId) : null,
                 directoryMove, cancellationToken).ConfigureAwait(false);
             if (moved is null)
@@ -1231,6 +1234,13 @@ public sealed partial class CloudFileSystem
                 };
             }
             throw;
+        }
+        string? preparationName = directoryMove?.Request is { } request
+            ? RemoteMoveIntent.DirectoryName(request.Batch.BatchId, request.EntryIndex) : directoryMove?.PreparationName;
+        if (preparationName is not null && moved.DirectoryReconciliation is { } projection)
+        {
+            await SettleRemoteDirectoryMoveRevisionAsync(change, localState, preparationName, projection, cancellationToken).ConfigureAwait(false);
+            return RemoteEntryOutcome.AppliedResult;
         }
         await UpdateRemoteItemRevisionAsync(
                 localState.ItemId,

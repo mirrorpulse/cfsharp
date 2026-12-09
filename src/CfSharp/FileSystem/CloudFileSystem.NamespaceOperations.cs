@@ -468,6 +468,7 @@ public sealed partial class CloudFileSystem
     private sealed record RemoteDirectoryMove(CloudItemSnapshot? Source, RemoteChangeRequest? Request, bool ForceApply = false)
     {
         internal RemoteDirectoryMoveParent? OriginalTargetParent { get; init; }
+        internal string? PreparationName { get; init; }
         internal Guid? ResolutionConflictId { get; init; }
         internal Func<CancellationToken, ValueTask>? RegisterEchoBeforeRename { get; init; }
     }
