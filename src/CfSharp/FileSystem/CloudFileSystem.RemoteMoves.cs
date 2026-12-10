@@ -318,11 +318,11 @@ public sealed partial class CloudFileSystem
         }
 
         CloudItemState? current = await transaction.Items.GetByItemIdAsync(intent.Original.ItemId, cancellationToken).ConfigureAwait(false);
-        CloudItemState expected = intent.ProjectedAtTicks is long ticks
-            ? new(intent.Original.ItemId, change.RemoteId, change.RelativePath, CloudItemKind.File,
-                change.RemoteRevision, intent.Original.LocalFileId, false, new DateTimeOffset(ticks, TimeSpan.Zero))
-            : intent.Original;
-        if (!SameRemoteItemState(current, expected))
+        CloudItemState expected = intent.Original;
+        bool matchesProjection = intent.ProjectedAtTicks.HasValue
+            ? MatchesProjectedRemoteFileMove(current, intent, change.RelativePath)
+            : SameRemoteItemState(current, expected);
+        if (!matchesProjection)
         {
             throw RemoteMoveUnresolved(intent, "durable projection validation");
         }
@@ -368,7 +368,10 @@ public sealed partial class CloudFileSystem
             }
         }
 
-        if (!RemoteNamespaceEvidence.FingerprintOperations(await ReadValidatedRemoteLocalOperationsAsync(transaction,
+        // A forced move admitted the pending journal at projection. Its later
+        // acknowledgements must not prevent settling the already completed rename.
+        bool validateLocalOperations = !intent.ProjectedAtTicks.HasValue || intent.RequireInSync;
+        if (validateLocalOperations && !RemoteNamespaceEvidence.FingerprintOperations(await ReadValidatedRemoteLocalOperationsAsync(transaction,
                 expected.ItemId, int.MaxValue, cancellationToken).ConfigureAwait(false)).AsSpan().SequenceEqual(intent.LocalOperationsFingerprint))
         {
             throw RemoteMoveUnresolved(intent, "local operations validation");
@@ -511,9 +514,7 @@ public sealed partial class CloudFileSystem
             RemoteMoveIntent intent = RemoteMoveIntent.Decode(checkpoint.Value);
             await ValidateRemoteMoveIntentAsync(transaction, change, intent, cancellationToken).ConfigureAwait(false);
             CloudItemState? state = await transaction.Items.GetByItemIdAsync(intent.Original.ItemId, cancellationToken).ConfigureAwait(false);
-            if (intent.ProjectedAtTicks is not long ticks || !SameRemoteItemState(state, new(intent.Original.ItemId,
-                change.RemoteId, change.RelativePath, CloudItemKind.File, change.RemoteRevision, intent.Original.LocalFileId,
-                false, new DateTimeOffset(ticks, TimeSpan.Zero))))
+            if (!intent.ProjectedAtTicks.HasValue || !MatchesProjectedRemoteFileMove(state, intent, change.RelativePath))
             {
                 throw RemoteMoveUnresolved(intent, "terminal durable projection");
             }
@@ -739,6 +740,13 @@ public sealed partial class CloudFileSystem
 
     private static bool SameRemoteItemState(CloudItemState? current, CloudItemState expected) =>
         current is not null && current.UpdatedAt == expected.UpdatedAt && SameRemoteItemOwner(current, expected);
+
+    // The projection and its receipt committed together. A later ACK can advance the
+    // revision and update time while the item still owns the verified native target.
+    private static bool MatchesProjectedRemoteFileMove(CloudItemState? current, RemoteMoveIntent intent, string projectedPath) =>
+        current is { Kind: CloudItemKind.File, IsTombstone: false } && current.ItemId == intent.Original.ItemId &&
+        current.RemoteId == intent.Original.RemoteId && current.RelativePath == projectedPath &&
+        current.LocalFileId == intent.Original.LocalFileId;
 
     private static IOException RemoteMoveUnresolved(RemoteMoveIntent intent, string stage) =>
         new($"Remote batch '{intent.BatchId}' entry {intent.EntryIndex} remains pending at {stage}; " +
