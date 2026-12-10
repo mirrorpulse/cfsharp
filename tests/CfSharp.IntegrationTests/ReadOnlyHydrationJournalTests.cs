@@ -3017,6 +3017,13 @@ public sealed partial class CloudContentConfirmationTests
         ControlledMetadataSource source = new();
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
         await feed.StartAsync(token);
+        await using WindowsLocalChangeSource native = new(fixture.Root, 4096);
+        TaskCompletionSource<LocalChangeSourceEvent> renamedSize = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await native.StartAsync(change =>
+        {
+            if (change.RelativePath == renamed && change.SizeChange is { Length: 16 }) { renamedSize.TrySetResult(change); }
+            return ValueTask.CompletedTask;
+        }, token);
         await File.WriteAllTextAsync(originalPath, "original", token);
         await source.EmitAsync(new(LocalChangeSourceAction.Created, OriginalSizePath));
         CloudOperationJournalEntry created = await WaitForSingleMetadataJournalEntryAsync(factory!.Store!, token);
@@ -3024,7 +3031,9 @@ public sealed partial class CloudContentConfirmationTests
         await feed.AcknowledgeAsync([created.OperationId], token);
 
         File.Move(originalPath, renamedPath);
-        await source.EmitAsync(await CaptureSizeChangeAsync(fixture.Root, renamed, renamedPath, token));
+        await File.AppendAllTextAsync(renamedPath, " changed", token);
+        LocalChangeSourceEvent sizeChange = await renamedSize.Task.WaitAsync(token);
+        await source.EmitAsync(sizeChange);
         CloudOperationJournalEntry size = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
         Assert.Null(size.ItemId);
         await using (ICloudStateTransaction state = await factory.Store!.BeginTransactionAsync(token))
@@ -3055,6 +3064,49 @@ public sealed partial class CloudContentConfirmationTests
         await using ICloudStateTransaction confirmed = await factory.Store!.BeginTransactionAsync(token);
         CloudItemState owner = Assert.Single(await confirmed.Items.ListSubtreeAsync(string.Empty, token));
         Assert.Equal((itemId, renamed), (owner.ItemId, owner.RelativePath));
+    }
+
+    [Fact]
+    public async Task NativeSizeBeforeCreateDoesNotRequireRescan()
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        CancellationToken token = deadline.Token;
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        await using WindowsLocalChangeSource native = new(fixture.Root, 4096);
+        TaskCompletionSource<LocalChangeSourceEvent> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<LocalChangeSourceEvent> size = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await native.StartAsync(change =>
+        {
+            if (change.RelativePath == OriginalSizePath)
+            {
+                if (change.Action == LocalChangeSourceAction.Created) { created.TrySetResult(change); }
+                if (change.SizeChange is { Length: 4 }) { size.TrySetResult(change); }
+            }
+            return ValueTask.CompletedTask;
+        }, token);
+        byte[] bytes = [11, 22, 33, 44];
+        string path = Path.Combine(fixture.Root, OriginalSizePath);
+        await File.WriteAllBytesAsync(path, bytes, token);
+        LocalChangeSourceEvent capturedCreate = await created.Task.WaitAsync(token);
+        LocalChangeSourceEvent capturedSize = await size.Task.WaitAsync(token);
+
+        await source.EmitAsync(capturedSize);
+        await source.EmitAsync(capturedCreate);
+        await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => row.Kind == CloudStateOperationKind.Create));
+
+        CloudLocalChangeBatch batch = await feed.ReadBatchAsync(token);
+        Assert.False(batch.RequiresFullRescan);
+        CloudLocalChange change = Assert.Single(batch.Changes);
+        Assert.Equal((CloudLocalChangeKind.Create, OriginalSizePath), (change.Kind, change.RelativePath));
+        Assert.NotNull(change.ItemId);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
+        await feed.AcknowledgeAsync([change.OperationId], token);
+        await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
+        Assert.Null(await read.Operations.GetAsync(change.OperationId, token));
     }
 
     [Trait("Category", "AccessJournal")]

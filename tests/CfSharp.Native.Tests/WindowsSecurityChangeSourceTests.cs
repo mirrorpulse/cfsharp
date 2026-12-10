@@ -91,6 +91,12 @@ public sealed class WindowsSecurityChangeSourceTests
         BinaryPrimitives.WriteUInt32LittleEndian(invalid, 0);
         BinaryPrimitives.WriteUInt32LittleEndian(invalid.AsSpan(4), 1);
         Assert.Throws<InvalidDataException>(() => WindowsSecurityChangeSource.Decode(invalid));
+        BinaryPrimitives.WriteUInt32LittleEndian(pair.AsSpan(4), 1);
+        Assert.Collection(WindowsSecurityChangeSource.Decode(pair, includesFileNames: true),
+            added => Assert.Equal(WindowsDirectoryChangeAction.Added, added.Action),
+            modified => Assert.Equal(WindowsDirectoryChangeAction.Modified, modified.Action));
+        BinaryPrimitives.WriteUInt32LittleEndian(pair.AsSpan(4), 6);
+        Assert.Throws<InvalidDataException>(() => WindowsSecurityChangeSource.Decode(pair, includesFileNames: true));
     }
 
     [Fact]

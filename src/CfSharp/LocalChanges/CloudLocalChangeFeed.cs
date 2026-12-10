@@ -1013,11 +1013,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 CloudDirectoryStateProjection.SamePath(intent.TargetRelativePath, previousPath.Value.RelativePath))));
         bool directoryArrival = kind == CloudLocalChangeKind.Move &&
             (uncertainDirectory ?? (previous?.Kind == CloudItemKind.Directory || Directory.Exists(path.FullPath)));
-        RemoteDirectoryMoveIntent[] directoryMoves = kind == CloudLocalChangeKind.Create || directoryArrival
+        bool initialFileSize = current is null && uncertainDirectory is null && sizeChange is { FollowsNativeCreate: true };
+        bool checkMoveEndpoint = kind == CloudLocalChangeKind.Create || initialFileSize;
+        RemoteDirectoryMoveIntent[] directoryMoves = checkMoveEndpoint || directoryArrival
             ? (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken).ConfigureAwait(false))
                 .Select(value => RemoteDirectoryMoveIntent.Decode(value.Value.Span)).ToArray()
             : [];
-        bool pendingMoveCreation = kind == CloudLocalChangeKind.Create && (pendingMove || directoryMoves.Any(intent =>
+        bool pendingMoveEndpoint = checkMoveEndpoint && (pendingMove || directoryMoves.Any(intent =>
             CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, path.RelativePath) ||
             CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath)));
         // A directory rename without local move evidence cannot project durable ownership.
@@ -1026,8 +1028,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         bool unboundDirectoryArrival = directoryArrival && previousPath is { } movedFrom && directoryMoves.Any(intent =>
             intent.PreserveContent && CloudDirectoryStateProjection.SamePath(intent.Proof.DestinationRelativePath, path.RelativePath) &&
             !CloudDirectoryStateProjection.SamePath(intent.Proof.SourceRelativePath, movedFrom.RelativePath));
-        pendingMove |= pendingMoveCreation || unboundDirectoryArrival;
-        bool unboundCreate = pendingMoveCreation || (kind == CloudLocalChangeKind.Create &&
+        pendingMove |= pendingMoveEndpoint || unboundDirectoryArrival;
+        bool unboundCreate = kind == CloudLocalChangeKind.Create && (pendingMoveEndpoint ||
             pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false));
         bool unboundArrival = unboundDirectoryArrival || (kind == CloudLocalChangeKind.Move && previousPath is { } originPath &&
             (pendingCreations.Any(intent => intent.PreserveContent && intent.NativeCreateStarted == false &&
@@ -1041,10 +1043,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         SizeObservationBinding? sizeBinding = null;
         if (sizeChange is { } size && uncertainDirectory is null)
         {
-            SizeObservationDisposition disposition = current is null
+            SizeObservationDisposition disposition = current is null && !initialFileSize
                 ? SizeObservationDisposition.Unbound
                 : InspectSizeObservation(path, current, size, out sizeBinding);
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
+            if (disposition == SizeObservationDisposition.CoveredByCreate && !(pendingCreation || pendingMove || pendingDelete))
+            { return null; }
             // The ordered name source establishes ownership. An unbound Size notice also
             // needs durable path protection when it arrives before remote preparation.
             // The live dirty ranges may still belong to an acknowledged write. NTFS can

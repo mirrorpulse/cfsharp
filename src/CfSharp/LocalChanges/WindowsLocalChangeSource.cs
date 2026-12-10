@@ -16,6 +16,8 @@ internal interface ILocalChangeSource : IAsyncDisposable
 /// </summary>
 internal sealed class WindowsLocalChangeSource : ILocalChangeSource
 {
+    private const int MaximumRecentFileCreations = 4096;
+
     private readonly string _rootPath;
     private readonly int _bufferCapacity;
     private readonly Action? _beforeSecurityRearm;
@@ -23,11 +25,13 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
     private readonly Action? _beforeAttributeStart;
     private readonly Action? _afterMetadataDisposal;
     private readonly object _gate = new();
+    private readonly Dictionary<ulong, (string Path, ulong ParentId)> _recentFileCreations = [];
     private FileSystemWatcher? _watcher;
     private WindowsSecurityChangeSource? _securityWatcher;
     private WindowsSecurityChangeSource? _attributeWatcher;
     private WindowsSecurityChangeSource? _sizeWatcher;
     private Func<LocalChangeSourceEvent, ValueTask>? _eventHandler;
+    private bool _nameWatcherFailed;
     private int _disposed;
     private Task? _disposal;
 
@@ -85,10 +89,11 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                 _securityWatcher = new(_rootPath, _bufferCapacity, OnSecurityChanged, OnSecurityError, _beforeSecurityRearm);
                 _beforeAttributeStart?.Invoke();
                 _attributeWatcher = new(_rootPath, _bufferCapacity, OnAttributesChanged, OnAttributeError, notifyFilter: 0x4);
-                // Hydration can raise Size without changing the logical file length.
-                // Keep that observation separate from last-write notices, including
-                // when both arrive for a real write that races hydration.
-                _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError, notifyFilter: 0x8);
+                // Hydration can raise Size without changing logical length. Keep it separate
+                // from LastWrite, and include names as evidence for the first sizes before
+                // the ordered name watcher delivers Created. Only that watcher publishes names.
+                _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError,
+                    notifyFilter: WindowsSecurityChangeSource.SizeAndFileNameFilter);
             }
         }
         catch (Exception startupFailure)
@@ -212,6 +217,17 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         lock (_gate)
         {
             if (_sizeWatcher is null) { return; }
+            if (change.Action != WindowsDirectoryChangeAction.Modified)
+            {
+                _recentFileCreations.Remove(change.FileId);
+                if (!_nameWatcherFailed && change.Action == WindowsDirectoryChangeAction.Added &&
+                    !change.IsDirectory && change.FileId != 0)
+                {
+                    if (_recentFileCreations.Count == MaximumRecentFileCreations) { _recentFileCreations.Clear(); }
+                    _recentFileCreations.Add(change.FileId, (change.RelativePath, change.ParentFileId));
+                }
+                return;
+            }
             LocalSecurityChangeIdentity identity = new(_sizeWatcher.VolumeSerialNumber, _sizeWatcher.RootFileId,
                 change.FileId, change.ParentFileId, change.IsDirectory);
             CfPlaceholderState state = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)
@@ -219,7 +235,9 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                 : CfPlaceholderState.Invalid;
             PublishCore(new(LocalChangeSourceAction.SizeModified, change.RelativePath,
                 SizeChange: new(identity, change.FileSize, state == CfPlaceholderState.Invalid
-                    ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime)), fromSecurityPump: true);
+                    ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime,
+                    FollowsNativeCreate: _recentFileCreations.TryGetValue(change.FileId, out var created) &&
+                        created == (change.RelativePath, change.ParentFileId))), fromSecurityPump: true);
         }
     }
 
@@ -228,6 +246,7 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         lock (_gate)
         {
             if (_sizeWatcher is null) { return; }
+            _recentFileCreations.Clear();
             PublishCore(new(terminal ? LocalChangeSourceAction.SizeSubscriptionFailed :
                 error == 1022 ? LocalChangeSourceAction.Overflow : LocalChangeSourceAction.Error, string.Empty, error),
                 fromSecurityPump: true);
@@ -258,7 +277,12 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         LocalChangeSourceAction action = args.GetException() is InternalBufferOverflowException
             ? LocalChangeSourceAction.Overflow
             : LocalChangeSourceAction.Error;
-        Publish(new(action, string.Empty));
+        lock (_gate)
+        {
+            _recentFileCreations.Clear();
+            _nameWatcherFailed |= action == LocalChangeSourceAction.Error;
+            PublishCore(new(action, string.Empty));
+        }
     }
 
     internal void OnSecurityError(int error, bool terminal)

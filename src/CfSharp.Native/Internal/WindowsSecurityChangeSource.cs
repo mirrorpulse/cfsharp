@@ -9,6 +9,8 @@ namespace CfSharp.Native;
 // path in a FileSystemWatcher callback cannot recover that identity after a rename/replacement.
 internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
 {
+    internal const uint SizeAndFileNameFilter = 0x8 | 0x1;
+
     private readonly object _gate = new();
     private readonly SafeFileHandle _directory;
     private readonly ManualResetEvent _completed = new(false);
@@ -27,7 +29,8 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
     internal WindowsSecurityChangeSource(string path, int capacity, Action<WindowsSecurityChange> changed,
         Action<int, bool> error, Action? beforeRearm = null, uint notifyFilter = 0x100)
     {
-        if (notifyFilter is not (0x100 or 0x4 or 0x8)) { throw new ArgumentOutOfRangeException(nameof(notifyFilter)); }
+        if (notifyFilter is not (0x100 or 0x4 or 0x8 or SizeAndFileNameFilter))
+        { throw new ArgumentOutOfRangeException(nameof(notifyFilter)); }
         _changed = changed;
         _error = error;
         _beforeRearm = beforeRearm;
@@ -163,10 +166,10 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
     private unsafe WindowsSecurityChange[] ReadChanges(uint bytes)
     {
         if (bytes > _capacity) { throw new InvalidDataException("The security notification buffer is truncated."); }
-        return Decode(new ReadOnlySpan<byte>((void*)_buffer, (int)bytes));
+        return Decode(new ReadOnlySpan<byte>((void*)_buffer, (int)bytes), _notifyFilter == SizeAndFileNameFilter);
     }
 
-    internal static unsafe WindowsSecurityChange[] Decode(ReadOnlySpan<byte> buffer)
+    internal static unsafe WindowsSecurityChange[] Decode(ReadOnlySpan<byte> buffer, bool includesFileNames = false)
     {
         List<WindowsSecurityChange> changes = [];
         const int header = 84; // FIELD_OFFSET(FILE_NOTIFY_EXTENDED_INFORMATION, FileName), not sizeof.
@@ -178,10 +181,14 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
             if (record.FileNameLength == 0 || (record.FileNameLength & 1) != 0 || record.FileNameLength > buffer.Length - header)
             { throw new InvalidDataException("The security notification name is truncated."); }
             int end = checked(header + (int)record.FileNameLength);
-            if (record.Action != 3) { throw new InvalidDataException("Unexpected action in a metadata-only subscription."); }
+            WindowsDirectoryChangeAction action = (WindowsDirectoryChangeAction)record.Action;
+            if (action != WindowsDirectoryChangeAction.Modified &&
+                (!includesFileNames || action is < WindowsDirectoryChangeAction.Added or > WindowsDirectoryChangeAction.RenamedNewName))
+            { throw new InvalidDataException("Unexpected action in a directory change subscription."); }
             changes.Add(new(new string(MemoryMarshal.Cast<byte, char>(buffer[header..end])), record.FileId,
                 record.ParentFileId, (record.FileAttributes & 0x10) != 0)
             {
+                Action = action,
                 FileAttributes = record.FileAttributes,
                 ReparsePointTag = record.ReparsePointTag,
                 FileSize = record.FileSize,
@@ -242,8 +249,18 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
     private static unsafe partial bool CancelIoEx(SafeFileHandle directory, NativeOverlapped* overlapped);
 }
 
+internal enum WindowsDirectoryChangeAction : uint
+{
+    Added = 1,
+    Removed = 2,
+    Modified = 3,
+    RenamedOldName = 4,
+    RenamedNewName = 5,
+}
+
 internal readonly record struct WindowsSecurityChange(string RelativePath, ulong FileId, ulong ParentFileId, bool IsDirectory)
 {
+    internal WindowsDirectoryChangeAction Action { get; init; }
     internal uint FileAttributes { get; init; }
     internal uint ReparsePointTag { get; init; }
     internal long FileSize { get; init; }
