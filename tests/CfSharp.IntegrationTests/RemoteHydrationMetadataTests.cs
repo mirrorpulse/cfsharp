@@ -51,7 +51,9 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(CloudSynchronizationState.InSync, after.SynchronizationState);
         Assert.Equal(hydrate ? CloudContentAvailability.FullyAvailable : CloudContentAvailability.OnlineOnly, after.ContentAvailability);
         Assert.Equal((before.LocalBinding, before.ItemId, before.RemoteRevision), (after.LocalBinding, after.ItemId, after.RemoteRevision));
-        Assert.Empty(await ReadJournalAsync());
+        IReadOnlyList<CloudOperationJournalEntry> afterRead = await ReadJournalAsync();
+        Assert.True(afterRead.Count == 0, $"Attributes {before.Attributes:X} -> {after.Attributes:X}. " +
+            $"States {before.PlaceholderState} -> {after.PlaceholderState}. Operations: {string.Join(", ", afterRead.Select(row => row.Kind))}.");
         fixture.Provider.ReplaceContent(replacement);
         CloudRemoteChange update = new("update", CloudRemoteChangeKind.FileUpsert, remoteId, "v2", CloudItemKind.File,
             path, itemId, previousRemoteRevision: "v1", length: replacement.Length,
@@ -223,7 +225,11 @@ public sealed partial class CloudContentConfirmationTests
                 LocalChangeSourceAction.AttributesModified, IsCleanResidentAttribute);
             LocalCloudItemInspection after = CloudItemInspector.Inspect(file.FullPath, CloudItemKind.File, fixture.Root);
             evidence.Complete(binding, probe, file.FullPath, before, after);
-            Assert.NotNull(await probe.Completion.Task);
+            Assert.True(await probe.Completion.Task is not null,
+                $"Attributes {before.Attributes:X} -> {after.Attributes:X}. States {before.PlaceholderState} -> {after.PlaceholderState}. " +
+                $"Times {before.CreationTime:O}/{before.LastWriteTime:O}/{before.ChangeTime} -> " +
+                $"{after.CreationTime:O}/{after.LastWriteTime:O}/{after.ChangeTime}. " +
+                $"Validated/modified data {before.ValidatedDataSize}/{before.ModifiedDataSize} -> {after.ValidatedDataSize}/{after.ModifiedDataSize}.");
 
             LocalChangeSourceEvent edit = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath,
                 () => source.EmitAsync(hydration).AsTask(), token, LocalChangeSourceAction.AttributesModified, HasHiddenAttribute);
