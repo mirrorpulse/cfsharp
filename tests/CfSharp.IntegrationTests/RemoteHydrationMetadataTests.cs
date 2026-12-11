@@ -395,6 +395,85 @@ public sealed partial class CloudContentConfirmationTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeferredMetadataConflictKeepRemoteRequiresCleanFileContent(bool editAfterConflict)
+    {
+        byte[] initial = "seed"u8.ToArray();
+        byte[] local = "edit"u8.ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: initial);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "deferred-metadata-conflict", "v1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, initial.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+        Assert.Equal(initial, await File.ReadAllBytesAsync(file.FullPath, token));
+
+        ControlledMetadataSource source = new();
+        await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
+        {
+            await feed.StartAsync(token);
+            await source.EmitAsync(await CaptureNativeModificationAsync(fixture.Root, file.RelativePath, () =>
+            {
+                File.SetAttributes(file.FullPath, File.GetAttributes(file.FullPath) | FileAttributes.Hidden);
+                return Task.CompletedTask;
+            }, token, LocalChangeSourceAction.AttributesModified, HasHiddenAttribute));
+            CloudLocalChange original = Assert.Single((await feed.ReadBatchAsync(token)).Changes);
+            Assert.Equal((CloudLocalChangeKind.MetadataUpdate, identity.ItemId), (original.Kind, original.ItemId));
+        }
+
+        CloudItemSnapshot before = await file.InspectAsync(token);
+        CloudRemoteChange upsert = new("truncate", CloudRemoteChangeKind.FileUpsert, identity.RemoteId, "v2", CloudItemKind.File,
+            file.RelativePath, identity.ItemId, previousRemoteRevision: "v1", length: 0,
+            metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+        CloudRemoteChangeBatch batch = new("deferred-metadata-conflict", new byte[] { 1 }, [upsert], new byte[] { 2 });
+        CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        CloudRemoteApplyEntryResult blocked = Assert.Single(result.Entries);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
+        Assert.Equal(batch.FinalCursor.ToArray(), result.SafeCursor.ToArray());
+        Guid conflictId = Assert.Single(result.ConflictIds);
+        IReadOnlyList<CloudOperationJournalEntry> originalRows = await AccessRowsAsync(factory!);
+        Assert.Single(originalRows);
+
+        if (editAfterConflict)
+        {
+            await WriteAccessTestContentAsync(file.FullPath, local);
+            CloudItemSnapshot dirty = await file.InspectAsync(token);
+            Assert.Equal(CloudSynchronizationState.NotInSync, dirty.SynchronizationState);
+            Assert.True(dirty.ModifiedDataSize > 0);
+        }
+        await fixture.RestartAsync();
+        AssertOriginalAccessRows(originalRows, await AccessRowsAsync(factory!));
+        CloudRemoteConflictRecord stored = Assert.Single(await fixture.System.ListRemoteConflictsAsync(token));
+        Assert.Equal((conflictId, CloudRemoteConflictReason.Metadata), (stored.ConflictId, stored.Conflict.Reason));
+
+        CloudRemoteApplyEntryResult resolved = await fixture.System.ResolveRemoteConflictAsync(conflictId,
+            new(CloudRemoteConflictDecision.KeepRemote), token);
+        CloudItemSnapshot after = await fixture.File.InspectAsync(token);
+        Assert.Equal((before.LocalBinding, identity.ItemId), (after.LocalBinding, after.ItemId));
+        if (editAfterConflict)
+        {
+            Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, resolved.Status);
+            Assert.Equal(CloudRemoteConflictReason.Content, resolved.Conflict!.Reason);
+            Assert.Equal("v1", after.RemoteRevision);
+            Assert.Equal(local, await File.ReadAllBytesAsync(file.FullPath, token));
+            Assert.Equal(conflictId, Assert.Single(await fixture.System.ListRemoteConflictsAsync(token)).ConflictId);
+            AssertOriginalAccessRows(originalRows, await AccessRowsAsync(factory!));
+        }
+        else
+        {
+            Assert.Equal(CloudRemoteApplyEntryStatus.Applied, resolved.Status);
+            Assert.Equal("v2", after.RemoteRevision);
+            Assert.Empty(await File.ReadAllBytesAsync(file.FullPath, token));
+            Assert.Empty(await fixture.System.ListRemoteConflictsAsync(token));
+        }
+    }
+
     private sealed class MetadataOnlyResolver(Func<Task>? beforeKeepRemote) : ICloudRemoteConflictResolver
     {
         internal CloudRemoteConflictReason? Reason { get; private set; }

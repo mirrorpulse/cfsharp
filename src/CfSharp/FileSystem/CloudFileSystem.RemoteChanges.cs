@@ -295,6 +295,8 @@ public sealed partial class CloudFileSystem
     /// For a metadata update, retry KeepRemote with the same conflict identifier to
     /// settle a verified native write without changing the placeholder again. If the
     /// outcome cannot be verified, reconcile the root before dismissing the conflict.
+    /// For a file upsert blocked by metadata, KeepRemote checks the current file content
+    /// again. A content conflict leaves the original conflict identifier unresolved.
     /// Calls serialize on this file-system instance; no ownership of caller resources changes.
     /// Delete and metadata reconciliation conflicts remain Conflict for every decision.
     /// Directory moves with unavailable recovery evidence also remain Conflict.
@@ -423,7 +425,8 @@ public sealed partial class CloudFileSystem
                 cancellationToken,
                 deleteRequest,
                 new(conflict.Change, resolution.Decision, conflictId),
-                metadataProjectionName).ConfigureAwait(false);
+                metadataProjectionName,
+                requireCleanFileForResolution: RequiresCleanFileForResolution(conflict, resolution.Decision)).ConfigureAwait(false);
         }
         if (outcome.Status is not CloudRemoteApplyEntryStatus.Applied)
         {
@@ -698,11 +701,13 @@ public sealed partial class CloudFileSystem
                 cancellationToken,
                 request,
                 new(change, resolution.Decision),
-                requireCleanFileForResolution: change.Kind == CloudRemoteChangeKind.FileUpsert &&
-                    outcome.Conflict.Reason == CloudRemoteConflictReason.Metadata &&
-                    resolution.Decision == CloudRemoteConflictDecision.KeepRemote)
+                requireCleanFileForResolution: RequiresCleanFileForResolution(outcome.Conflict, resolution.Decision))
             .ConfigureAwait(false);
     }
+
+    private static bool RequiresCleanFileForResolution(CloudRemoteConflict conflict, CloudRemoteConflictDecision decision) =>
+        decision == CloudRemoteConflictDecision.KeepRemote && conflict.Reason == CloudRemoteConflictReason.Metadata &&
+        conflict.Change.Kind == CloudRemoteChangeKind.FileUpsert;
 
     private async ValueTask<RemoteEntryOutcome> ApplyRemoteEntryCoreAsync(
         CloudRemoteChange change,

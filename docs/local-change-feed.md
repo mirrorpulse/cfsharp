@@ -31,8 +31,9 @@ under the usual journal rules. Pending metadata can block an upsert with a `Meta
 For a file upsert, that classification also requires an in-sync placeholder with zero locally
 modified data. If the file is dirty or its content state cannot be confirmed, the upsert reports a
 `Content` conflict even while the local content notification is still queued.
-An inline `KeepRemote` decision for a file upsert's `Metadata` conflict repeats the content
-check before applying the update.
+A `KeepRemote` decision for a file upsert's `Metadata` conflict repeats the content check before
+applying the update, including when the application resolves the conflict later by ID. If the
+check finds dirty content, the call returns a `Content` conflict and keeps the original record.
 
 Size notifications have their own subscription because Windows can report a size change when
 hydration increases physical allocation and leaves the logical length unchanged. A size notice
