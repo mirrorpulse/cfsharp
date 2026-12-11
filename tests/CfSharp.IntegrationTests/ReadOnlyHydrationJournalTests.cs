@@ -3121,7 +3121,8 @@ public sealed partial class CloudContentConfirmationTests
     [InlineData(false, true)]
     public async Task NativeSizeBeforeCreateIsRetained(bool deliverCreate, bool disposeWhileWaiting)
     {
-        await using Fixture fixture = await Fixture.StartAsync();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
         CancellationToken token = deadline.Token;
         ControlledMetadataSource source = new();
@@ -3137,8 +3138,10 @@ public sealed partial class CloudContentConfirmationTests
                 deferred.TrySetResult();
                 if (deliverCreate) { releaseCreate.Set(); }
             });
+        int forwardedSize = 0;
         await native.StartAsync(change => change.RelativePath == OriginalSizePath &&
-            (change.Action == LocalChangeSourceAction.Created || change.SizeChange is { Length: 4 })
+            ((deliverCreate && change.Action == LocalChangeSourceAction.Created) ||
+                (change.SizeChange is { Length: 4 } && Interlocked.Exchange(ref forwardedSize, 1) == 0))
             ? source.EmitAsync(change) : ValueTask.CompletedTask, token);
         byte[] bytes = [11, 22, 33, 44];
         string path = Path.Combine(fixture.Root, OriginalSizePath);
@@ -3151,6 +3154,12 @@ public sealed partial class CloudContentConfirmationTests
                 Task disposing = native.DisposeAsync().AsTask();
                 releaseCreate.Set();
                 await disposing.WaitAsync(token);
+            }
+            if (!deliverCreate)
+            {
+                // Loss can be visible to readers before the unbound observation commits.
+                // Capture the reconciliation boundary after the actual Size row is durable.
+                await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => row.Kind == CloudStateOperationKind.ContentUpdate));
             }
             CloudLocalChangeBatch batch = await feed.ReadBatchAsync(token);
             Assert.Equal(!deliverCreate, batch.RequiresFullRescan);
