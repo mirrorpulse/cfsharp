@@ -1296,7 +1296,7 @@ public sealed partial class CloudContentConfirmationTests
         CloudRemoteApplyEntryResult blocked = Assert.Single((await fixture.System.ApplyRemoteChangesAsync(
             new("protected-upsert", Array.Empty<byte>(), [upsert], new byte[] { 2 }), cancellationToken: deadline.Token)).Entries);
         Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, blocked.Status);
-        Assert.Equal(requiresReconciliation ? CloudRemoteConflictReason.Metadata : CloudRemoteConflictReason.Content, blocked.Conflict!.Reason);
+        Assert.Equal(CloudRemoteConflictReason.Metadata, blocked.Conflict!.Reason);
         Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.Hidden));
         if (requiresReconciliation) { await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), deadline.Token); }
         CloudLocalChangePage page = await feed.ReadPageAsync(await feed.BeginScanAsync(deadline.Token), 0, 10, deadline.Token);

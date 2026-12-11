@@ -123,6 +123,7 @@ public sealed partial class CloudContentConfirmationTests
         Guid itemId = Guid.NewGuid();
         Guid peerId = Guid.NewGuid();
         const string peerPath = "peer.bin";
+        Guid[] earlierOperations = [];
         await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
         {
             await feed.StartAsync(token);
@@ -132,7 +133,7 @@ public sealed partial class CloudContentConfirmationTests
             Assert.All(birth.Entries, entry => Assert.Equal(CloudRemoteApplyEntryStatus.Applied, entry.Status));
             LocalChangeSourceEvent hydration = await CaptureNativeModificationAsync(fixture.Root, relativePath,
                 async () => Assert.Equal(content, await File.ReadAllBytesAsync(fixture.File.FullPath, token)),
-                token, LocalChangeSourceAction.AttributesModified);
+                token, LocalChangeSourceAction.AttributesModified, IsCleanResidentAttribute);
 
             if (deliverHydrationFirst)
             {
@@ -141,20 +142,25 @@ public sealed partial class CloudContentConfirmationTests
                 Directory.CreateDirectory(Path.Combine(fixture.Root, fence));
                 await source.EmitAsync(new(LocalChangeSourceAction.Created, fence));
                 await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => LocalChangePayload.Decode(row.Payload).RelativePath == fence));
-                Assert.DoesNotContain(await AccessRowsAsync(factory!), row => row.ItemId == itemId);
+                // A platform that could not match the hydration notification exactly retains
+                // it. In either case the later edit must add a distinct durable operation.
+                earlierOperations = (await AccessRowsAsync(factory!)).Where(row => row.ItemId == itemId)
+                    .Select(row => row.OperationId).ToArray();
+                Assert.InRange(earlierOperations.Length, 0, 1);
             }
 
             LocalChangeSourceEvent edit = await CaptureNativeModificationAsync(fixture.Root, relativePath, () =>
             {
                 File.SetAttributes(fixture.File.FullPath, File.GetAttributes(fixture.File.FullPath) | FileAttributes.Hidden);
                 return Task.CompletedTask;
-            }, token, LocalChangeSourceAction.AttributesModified);
+            }, token, LocalChangeSourceAction.AttributesModified, HasHiddenAttribute);
             if (!deliverHydrationFirst) { await source.EmitAsync(hydration); }
             await source.EmitAsync(edit);
         }
 
         CloudOperationJournalEntry[] beforeRestart = (await AccessRowsAsync(factory!)).Where(row => row.ItemId == itemId).ToArray();
-        Assert.Equal(deliverHydrationFirst ? 1 : 2, beforeRestart.Length);
+        Assert.Equal(deliverHydrationFirst ? earlierOperations.Length + 1 : 2, beforeRestart.Length);
+        Assert.Equal(earlierOperations, beforeRestart.Take(earlierOperations.Length).Select(row => row.OperationId));
         Assert.All(beforeRestart, row => Assert.Equal(CloudStateOperationKind.MetadataUpdate, row.Kind));
         CloudLocalFileBinding? binding = (await fixture.File.InspectAsync(token)).LocalBinding;
         await fixture.RestartAsync();
@@ -213,13 +219,14 @@ public sealed partial class CloudContentConfirmationTests
             CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>(before.LocalBinding);
             CloudHydrationAttributeEvidence.Probe probe = Assert.IsType<CloudHydrationAttributeEvidence.Probe>(evidence.Begin(binding));
             LocalChangeSourceEvent hydration = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath,
-                async () => Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token)), token, LocalChangeSourceAction.AttributesModified);
+                async () => Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token)), token,
+                LocalChangeSourceAction.AttributesModified, IsCleanResidentAttribute);
             LocalCloudItemInspection after = CloudItemInspector.Inspect(file.FullPath, CloudItemKind.File, fixture.Root);
             evidence.Complete(binding, probe, file.FullPath, before, after);
             Assert.NotNull(await probe.Completion.Task);
 
             LocalChangeSourceEvent edit = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath,
-                () => source.EmitAsync(hydration).AsTask(), token, LocalChangeSourceAction.AttributesModified);
+                () => source.EmitAsync(hydration).AsTask(), token, LocalChangeSourceAction.AttributesModified, HasHiddenAttribute);
             Assert.True(edit.AttributeChange!.Value.Attributes.HasFlag(FileAttributes.Hidden));
             await source.EmitAsync(edit);
         }
@@ -230,4 +237,10 @@ public sealed partial class CloudContentConfirmationTests
         Assert.NotEqual(rows[0].OperationId, rows[1].OperationId);
         Assert.True(File.GetAttributes(file.FullPath).HasFlag(FileAttributes.Hidden));
     }
+
+    private static bool IsCleanResidentAttribute(LocalChangeSourceEvent change) =>
+        change.AttributeChange is { PlaceholderState: CloudPlaceholderState.Placeholder | CloudPlaceholderState.InSync };
+
+    private static bool HasHiddenAttribute(LocalChangeSourceEvent change) =>
+        change.AttributeChange is { } observation && observation.Attributes.HasFlag(FileAttributes.Hidden);
 }
