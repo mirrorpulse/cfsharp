@@ -527,10 +527,17 @@ records a `Metadata` conflict.
 If a local rename already assigned the exact destination to another live item, replay verifies
 that the original directory is still at its source and records a `PathCollision` conflict. Both
 objects and the local `Move` entry remain available, and the remote batch advances past the conflict.
-If pending observations, local journal entries, or an out-of-sync placeholder block a move
-before preparation, the conflict has no original native binding. Both an inline `KeepRemote`
+
+When pending local journal entries block a file move before preparation, CfSharp retains the
+original native binding with the conflict if it can verify the source and its ancestors. After
+restart, call `ResolveRemoteConflictAsync` with the same conflict ID and `KeepRemote` to complete
+the move if the original file is still at the source and the retained evidence still matches.
+
+If a pending observation, local journal entry, or out-of-sync placeholder blocks a move before
+preparation and the conflict has no original native binding, both an inline `KeepRemote`
 and resolution by conflict ID leave it unresolved. Reconcile the observed paths before issuing
 a fresh move.
+
 The remote directory rename uses the same native handle for source validation and mutation.
 If the handle cannot authenticate the original directory's native binding, placeholder identity
 and path, the entry remains retryable at the previous safe cursor.
