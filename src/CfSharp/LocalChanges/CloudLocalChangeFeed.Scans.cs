@@ -126,7 +126,7 @@ public sealed partial class CloudLocalChangeFeed
         bool rescan = scan.RequiresFullRescan || HasUnpersistedLoss ||
             ScanIsInvalidated(scan) ||
             await RequiresScanReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
-        int validatedCount = rescan ? 0 : await ValidatedMetadataPrefixLengthAsync(transaction, journalPage.Operations, cancellationToken).ConfigureAwait(false);
+        int validatedCount = rescan ? 0 : await ValidatedObservationPrefixLengthAsync(transaction, journalPage.Operations, cancellationToken).ConfigureAwait(false);
         bool pendingValidation = validatedCount < journalPage.Operations.Count;
         CloudLocalChange[] changes = rescan ? [] : journalPage.Operations.Take(validatedCount).Select(DecodeScannedChange).ToArray();
         long lastScanned = pendingValidation
@@ -150,11 +150,12 @@ public sealed partial class CloudLocalChangeFeed
         try
         {
             CloudLocalChange change = ToChange(operation);
-            if (change.Kind == CloudLocalChangeKind.MetadataUpdate ||
-                (change.Kind == CloudLocalChangeKind.ContentUpdate && change.ItemId is null))
+            bool historicalPath = change.Kind == CloudLocalChangeKind.MetadataUpdate ||
+                (change.ItemId is null && change.Kind is CloudLocalChangeKind.ContentUpdate or CloudLocalChangeKind.Create or CloudLocalChangeKind.Move);
+            if (historicalPath)
             {
-                // Retained metadata and unbound content describe historical paths.
-                // Reconciliation can leave a junction in place at the old path.
+                // Historical observations can outlive the object at their path.
+                // Reconciliation can leave a junction at that location.
                 CloudItemPathResolver.ResolveLexically(_syncRootPath, change.RelativePath, allowRoot: false);
             }
             else
@@ -163,7 +164,14 @@ public sealed partial class CloudLocalChangeFeed
             }
             if (change.PreviousRelativePath is not null)
             {
-                CloudItemPathResolver.Resolve(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                if (historicalPath)
+                {
+                    CloudItemPathResolver.ResolveLexically(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                }
+                else
+                {
+                    CloudItemPathResolver.Resolve(_syncRootPath, change.PreviousRelativePath, allowRoot: false);
+                }
             }
 
             if ((change.Kind == CloudLocalChangeKind.Move) != (change.PreviousRelativePath is not null))
@@ -202,19 +210,25 @@ public sealed partial class CloudLocalChangeFeed
     private async ValueTask<bool> RequiresScanReconciliationAsync(ICloudStateTransaction transaction,
         CancellationToken cancellationToken) =>
         (await ReadCheckpointAsync(transaction, cancellationToken).ConfigureAwait(false)).RequiresFullRescan ||
-        await RequiresCreationReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
+        await RequiresNamespaceReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false) ||
         await RequiresMetadataReconciliationAsync(transaction, cancellationToken).ConfigureAwait(false);
 
-    private static async ValueTask<bool> RequiresCreationReconciliationAsync(ICloudStateTransaction transaction,
+    private static async ValueTask<bool> RequiresNamespaceReconciliationAsync(ICloudStateTransaction transaction,
         CancellationToken cancellationToken) =>
         (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.ObservationsPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
         (await transaction.Checkpoints.ListAsync(NamespaceObservationsPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
+        await HasPendingRemoteNamespaceRecoveryAsync(transaction, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask<bool> HasPendingRemoteNamespaceRecoveryAsync(ICloudStateTransaction transaction,
+        CancellationToken cancellationToken) =>
+        (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken)
+            .ConfigureAwait(false)).Count != 0 ||
         (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.Prefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
-        (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken)
+        (await transaction.Checkpoints.ListAsync(RemoteMoveIntent.DirectoryPrefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0 ||
-        (await transaction.Checkpoints.ListAsync(RemoteCreationIntent.Prefix, cancellationToken)
+        (await transaction.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix, cancellationToken)
             .ConfigureAwait(false)).Count != 0;
 }

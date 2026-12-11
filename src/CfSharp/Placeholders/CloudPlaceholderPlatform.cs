@@ -80,7 +80,7 @@ internal static class CloudPlaceholderPlatform
             fixed (char* baseDirectoryPointer = baseDirectoryPath)
             fixed (CfPlaceholderCreateInfo* entriesPointer = nativeEntries)
             {
-                uint entriesProcessed;
+                uint entriesProcessed = 0;
                 int hresult = CfApi.CfCreatePlaceholders(
                     baseDirectoryPointer,
                     entriesPointer,

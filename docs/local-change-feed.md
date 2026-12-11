@@ -17,11 +17,57 @@ attribute suppression requires the explicit caller guarantee described in
 [metadata echo coordination](metadata-echo-coordination.md). Security and data notifications bypass
 that authorization as well. Windows can report an attribute
 change during a rename without changing resident bytes. That observation remains metadata; the
-independent size, last-write and creation-time subscription still reports conservative content
-candidates, including same-length writes before, between or after successive renames. No content
-read, timestamp heuristic, in-sync flag or rename window suppresses a data notification. An attribute
+independent last-write and creation-time subscription still reports conservative content
+candidates, including same-length writes before, between or after successive renames. An attribute
 record delivered after its path has moved or been replaced remains an unbound metadata observation
 requiring reconciliation, rather than discovering a new object at the historical path.
+
+Size notifications have their own subscription because Windows can report a size change when
+hydration increases physical allocation and leaves the logical length unchanged. A size notice
+for a known file placeholder produces no content row when the native notice and the current
+object agree on identity, logical length and in-sync state, and Windows reports only validated
+data. This also applies while a remote create, move, or delete is pending. A placeholder can
+become out of sync from an attribute edit, and a later write can change
+the modified-data count before an older size notice is processed. An out-of-sync size notice
+can bind only when the native record's last-write and change times still match the file and
+Windows reports modified data. Acknowledging a bound content operation records its observation
+time for that item. An out-of-sync size notice whose native change time is at or before this
+boundary remains unbound, since the modified data may belong to the acknowledged write even when
+Windows reports identical timestamps. The feed checks matching native times again around the journal commit.
+If the object was replaced, the captured and current states disagree, or modified data cannot be
+confirmed, the feed retains an unbound observation and requires reconciliation. When a native add
+precedes a size notice for the same ordinary file, the Windows source briefly waits for the ordered
+Create notification before forwarding Size. Every deferred notice is forwarded, including when the
+wait expires or the source shuts down. If no matching item was established, including when Create
+was suppressed as a provider echo, the feed retains the Size notice as unbound and writes a path
+marker. Protected remote creation and moves check the marker until reconciliation.
+When a local rename arrives at a prepared remote destination and ownership cannot be projected
+safely, the feed retains an unbound `Move` with the original operation ID and both historical
+paths. The same commit protects both paths. After reconciliation, the observation can be paged
+and acknowledged even if an endpoint now refers to a different namespace.
+The feed holds the publication lock through binding and any retry that writes the unbound observation,
+so prepared remote mutations waiting on it can see the marker before their native operation.
+The ordered name subscription establishes ownership, including when Size arrives before a rename or
+after an ordinary name disappears. A size notice for an
+ordinary file can reuse an existing item ID only when its durable native file ID matches the
+observed object. An acknowledgement can advance the stored remote revision independently of the
+placeholder. The feed matches the placeholder's item ID and remote ID against the stored item,
+then rechecks the native binding and complete native identity, including its revision, before
+and after committing the journal row. A durable validation
+receipt withholds the row from reads and acknowledgement until the second check. If the object
+changed or the feed stopped during publication, reconciliation exposes the original operation
+with the same ID and sequence and no item association. File-system startup recovers staged
+observations before remote apply or feed startup. Recovery protects the observed path and the
+item previously associated with the journal row, even if that item moved before restart. The
+protection lasts until reconciliation, including for attribute edits that leave the placeholder in sync.
+A size row rejected during live publication keeps the same protection for its observed path and
+original item, including when a move commits between staging and final validation.
+Remote application encountering a live
+pending association returns a retryable entry and leaves its safe cursor at the previous durable
+entry. Last-write notifications remain
+independent, so a same-length local write overlapping hydration can still be read and acknowledged
+separately.
+
 For newly discovered ordinary files and directories, the feed also retains the native NTFS file
 reference in the official item row. A later attribute record can bind to that exact object without
 requiring a placeholder identity. Older ordinary rows without that binding remain unbound until
@@ -251,6 +297,8 @@ blocks pages immediately. Reading a page never clears recovery markers.
 Legacy batch reads and scan capture retain loss already pending at entry or received during
 the read, even when the worker commits the rescan marker before the reading transaction returns.
 The original journal remains pending until explicitly acknowledged after reconciliation.
+Paged reads validate the relative path of an unbound `Create` lexically after reconciliation.
+The recorded creation can be read and acknowledged even if that historical path is now a junction.
 
 An overflow/error or a full-rescan acknowledgement invalidates previously captured scans even
 after the durable marker is cleared. Capture a full-rescan boundary immediately before reconciling
@@ -295,6 +343,14 @@ alone cannot establish historical native ownership.
 Provider-originated writes can be wrapped by `SuppressProviderEchoAsync` so they do not become
 uploads. Hydration, pinning, and availability transitions are not local upload operations by
 themselves.
+
+For placeholder files, both manual content tickets and automatic file upsert tickets require an
+in-sync placeholder with no modified data. A clean Size notification may leave a ticket active.
+A subsequent local write with modified data still enters the journal. An ordinary file must
+still exist at the notified path to match a manual content ticket. If the path has a tracked
+owner, the ordinary file's native ID must also match the owner's stored file ID. If a rename
+has already removed the path or a different file now occupies it, the feed retains the queued
+content observation and then processes the rename in source order.
 
 ### Acknowledging uploaded snapshots
 

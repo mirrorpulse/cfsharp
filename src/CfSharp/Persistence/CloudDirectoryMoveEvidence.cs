@@ -260,7 +260,6 @@ internal static class CloudDirectoryMoveEvidence
         {
             throw new InvalidOperationException($"Directory recovery requires a live managed placeholder directory (directory={metadata.Directory}, deletePending={metadata.DeletePending}, state={metadata.PlaceholderState}).");
         }
-
         _ = CloudPlaceholderIdentity.Decode(metadata.PlaceholderIdentity);
         CloudLocalFileBinding binding;
         try
@@ -272,7 +271,7 @@ internal static class CloudDirectoryMoveEvidence
             throw new CloudDirectoryEvidenceUnavailableException("Storage cannot supply a complete directory binding.", exception);
         }
 
-        return new DirectoryNativeObservation(binding, metadata.PlaceholderIdentity, WindowsFileMetadata.ReadFinalPath(handle));
+        return new DirectoryNativeObservation(binding, metadata.PlaceholderIdentity, WindowsFileMetadata.ReadFinalPath(handle), metadata.InSync);
     }
 
     internal static async ValueTask PrepareAsync(ICloudStateTransaction transaction, CloudDirectoryMoveProof proof,
@@ -338,7 +337,7 @@ internal sealed record CloudDirectoryMember(Guid ItemId, CloudItemKind Kind, str
 internal sealed class CloudDirectoryEvidenceUnavailableException(string message, Exception? innerException = null)
     : NotSupportedException(message, innerException);
 
-internal sealed record DirectoryNativeObservation(CloudLocalFileBinding Binding, byte[] Identity, string ActualPath)
+internal sealed record DirectoryNativeObservation(CloudLocalFileBinding Binding, byte[] Identity, string ActualPath, bool InSync)
 {
     internal bool Matches(DirectoryNativeObservation other) => Binding == other.Binding &&
         Identity.AsSpan().SequenceEqual(other.Identity) && string.Equals(ActualPath, other.ActualPath, StringComparison.Ordinal);

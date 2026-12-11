@@ -419,7 +419,7 @@ public sealed class CloudPlaceholderBatchTests
     {
         public ICloudItemStateRepository Items => this;
 
-        public ICloudCheckpointRepository Checkpoints => throw new NotSupportedException();
+        public ICloudCheckpointRepository Checkpoints => EmptyCheckpointRepository.Instance;
 
         public ICloudOperationJournal Operations => throw new NotSupportedException();
 

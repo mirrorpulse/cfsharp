@@ -28,6 +28,7 @@ public sealed class RemoteCreationIntentTests
         Assert.Null(decoded.Parents);
         Assert.Null(decoded.CreatedObject);
         Assert.Null(decoded.RootPath);
+        Assert.Null(decoded.NativeCreateStarted);
         Assert.Equal(Guid.Empty, decoded.StoreScope);
         Assert.Equal(legacy.Identity.ItemId, decoded.Identity.ItemId);
     }
@@ -41,8 +42,22 @@ public sealed class RemoteCreationIntentTests
             Assert.Throws<InvalidDataException>(() => RemoteCreationIntent.Decode(encoded.AsMemory(0, length)));
         }
         Assert.Throws<InvalidDataException>(() => RemoteCreationIntent.Decode((byte[])[.. encoded, 1]));
-        BitConverter.GetBytes(5).CopyTo(encoded, 0);
+        BitConverter.GetBytes(6).CopyTo(encoded, 0);
         Assert.Throws<InvalidDataException>(() => RemoteCreationIntent.Decode(encoded));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeAttemptStateSurvivesWithoutAReceipt(bool started)
+    {
+        RemoteCreationIntent intent = CreateIntent() with { Committed = false, CreatedObject = null, Attributes = null };
+        Assert.Null(RemoteCreationIntent.Decode(intent.Encode()).NativeCreateStarted);
+        byte[] encoded = (intent with { NativeCreateStarted = started }).Encode();
+        Assert.Equal(started, RemoteCreationIntent.Decode(encoded).NativeCreateStarted);
+        encoded[^1] = 2;
+        Assert.Throws<InvalidDataException>(() => RemoteCreationIntent.Decode(encoded));
+        Assert.Throws<InvalidDataException>(() => RemoteCreationIntent.Decode((CreateIntent() with { NativeCreateStarted = false }).Encode()));
     }
 
     [Fact]

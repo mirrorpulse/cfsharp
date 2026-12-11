@@ -11,27 +11,39 @@ internal interface ILocalChangeSource : IAsyncDisposable
 }
 
 /// <summary>
-/// Combines the Windows data/name watcher and identity-bearing attribute and security notifications
+/// Combines the Windows name and time watcher with identity-bearing size, attribute and security notifications
 /// into the immutable local-change source contract.
 /// </summary>
 internal sealed class WindowsLocalChangeSource : ILocalChangeSource
 {
+    private const int MaximumRecentFileCreations = 4096;
+    private const int InitialSizeWaitMilliseconds = 250;
+
     private readonly string _rootPath;
     private readonly int _bufferCapacity;
     private readonly Action? _beforeSecurityRearm;
     private readonly Action? _beforeTerminalSecurityDelivery;
     private readonly Action? _beforeAttributeStart;
     private readonly Action? _afterMetadataDisposal;
+    private readonly Action? _beforeCreatedDelivery;
+    private readonly Action<LocalChangeSourceEvent>? _afterInitialSizeDeferred;
     private readonly object _gate = new();
+    private readonly Dictionary<string, (ulong FileId, ulong ParentId)> _recentFileCreations = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<LocalChangeSourceEvent> _initialSizes = [];
+    private Timer? _initialSizeTimer;
+    private long _initialSizeDeadline;
     private FileSystemWatcher? _watcher;
     private WindowsSecurityChangeSource? _securityWatcher;
     private WindowsSecurityChangeSource? _attributeWatcher;
+    private WindowsSecurityChangeSource? _sizeWatcher;
     private Func<LocalChangeSourceEvent, ValueTask>? _eventHandler;
+    private bool _nameWatcherFailed;
     private int _disposed;
     private Task? _disposal;
 
     internal WindowsLocalChangeSource(string rootPath, int bufferCapacity, Action? beforeSecurityRearm = null,
-        Action? beforeTerminalSecurityDelivery = null, Action? beforeAttributeStart = null, Action? afterMetadataDisposal = null)
+        Action? beforeTerminalSecurityDelivery = null, Action? beforeAttributeStart = null, Action? afterMetadataDisposal = null,
+        Action? beforeCreatedDelivery = null, Action<LocalChangeSourceEvent>? afterInitialSizeDeferred = null)
     {
         _rootPath = rootPath;
         _bufferCapacity = Math.Clamp(bufferCapacity, 4096, 64 * 1024);
@@ -39,6 +51,8 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         _beforeTerminalSecurityDelivery = beforeTerminalSecurityDelivery;
         _beforeAttributeStart = beforeAttributeStart;
         _afterMetadataDisposal = afterMetadataDisposal;
+        _beforeCreatedDelivery = beforeCreatedDelivery;
+        _afterInitialSizeDeferred = afterInitialSizeDeferred;
     }
 
     public async Task StartAsync(
@@ -64,7 +78,6 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                     IncludeSubdirectories = true,
                     NotifyFilter = NotifyFilters.FileName |
                         NotifyFilters.DirectoryName |
-                        NotifyFilters.Size |
                         NotifyFilters.LastWrite |
                         NotifyFilters.CreationTime,
                     InternalBufferSize = _bufferCapacity,
@@ -81,6 +94,13 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                 // the data watcher must still deliver any simultaneous or later ordinary write.
                 _eventHandler = eventHandler;
                 _watcher = watcher;
+                // Hydration can raise Size without changing logical length. Keep it separate
+                // from LastWrite, and include names as evidence for the first sizes before
+                // the ordered name watcher delivers Created. Only that watcher publishes names.
+                _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError,
+                    notifyFilter: WindowsSecurityChangeSource.SizeAndFileNameFilter);
+                // Arm Size before enabling the name and time watcher. A size-only edit can
+                // occur while the remaining subscriptions are opening.
                 watcher.EnableRaisingEvents = true;
                 _securityWatcher = new(_rootPath, _bufferCapacity, OnSecurityChanged, OnSecurityError, _beforeSecurityRearm);
                 _beforeAttributeStart?.Invoke();
@@ -116,19 +136,28 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         FileSystemWatcher? watcher;
         WindowsSecurityChangeSource? security;
         WindowsSecurityChangeSource? attributes;
+        WindowsSecurityChangeSource? size;
         lock (_gate)
         {
             watcher = _watcher;
             _watcher = null;
             security = _securityWatcher;
             attributes = _attributeWatcher;
+            size = _sizeWatcher;
         }
 
         try
         {
             try
             {
-                if (attributes is not null) { await attributes.DisposeAsync().ConfigureAwait(false); }
+                try
+                {
+                    if (size is not null) { await size.DisposeAsync().ConfigureAwait(false); }
+                }
+                finally
+                {
+                    if (attributes is not null) { await attributes.DisposeAsync().ConfigureAwait(false); }
+                }
             }
             finally
             {
@@ -142,8 +171,12 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             // Keep its callbacks wired until the pump exits, before the feed closes its input.
             lock (_gate)
             {
+                PublishInitialSizes();
+                _initialSizeTimer?.Dispose();
+                _initialSizeTimer = null;
                 _securityWatcher = null;
                 _attributeWatcher = null;
+                _sizeWatcher = null;
                 _eventHandler = null;
             }
             watcher?.Dispose();
@@ -151,8 +184,17 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
 
     }
 
-    private void OnCreated(object sender, FileSystemEventArgs args) =>
-        Publish(new(LocalChangeSourceAction.Created, GetRelativePath(args.FullPath)));
+    private void OnCreated(object sender, FileSystemEventArgs args)
+    {
+        _beforeCreatedDelivery?.Invoke();
+        string path = GetRelativePath(args.FullPath);
+        lock (_gate)
+        {
+            PublishCore(new(LocalChangeSourceAction.Created, path));
+            PublishInitialSizes(path);
+            _recentFileCreations.Remove(path);
+        }
+    }
 
     private void OnChanged(object sender, FileSystemEventArgs args) =>
         Publish(new(LocalChangeSourceAction.Modified, GetRelativePath(args.FullPath)));
@@ -185,7 +227,7 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         {
             if (_attributeWatcher is not null)
             {
-                // Loss of either metadata subscription invalidates the feed until rebuilt.
+                // Loss of a metadata subscription invalidates the feed until rebuilt.
                 PublishCore(new(terminal ? LocalChangeSourceAction.AttributeSubscriptionFailed :
                     error == 1022 ? LocalChangeSourceAction.Overflow : LocalChangeSourceAction.Error, string.Empty, error),
                     fromSecurityPump: true);
@@ -193,8 +235,107 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         }
     }
 
-    private void OnDeleted(object sender, FileSystemEventArgs args) =>
-        Publish(new(LocalChangeSourceAction.Deleted, GetRelativePath(args.FullPath)));
+    private void OnSizeChanged(WindowsSecurityChange change)
+    {
+        lock (_gate)
+        {
+            if (_sizeWatcher is null) { return; }
+            if (change.Action != WindowsDirectoryChangeAction.Modified)
+            {
+                PublishInitialSizes(change.RelativePath);
+                _recentFileCreations.Remove(change.RelativePath);
+                if (!_nameWatcherFailed && change.Action == WindowsDirectoryChangeAction.Added &&
+                    !change.IsDirectory && change.FileId != 0)
+                {
+                    if (_recentFileCreations.Count == MaximumRecentFileCreations) { _recentFileCreations.Clear(); }
+                    _recentFileCreations.Add(change.RelativePath, (change.FileId, change.ParentFileId));
+                }
+                return;
+            }
+            LocalSecurityChangeIdentity identity = new(_sizeWatcher.VolumeSerialNumber, _sizeWatcher.RootFileId,
+                change.FileId, change.ParentFileId, change.IsDirectory);
+            CfPlaceholderState state = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)
+                ? CfApi.CfGetPlaceholderStateFromAttributeTag(change.FileAttributes, change.ReparsePointTag)
+                : CfPlaceholderState.Invalid;
+            LocalChangeSourceEvent observed = new(LocalChangeSourceAction.SizeModified, change.RelativePath,
+                SizeChange: new(identity, change.FileSize, state == CfPlaceholderState.Invalid
+                    ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime));
+            if (!change.IsDirectory && (state & CfPlaceholderState.Placeholder) == 0 &&
+                Volatile.Read(ref _disposed) == 0 && _recentFileCreations.TryGetValue(change.RelativePath, out var created) &&
+                created == (change.FileId, change.ParentFileId))
+            {
+                if (_initialSizes.Count == MaximumRecentFileCreations) { PublishInitialSizes(); }
+                if (_initialSizes.Count == 0)
+                {
+                    _initialSizeDeadline = Environment.TickCount64 + InitialSizeWaitMilliseconds;
+                    _initialSizeTimer ??= new(OnInitialSizeTimeout);
+                    _initialSizeTimer.Change(InitialSizeWaitMilliseconds, Timeout.Infinite);
+                }
+                _initialSizes.Add(observed);
+                _afterInitialSizeDeferred?.Invoke(observed);
+                return;
+            }
+            PublishCore(observed, fromSecurityPump: true);
+        }
+    }
+
+    private void OnInitialSizeTimeout(object? _)
+    {
+        lock (_gate)
+        {
+            if (_initialSizes.Count == 0) { return; }
+            long remaining = _initialSizeDeadline - Environment.TickCount64;
+            if (remaining > 0) { _initialSizeTimer?.Change((int)remaining, Timeout.Infinite); }
+            else { PublishInitialSizes(); }
+        }
+    }
+
+    // Native Added can explain why Size arrived early, but only journal publication can
+    // establish ownership. Forward every deferred Size, including when Created was lost.
+    private void PublishInitialSizes(string? path = null)
+    {
+        if (_initialSizes.Count == 0) { return; }
+        int remaining = 0;
+        for (int index = 0; index < _initialSizes.Count; index++)
+        {
+            LocalChangeSourceEvent change = _initialSizes[index];
+            if (path is null || string.Equals(change.RelativePath, path, StringComparison.OrdinalIgnoreCase))
+            {
+                PublishCore(change, fromSecurityPump: true);
+                _recentFileCreations.Remove(change.RelativePath);
+            }
+            else
+            {
+                if (remaining != index) { _initialSizes[remaining] = change; }
+                remaining++;
+            }
+        }
+        _initialSizes.RemoveRange(remaining, _initialSizes.Count - remaining);
+        if (remaining == 0) { _initialSizeTimer?.Change(Timeout.Infinite, Timeout.Infinite); }
+    }
+
+    private void OnSizeError(int error, bool terminal)
+    {
+        lock (_gate)
+        {
+            if (_sizeWatcher is null) { return; }
+            PublishInitialSizes();
+            _recentFileCreations.Clear();
+            PublishCore(new(terminal ? LocalChangeSourceAction.SizeSubscriptionFailed :
+                error == 1022 ? LocalChangeSourceAction.Overflow : LocalChangeSourceAction.Error, string.Empty, error),
+                fromSecurityPump: true);
+        }
+    }
+
+    private void OnDeleted(object sender, FileSystemEventArgs args)
+    {
+        string path = GetRelativePath(args.FullPath);
+        lock (_gate)
+        {
+            PublishInitialSizes(path);
+            PublishCore(new(LocalChangeSourceAction.Deleted, path));
+        }
+    }
 
     private void OnRenamed(object sender, RenamedEventArgs args)
     {
@@ -203,12 +344,16 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         // third path between the two halves of a rename.
         lock (_gate)
         {
+            string oldPath = GetRelativePath(args.OldFullPath);
+            string newPath = GetRelativePath(args.FullPath);
+            PublishInitialSizes(oldPath);
+            PublishInitialSizes(newPath);
             PublishCore(new(
                 LocalChangeSourceAction.RenamedOldName,
-                GetRelativePath(args.OldFullPath)));
+                oldPath));
             PublishCore(new(
                 LocalChangeSourceAction.RenamedNewName,
-                GetRelativePath(args.FullPath)));
+                newPath));
         }
     }
 
@@ -217,7 +362,13 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         LocalChangeSourceAction action = args.GetException() is InternalBufferOverflowException
             ? LocalChangeSourceAction.Overflow
             : LocalChangeSourceAction.Error;
-        Publish(new(action, string.Empty));
+        lock (_gate)
+        {
+            PublishInitialSizes();
+            _recentFileCreations.Clear();
+            _nameWatcherFailed |= action == LocalChangeSourceAction.Error;
+            PublishCore(new(action, string.Empty));
+        }
     }
 
     internal void OnSecurityError(int error, bool terminal)
