@@ -71,15 +71,15 @@ internal sealed class CloudHydrationAttributeEvidence
         LocalCloudItemInspection? after)
     {
         Receipt? receipt = null;
-        // Full availability clears recall. Other residency bits may remain set.
+        // Windows can complete a transfer without advancing ChangeTime. Use the
+        // residency transition as evidence and match the reported time exactly.
         if (after is { ContentAvailability: CloudContentAvailability.FullyAvailable, Attributes: { } current } &&
             before.Attributes is { } original && (original & RecallOnDataAccess) != 0 &&
-            (current & RecallOnDataAccess) == 0 && (current & ~ResidencyAttributes) == (original & ~ResidencyAttributes) &&
-            (current & ResidencyAttributes & ~original) == 0 &&
-            after.LocalBinding == binding && IsClean(after) &&
+            current == (original & ~ResidencyAttributes) && after.LocalBinding == binding && IsClean(after) &&
             after.Length == before.Length && after.PinState == before.PinState &&
             after.CreationTime == before.CreationTime && after.LastWriteTime == before.LastWriteTime &&
-            after.ChangeTime > before.ChangeTime && after.PlaceholderIdentity.AsSpan().SequenceEqual(before.PlaceholderIdentity))
+            before.ChangeTime > 0 && after.ChangeTime >= before.ChangeTime &&
+            after.PlaceholderIdentity.AsSpan().SequenceEqual(before.PlaceholderIdentity))
         {
             receipt = new(path, after, original.HasFlag(FileAttributes.SparseFile));
         }
