@@ -358,7 +358,10 @@ public sealed partial class CloudLocalChangeFeed
         bool allowRename) : IDisposable
     {
         internal bool AllowsRename => allowRename;
-        internal void Validate()
+        internal LocalCloudItemInspection NativeSnapshot => expected;
+        internal void Validate() => ReadValidatedSnapshot();
+
+        internal LocalCloudItemInspection ReadValidatedSnapshot()
         {
             if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)) { throw new PlatformNotSupportedException(); }
             try
@@ -372,6 +375,7 @@ public sealed partial class CloudLocalChangeFeed
                     !current.PlaceholderIdentity.AsSpan().SequenceEqual(expected.PlaceholderIdentity) ||
                     (allowRename && !MatchesAttributePath(currentHandle, path)))
                 { throw new CloudNamespaceObservationUncertainException(kind == CloudItemKind.Directory); }
+                return current;
             }
             catch (Exception exception) when (exception is CloudPathReparsePointException or CloudFilesException or Win32Exception or IOException or UnauthorizedAccessException or InvalidOperationException)
             { throw new CloudNamespaceObservationUncertainException(kind == CloudItemKind.Directory, exception); }

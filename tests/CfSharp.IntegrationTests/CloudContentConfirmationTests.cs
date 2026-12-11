@@ -187,7 +187,8 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
 
         internal static async Task<Fixture> StartAsync(Func<string, ICloudStateStoreFactory>? createStore = null,
             CloudInSyncPolicy inSyncPolicy = CloudInSyncPolicy.None, bool allowHardLinks = false, byte[]? hydrationContent = null,
-            CloudHydrationPolicy hydrationPolicy = CloudHydrationPolicy.Progressive)
+            CloudHydrationPolicy hydrationPolicy = CloudHydrationPolicy.Progressive, bool useRootAlias = false,
+            Func<CloudProviderValidateDataRequest, CancellationToken, ValueTask<CloudProviderValidationResult>>? validation = null)
         {
             // This acceptance fixture fails on unavailable Windows capabilities; it never
             // silently returns success when native confirmation has not actually executed.
@@ -195,11 +196,13 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
             string directory = Path.Combine(Path.GetTempPath(), "CfSharp-confirmation", Guid.NewGuid().ToString("N"));
             string root = Path.Combine(directory, "root");
             Directory.CreateDirectory(root);
-            FixtureContentProvider provider = new(hydrationContent);
+            if (useRootAlias) { root = Path.Combine(directory, "ROOT"); }
+            FixtureContentProvider provider = new(hydrationContent, validation);
             string databasePath = Path.Combine(directory, "state.db");
             ICloudStateStoreFactory factory = createStore?.Invoke(databasePath) ?? new SqliteCloudStateStoreFactory(databasePath);
             SyncRootRegistrationOptions registration = SyncRootRegistrationOptions.CreateBuilder("CfSharp Confirmation", "1.0.0-test")
-                .WithProviderId(Guid.NewGuid()).WithHydrationPolicy(hydrationPolicy)
+                .WithProviderId(Guid.NewGuid()).WithHydrationPolicy(hydrationPolicy,
+                    validation is null ? CloudHydrationPolicyModifiers.None : CloudHydrationPolicyModifiers.ValidationRequired)
                 .WithInSyncPolicy(inSyncPolicy).AllowHardLinks(allowHardLinks).Build();
             CloudFileSystem system = CloudFileSystem.CreateBuilder(root)
                 .WithStateStore(factory)
@@ -241,20 +244,27 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
         }
     }
 
-    private sealed class FixtureContentProvider(byte[]? hydrationContent) : ICloudDemandProvider
+    private sealed class FixtureContentProvider(byte[]? hydrationContent,
+        Func<CloudProviderValidateDataRequest, CancellationToken, ValueTask<CloudProviderValidationResult>>? validation) : ICloudDemandProvider
     {
         private int _fetches;
+        private byte[]? _content = hydrationContent;
         internal int Fetches => Volatile.Read(ref _fetches);
+        internal void ReplaceContent(byte[] content) => Volatile.Write(ref _content, content);
 
         public ValueTask<Stream> OpenReadAsync(CloudFileFetchRequest request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _fetches);
-            if (hydrationContent is not null)
+            if (Volatile.Read(ref _content) is { } content)
             {
-                return ValueTask.FromResult<Stream>(new MemoryStream(hydrationContent, writable: false));
+                return ValueTask.FromResult<Stream>(new MemoryStream(content, writable: false));
             }
             throw new InvalidOperationException("Confirmation must not hydrate missing content.");
         }
+
+        public ValueTask<CloudProviderValidationResult> ValidateDataAsync(CloudProviderValidateDataRequest request,
+            CancellationToken cancellationToken) => validation is null
+                ? ValueTask.FromResult(CloudProviderValidationResult.Rejected()) : validation(request, cancellationToken);
 
         // This provider is connected only to its isolated owned fixture root. Permit its
         // external rename/delete tests so a provider policy denial cannot mimic an oplock failure.

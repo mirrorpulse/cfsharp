@@ -137,7 +137,8 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                 acquireAttributeOperation: async (scopes, cancellationToken) => await AcquireOperationCoreAsync(
                     scopes, allowLocalChangeDrain: true, protectNamespace: false,
                     cancellationToken: cancellationToken).ConfigureAwait(false),
-                metadataEchoAuthority: _metadataEchoAuthority);
+                metadataEchoAuthority: _metadataEchoAuthority,
+                hydrationAttributes: (_runtimeSession as ICloudTransferRuntimeSession)?.HydrationAttributes);
         }
     }
 

@@ -13,7 +13,7 @@ cannot establish that a provider write caused an independently reported DACL cha
 Attribute notifications follow the same identity validation, staging and reconciliation rules as
 security observations and bypass path/kind suppression. Remote `MetadataUpdate` now defaults to
 retaining possible echoes as unbound metadata observations behind a reconciliation fence. Automatic
-attribute suppression requires the explicit caller guarantee described in
+suppression of remote metadata writes requires the explicit caller guarantee described in
 [metadata echo coordination](metadata-echo-coordination.md). Security and data notifications bypass
 that authorization as well. Windows can report an attribute
 change during a rename without changing resident bytes. That observation remains metadata; the
@@ -21,6 +21,19 @@ independent last-write and creation-time subscription still reports conservative
 candidates, including same-length writes before, between or after successive renames. An attribute
 record delivered after its path has moved or been replaced remains an unbound metadata observation
 requiring reconciliation, rather than discovering a new object at the historical path.
+
+Read-only hydration can also change Windows residency attributes. The feed omits one such
+notification when it matches the provider session's successful transfer or data validation on
+the same native file and revision, and the clean resident snapshot still agrees with the notice.
+With `ValidationRequired`, the provider checks the file before and after a successful `ACK_DATA`
+call. If the evidence is unavailable or the snapshot changed, the feed keeps the attribute observation
+under the usual journal rules. Pending metadata can block an upsert with a `Metadata` conflict.
+For a file upsert, that classification also requires an in-sync placeholder with zero locally
+modified data. If the file is dirty or its content state cannot be confirmed, the upsert reports a
+`Content` conflict even while the local content notification is still queued.
+A `KeepRemote` decision for a file upsert's `Metadata` conflict repeats the content check before
+applying the update, including when the application resolves the conflict later by ID. If the
+check finds dirty content, the call returns a `Content` conflict and keeps the original record.
 
 Size notifications have their own subscription because Windows can report a size change when
 hydration increases physical allocation and leaves the logical length unchanged. A size notice

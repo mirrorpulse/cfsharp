@@ -216,7 +216,9 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         {
             if (_attributeWatcher is null) { return; }
             PublishCore(new(LocalChangeSourceAction.AttributesModified, change.RelativePath, SecurityIdentity:
-                new(_attributeWatcher.VolumeSerialNumber, _attributeWatcher.RootFileId, change.FileId, change.ParentFileId, change.IsDirectory)),
+                new(_attributeWatcher.VolumeSerialNumber, _attributeWatcher.RootFileId, change.FileId, change.ParentFileId, change.IsDirectory),
+                AttributeChange: change.IsDirectory ? null : new((FileAttributes)change.FileAttributes, (CloudPlaceholderState)GetPlaceholderState(change),
+                    change.FileSize, change.CreationTime, change.LastWriteTime, change.ChangeTime)),
                 fromSecurityPump: true);
         }
     }
@@ -254,9 +256,7 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             }
             LocalSecurityChangeIdentity identity = new(_sizeWatcher.VolumeSerialNumber, _sizeWatcher.RootFileId,
                 change.FileId, change.ParentFileId, change.IsDirectory);
-            CfPlaceholderState state = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)
-                ? CfApi.CfGetPlaceholderStateFromAttributeTag(change.FileAttributes, change.ReparsePointTag)
-                : CfPlaceholderState.Invalid;
+            CfPlaceholderState state = GetPlaceholderState(change);
             LocalChangeSourceEvent observed = new(LocalChangeSourceAction.SizeModified, change.RelativePath,
                 SizeChange: new(identity, change.FileSize, state == CfPlaceholderState.Invalid
                     ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime));
@@ -278,6 +278,11 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             PublishCore(observed, fromSecurityPump: true);
         }
     }
+
+    private static CfPlaceholderState GetPlaceholderState(WindowsSecurityChange change) =>
+        OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)
+            ? CfApi.CfGetPlaceholderStateFromAttributeTag(change.FileAttributes, change.ReparsePointTag)
+            : CfPlaceholderState.Invalid;
 
     private void OnInitialSizeTimeout(object? _)
     {

@@ -437,13 +437,14 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     private static async Task<LocalChangeSourceEvent> CaptureNativeModificationAsync(string root, string relative,
-        Func<Task> mutate, CancellationToken cancellationToken, LocalChangeSourceAction action = LocalChangeSourceAction.Modified)
+        Func<Task> mutate, CancellationToken cancellationToken, LocalChangeSourceAction action = LocalChangeSourceAction.Modified,
+        Func<LocalChangeSourceEvent, bool>? matches = null)
     {
         TaskCompletionSource<LocalChangeSourceEvent> observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         await using WindowsLocalChangeSource native = new(root, 4096);
         await native.StartAsync(change =>
         {
-            if (change.Action == action && change.RelativePath == relative)
+            if (change.Action == action && change.RelativePath == relative && (matches is null || matches(change)))
             { observed.TrySetResult(change); }
             return ValueTask.CompletedTask;
         }, cancellationToken);

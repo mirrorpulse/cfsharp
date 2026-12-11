@@ -203,12 +203,16 @@ internal readonly record struct LocalChangeSourceEvent(
     string RelativePath,
     int ErrorCode = 0,
     LocalSecurityChangeIdentity? SecurityIdentity = null,
-    LocalSizeChange? SizeChange = null);
+    LocalSizeChange? SizeChange = null,
+    LocalAttributeChange? AttributeChange = null);
 
 internal readonly record struct LocalSecurityChangeIdentity(ulong VolumeSerialNumber, Guid RootFileId, ulong FileId, ulong ParentFileId, bool IsDirectory);
 
 internal readonly record struct LocalSizeChange(LocalSecurityChangeIdentity Identity, long Length,
     CloudPlaceholderState PlaceholderState, long LastWriteTime, long ChangeTime);
+
+internal readonly record struct LocalAttributeChange(FileAttributes Attributes, CloudPlaceholderState PlaceholderState,
+    long Length, long CreationTime, long LastWriteTime, long ChangeTime);
 
 internal sealed record LocalChangePayload(
     string RelativePath,
