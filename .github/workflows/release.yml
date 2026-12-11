@@ -1,21 +1,26 @@
 name: Stable release
 
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
-
-permissions:
-  contents: write
-  id-token: write
-  pull-requests: read
+    branches: [main]
 
 jobs:
   publish-stable:
-    if: github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'develop' && github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.ref == 'refs/heads/main' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'develop' &&
+      github.event.pull_request.head.repo.full_name == github.repository
     name: publish-stable
     runs-on: windows-2022
     timeout-minutes: 120
     environment: stable
+    permissions:
+      contents: write
+      id-token: write
+      pull-requests: read
     steps:
       - name: Check out the merge commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
