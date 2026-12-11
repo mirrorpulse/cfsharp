@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CfSharp;
 
-// A successful transfer can change the Windows residency bits of a clean file. Keep
+// A successful transfer or validation can change the Windows residency bits of a clean file. Keep
 // one notification's evidence in the owning provider session. The journal remains
 // authoritative whenever an exact match is unavailable.
 internal sealed class CloudHydrationAttributeEvidence
@@ -71,11 +71,12 @@ internal sealed class CloudHydrationAttributeEvidence
         LocalCloudItemInspection? after)
     {
         Receipt? receipt = null;
-        // Windows can complete a transfer without advancing ChangeTime. Use the
+        // Windows can finish hydration without advancing ChangeTime. Use the
         // residency transition as evidence and match the reported time exactly.
         if (after is { ContentAvailability: CloudContentAvailability.FullyAvailable, Attributes: { } current } &&
             before.Attributes is { } original && (original & RecallOnDataAccess) != 0 &&
             current == (original & ~ResidencyAttributes) && after.LocalBinding == binding && IsClean(after) &&
+            after.ValidatedDataSize > before.ValidatedDataSize &&
             after.Length == before.Length && after.PinState == before.PinState &&
             after.CreationTime == before.CreationTime && after.LastWriteTime == before.LastWriteTime &&
             before.ChangeTime > 0 && after.ChangeTime >= before.ChangeTime &&
@@ -135,7 +136,7 @@ internal sealed class CloudHydrationAttributeEvidence
         current.ChangeTime == receipt.After.ChangeTime && current.PlaceholderIdentity.AsSpan().SequenceEqual(receipt.After.PlaceholderIdentity);
 
     [SupportedOSPlatform("windows10.0.16299")]
-    internal static LocalCloudItemInspection? TryInspect(string path, string root, CloudFileFetchRequest request)
+    internal static LocalCloudItemInspection? TryInspect(string path, string root, long length, ReadOnlySpan<byte> identity)
     {
         try
         {
@@ -143,7 +144,7 @@ internal sealed class CloudHydrationAttributeEvidence
             string actual = WindowsFileMetadata.ReadFinalPath(handle.DangerousGetHandle());
             if (!string.Equals(actual, path, StringComparison.OrdinalIgnoreCase)) { return null; }
             LocalCloudItemInspection item = CloudItemInspector.Inspect(handle, path, CloudItemKind.File, root);
-            return item.Length == request.FileSize && item.PlaceholderIdentity.AsSpan().SequenceEqual(request.FileIdentity) ? item : null;
+            return item.Length == length && item.PlaceholderIdentity.AsSpan().SequenceEqual(identity) ? item : null;
         }
         catch (Exception exception) when (exception is ArgumentException or IOException or Win32Exception or UnauthorizedAccessException or
             InvalidOperationException or CloudFilesException or NotSupportedException)

@@ -23,9 +23,10 @@ record delivered after its path has moved or been replaced remains an unbound me
 requiring reconciliation, rather than discovering a new object at the historical path.
 
 Read-only hydration can also change Windows residency attributes. The feed omits one such
-notification when it matches the provider session's successful transfer on the same native
-file and revision, and the clean resident snapshot still agrees with the notification. If the
-transfer evidence is unavailable or the snapshot changed, the feed keeps the attribute observation
+notification when it matches the provider session's successful transfer or data validation on
+the same native file and revision, and the clean resident snapshot still agrees with the notice.
+With `ValidationRequired`, the provider checks the file before and after a successful `ACK_DATA`
+call. If the evidence is unavailable or the snapshot changed, the feed keeps the attribute observation
 under the usual journal rules. Pending observations that consist only of metadata changes report
 a `Metadata` conflict for an upsert. The update still protects the pending work.
 

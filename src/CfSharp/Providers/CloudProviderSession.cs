@@ -664,16 +664,8 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
     private void TransferHydrationData(ActiveRequest activeRequest, ReadOnlySpan<byte> data, long offset)
     {
         CloudFileFetchRequest request = activeRequest.Request;
-        string? path = null;
-        if (HydrationAttributes.IsWatching && activeRequest.FileId != 0 && activeRequest.SyncRootFileId != 0)
-        {
-            try { path = ResolveCallbackPath(request.NormalizedPath); }
-            catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException) { }
-        }
-        LocalCloudItemInspection? before = path is null ? null : CloudHydrationAttributeEvidence.TryInspect(path, _syncRootPath, request);
-        if (path is null || before is not { LocalBinding: { } binding, ContentAvailability: CloudContentAvailability.OnlineOnly or CloudContentAvailability.PartiallyAvailable } ||
-            before.LocalFileId != activeRequest.FileId || before.SyncRootFileId != activeRequest.SyncRootFileId ||
-            !CloudHydrationAttributeEvidence.IsClean(before) || HydrationAttributes.Begin(binding) is not { } probe)
+        if (TryBeginHydrationObservation(request.NormalizedPath, request.FileSize, request.FileIdentity,
+            activeRequest.FileId, activeRequest.SyncRootFileId, validating: false) is not { } observation)
         {
             SendData(activeRequest, data, offset);
             return;
@@ -683,10 +675,34 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
         try
         {
             SendData(activeRequest, data, offset);
-            after = CloudHydrationAttributeEvidence.TryInspect(path, _syncRootPath, request);
+            after = CloudHydrationAttributeEvidence.TryInspect(observation.Path, _syncRootPath, request.FileSize, request.FileIdentity);
         }
-        finally { HydrationAttributes.Complete(binding, probe, path, before, after); }
+        finally { HydrationAttributes.Complete(observation.Binding, observation.Probe, observation.Path, observation.Before, after); }
     }
+
+    private HydrationObservation? TryBeginHydrationObservation(string normalizedPath, long length, ReadOnlySpan<byte> identity,
+        long fileId, long rootFileId, bool validating)
+    {
+        if (!HydrationAttributes.IsWatching || fileId == 0 || rootFileId == 0) { return null; }
+        string? path;
+        try { path = ResolveCallbackPath(normalizedPath); }
+        catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException) { return null; }
+        if (path is null || CloudHydrationAttributeEvidence.TryInspect(path, _syncRootPath, length, identity) is not
+            { LocalBinding: { } binding, ContentAvailability: CloudContentAvailability.OnlineOnly or CloudContentAvailability.PartiallyAvailable } before ||
+            before.LocalFileId != fileId || before.SyncRootFileId != rootFileId)
+        { return null; }
+
+        // With validation required, transferred bytes may already be on disk but cannot
+        // serve the read until ACK_DATA confirms them. Bracket that native call separately.
+        bool canBecomeResident = validating
+            ? before.SynchronizationState == CloudSynchronizationState.InSync && before.ModifiedDataSize == 0 &&
+                before.ValidatedDataSize is >= 0 && before.OnDiskDataSize > before.ValidatedDataSize
+            : CloudHydrationAttributeEvidence.IsClean(before);
+        return canBecomeResident && HydrationAttributes.Begin(binding) is { } probe ? new(path, binding, before, probe) : null;
+    }
+
+    private readonly record struct HydrationObservation(string Path, CloudLocalFileBinding Binding,
+        LocalCloudItemInspection Before, CloudHydrationAttributeEvidence.Probe Probe);
 
     private unsafe void DispatchFetchPlaceholders(
         CfCallbackInfo* callbackInfo,
@@ -1047,7 +1063,9 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             callbackInfo->TransferKey,
             ReadRequestKey(callbackInfo),
             request,
-            cancellation);
+            cancellation,
+            callbackInfo->FileId,
+            callbackInfo->SyncRootFileId);
         CloudProviderRequestRegistryKey registryKey = CloudProviderRequestRegistryKey.Create(
             callbackInfo->ConnectionKey,
             callbackInfo->TransferKey,
@@ -2013,7 +2031,7 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             request.Request.NormalizedPath);
     }
 
-    private static unsafe void SendAckData(
+    private unsafe void SendAckData(
         ValidationRequest request,
         NtStatus status)
     {
@@ -2031,7 +2049,26 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             Offset = request.Request.Range.Offset,
             Length = request.Request.Range.Length,
         };
-        int result = CfApi.CfExecute(&operationInfo, &parameters);
+        CloudProviderValidateDataRequest validation = request.Request;
+        HydrationObservation? observation = status == NtStatus.Success
+            ? TryBeginHydrationObservation(validation.NormalizedPath, validation.FileSize, validation.FileIdentity.Span,
+                request.FileId, request.SyncRootFileId, validating: true)
+            : null;
+        int result;
+        LocalCloudItemInspection? after = null;
+        try
+        {
+            result = CfApi.CfExecute(&operationInfo, &parameters);
+            if (result >= 0 && observation is { } accepted)
+            {
+                after = CloudHydrationAttributeEvidence.TryInspect(accepted.Path, _syncRootPath, validation.FileSize, validation.FileIdentity.Span);
+            }
+        }
+        finally
+        {
+            if (observation is { } inspected)
+            { HydrationAttributes.Complete(inspected.Binding, inspected.Probe, inspected.Path, inspected.Before, after); }
+        }
         ObserveCompletionResult(
             "CloudProviderSession.AcknowledgeData",
             result,
@@ -2774,13 +2811,21 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             CfTransferKey transferKey,
             CfRequestKey requestKey,
             CloudProviderValidateDataRequest request,
-            CancellationTokenSource cancellation)
+            CancellationTokenSource cancellation,
+            long fileId,
+            long syncRootFileId)
             : base(connectionKey, transferKey, requestKey, cancellation)
         {
             Request = request;
+            FileId = fileId;
+            SyncRootFileId = syncRootFileId;
         }
 
         internal CloudProviderValidateDataRequest Request { get; }
+
+        internal long FileId { get; }
+
+        internal long SyncRootFileId { get; }
     }
 
     private sealed class PolicyRequest : CallbackRequest

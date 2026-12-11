@@ -3,18 +3,21 @@ namespace CfSharp.IntegrationTests;
 public sealed partial class CloudContentConfirmationTests
 {
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
-    public async Task RemoteUpsertConvergesAfterOrdinaryRead(bool hydrate, bool readRanges, bool useRootAlias)
+    [InlineData(false, false, false, null)]
+    [InlineData(true, false, false, null)]
+    [InlineData(true, true, false, null)]
+    [InlineData(true, false, true, null)]
+    [InlineData(true, false, false, 500)]
+    [InlineData(true, false, true, 0)]
+    public async Task RemoteUpsertConvergesAfterOrdinaryRead(bool hydrate, bool readRanges, bool useRootAlias, int? validationDelayMilliseconds)
     {
         byte[] initial = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
         byte[] replacement = Enumerable.Repeat((byte)0x39, 91_017).ToArray();
         AccessJournalFactory? factory = null;
+        int validations = 0;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: initial,
             hydrationPolicy: readRanges ? CloudHydrationPolicy.Partial : CloudHydrationPolicy.Progressive,
-            useRootAlias: useRootAlias);
+            useRootAlias: useRootAlias, validation: validationDelayMilliseconds is null ? null : AcceptAfterDelayAsync);
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
         CancellationToken token = deadline.Token;
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed();
@@ -44,6 +47,7 @@ public sealed partial class CloudContentConfirmationTests
             }
             Assert.Equal(initial, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
             Assert.True(fixture.Provider.Fetches > 0);
+            if (validationDelayMilliseconds is not null) { Assert.True(Volatile.Read(ref validations) > 0); }
             int fetches = fixture.Provider.Fetches;
             Assert.Equal(initial, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
             Assert.Equal(fetches, fixture.Provider.Fetches);
@@ -109,6 +113,68 @@ public sealed partial class CloudContentConfirmationTests
         {
             await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
             return await read.Operations.ListByItemIdAsync(itemId, 64, token);
+        }
+
+        async ValueTask<CloudProviderValidationResult> AcceptAfterDelayAsync(CloudProviderValidateDataRequest request,
+            CancellationToken cancellationToken)
+        {
+            await Task.Delay(validationDelayMilliseconds!.Value, cancellationToken);
+            Interlocked.Increment(ref validations);
+            return CloudProviderValidationResult.Accepted();
+        }
+    }
+
+    [Fact]
+    public async Task RejectedHydrationValidationPreservesALocalAttributeEdit()
+    {
+        byte[] content = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
+        AccessJournalFactory? factory = null;
+        TaskCompletionSource validationStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource finishValidation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: content,
+            validation: RejectAsync);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "rejected-hydration", "v1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, content.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+
+        ControlledMetadataSource source = new();
+        await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
+        {
+            await feed.StartAsync(token);
+            Task<byte[]> read = File.ReadAllBytesAsync(file.FullPath, token);
+            LocalChangeSourceEvent edit;
+            try
+            {
+                await validationStarted.Task.WaitAsync(token);
+                edit = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath, () =>
+                {
+                    File.SetAttributes(file.FullPath, File.GetAttributes(file.FullPath) | FileAttributes.Hidden);
+                    return Task.CompletedTask;
+                }, token, LocalChangeSourceAction.AttributesModified, HasHiddenAttribute);
+            }
+            finally { finishValidation.TrySetResult(); }
+
+            await Assert.ThrowsAnyAsync<IOException>(() => read.WaitAsync(token));
+            await source.EmitAsync(edit);
+        }
+
+        CloudOperationJournalEntry row = Assert.Single(await AccessRowsAsync(factory!));
+        Assert.Equal((CloudStateOperationKind.MetadataUpdate, identity.ItemId), (row.Kind, row.ItemId));
+        Assert.Equal(file.RelativePath, LocalChangePayload.Decode(row.Payload).RelativePath);
+        CloudItemSnapshot current = await file.InspectAsync(token);
+        Assert.True(current.Attributes!.Value.HasFlag(FileAttributes.Hidden));
+        Assert.True(current.ValidatedDataSize < content.Length);
+
+        async ValueTask<CloudProviderValidationResult> RejectAsync(CloudProviderValidateDataRequest request,
+            CancellationToken cancellationToken)
+        {
+            validationStarted.TrySetResult();
+            await finishValidation.Task.WaitAsync(cancellationToken);
+            return CloudProviderValidationResult.Rejected();
         }
     }
 
