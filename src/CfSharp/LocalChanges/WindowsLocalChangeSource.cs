@@ -85,15 +85,17 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                 // the data watcher must still deliver any simultaneous or later ordinary write.
                 _eventHandler = eventHandler;
                 _watcher = watcher;
-                watcher.EnableRaisingEvents = true;
-                _securityWatcher = new(_rootPath, _bufferCapacity, OnSecurityChanged, OnSecurityError, _beforeSecurityRearm);
-                _beforeAttributeStart?.Invoke();
-                _attributeWatcher = new(_rootPath, _bufferCapacity, OnAttributesChanged, OnAttributeError, notifyFilter: 0x4);
                 // Hydration can raise Size without changing logical length. Keep it separate
                 // from LastWrite, and include names as evidence for the first sizes before
                 // the ordered name watcher delivers Created. Only that watcher publishes names.
                 _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError,
                     notifyFilter: WindowsSecurityChangeSource.SizeAndFileNameFilter);
+                // Arm Size before enabling the name and time watcher. A size-only edit can
+                // occur while the remaining subscriptions are opening.
+                watcher.EnableRaisingEvents = true;
+                _securityWatcher = new(_rootPath, _bufferCapacity, OnSecurityChanged, OnSecurityError, _beforeSecurityRearm);
+                _beforeAttributeStart?.Invoke();
+                _attributeWatcher = new(_rootPath, _bufferCapacity, OnAttributesChanged, OnAttributeError, notifyFilter: 0x4);
             }
         }
         catch (Exception startupFailure)

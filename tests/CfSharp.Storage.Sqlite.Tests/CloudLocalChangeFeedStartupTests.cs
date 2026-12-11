@@ -142,6 +142,29 @@ public sealed partial class CloudLocalChangeFeedTests
     }
 
     [Fact]
+    public async Task NativeSizeReadIsArmedDuringMetadataSubscriptionStartup()
+    {
+        const string relativePath = "truncate.bin";
+        string path = Path.Combine(_syncRootPath, relativePath);
+        await File.WriteAllBytesAsync(path, new byte[4096]);
+        TaskCompletionSource<LocalChangeSourceEvent> size = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using WindowsLocalChangeSource source = new(_syncRootPath, 4096, beforeAttributeStart: () =>
+        {
+            using FileStream stream = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            stream.SetLength(1024);
+            stream.Flush(flushToDisk: true);
+        });
+        await source.StartAsync(change =>
+        {
+            if (change.RelativePath == relativePath && change.SizeChange is { Length: 1024 }) { size.TrySetResult(change); }
+            return ValueTask.CompletedTask;
+        }, default);
+
+        LocalChangeSourceEvent observed = await size.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LocalChangeSourceAction.SizeModified, observed.Action);
+    }
+
+    [Fact]
     public async Task MissingNativeWatchDirectoryFailsFeedStartup()
     {
         await using ICloudStateStore store = await OpenStoreAsync();
