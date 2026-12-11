@@ -697,7 +697,10 @@ public sealed partial class CloudFileSystem
                 resolutionOptions,
                 cancellationToken,
                 request,
-                new(change, resolution.Decision))
+                new(change, resolution.Decision),
+                requireCleanFileForResolution: change.Kind == CloudRemoteChangeKind.FileUpsert &&
+                    outcome.Conflict.Reason == CloudRemoteConflictReason.Metadata &&
+                    resolution.Decision == CloudRemoteConflictDecision.KeepRemote)
             .ConfigureAwait(false);
     }
 
@@ -707,7 +710,8 @@ public sealed partial class CloudFileSystem
         CancellationToken cancellationToken,
         RemoteChangeRequest? request = null,
         RemoteCreationResolution? creationResolution = null,
-        string? conflictMetadataProjectionName = null)
+        string? conflictMetadataProjectionName = null,
+        bool requireCleanFileForResolution = false)
     {
         string? metadataProjectionName = conflictMetadataProjectionName;
         if (change.Kind == CloudRemoteChangeKind.MetadataUpdate && request is not null)
@@ -833,13 +837,16 @@ public sealed partial class CloudFileSystem
                 CloudRemoteConflictReason.StaleRemoteRevision));
         }
 
+        bool fileMetadataConflict = false;
         if (options.PreserveUnsynchronizedLocalContent &&
             context.LocalState is not null && context.LocalOperations.Count != 0)
         {
-            return RemoteEntryOutcome.ConflictResult(CreateConflict(
-                change,
-                context.LocalState,
-                GetLocalUpdateConflictReason(change, context.LocalOperations)));
+            CloudRemoteConflictReason reason = GetLocalUpdateConflictReason(change, context.LocalOperations);
+            if (change.Kind != CloudRemoteChangeKind.FileUpsert || reason != CloudRemoteConflictReason.Metadata)
+            {
+                return RemoteEntryOutcome.ConflictResult(CreateConflict(change, context.LocalState, reason));
+            }
+            fileMetadataConflict = true;
         }
 
         if (!upsert && context.LocalState is null)
@@ -859,7 +866,7 @@ public sealed partial class CloudFileSystem
             return RemoteEntryOutcome.ConflictResult(CreateConflict(
                 change,
                 context.LocalState,
-                CloudRemoteConflictReason.Move));
+                fileMetadataConflict ? CloudRemoteConflictReason.Content : CloudRemoteConflictReason.Move));
         }
 
         Guid itemId = context.LocalState?.ItemId ?? change.ItemId ?? Guid.NewGuid();
@@ -874,7 +881,8 @@ public sealed partial class CloudFileSystem
             CloudItemSnapshot snapshot = await item.InspectAsync(cancellationToken)
                 .ConfigureAwait(false);
             metadataBinding = snapshot.LocalBinding;
-            if (!snapshot.IsPlaceholder)
+            if (!snapshot.IsPlaceholder || ((options.PreserveUnsynchronizedLocalContent || requireCleanFileForResolution) &&
+                HasUnverifiedFileContent(change, snapshot.SynchronizationState, snapshot.ModifiedDataSize)))
             {
                 return RemoteEntryOutcome.ConflictResult(CreateConflict(
                     change,
@@ -886,6 +894,10 @@ public sealed partial class CloudFileSystem
             // evidence even if the watcher has not published an observation yet.
             if (options.PreserveUnsynchronizedLocalContent)
             {
+                if (fileMetadataConflict)
+                {
+                    return RemoteEntryOutcome.ConflictResult(CreateConflict(change, context.LocalState, CloudRemoteConflictReason.Metadata));
+                }
                 await using ICloudStateTransaction transaction = await _stateStore!.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
                 (bool requiresReconciliation, IReadOnlyList<RemoteMetadataIntent> grants) = await ReadRemoteMetadataProtectionAsync(
                     transaction, itemId, change.RelativePath, metadataBinding, preparation: null, cancellationToken).ConfigureAwait(false);
@@ -906,6 +918,11 @@ public sealed partial class CloudFileSystem
                         ? CloudRemoteConflictReason.Metadata
                         : CloudRemoteConflictReason.Content));
             }
+        }
+
+        if (fileMetadataConflict)
+        {
+            return RemoteEntryOutcome.ConflictResult(CreateConflict(change, context.LocalState, CloudRemoteConflictReason.Content));
         }
 
         if (!upsert && (context.LocalState is null || !localExists))
@@ -955,7 +972,7 @@ public sealed partial class CloudFileSystem
             {
                 CloudPlaceholderMutationResult updated = await UpdateRemotePlaceholderAsync(
                     change, context.LocalState!, options, metadataBinding, metadataIntent, metadataGrants, metadataProjectionName,
-                    () => nativeMetadataAttempted = true, cancellationToken)
+                    requireCleanFileForResolution, () => nativeMetadataAttempted = true, cancellationToken)
                     .ConfigureAwait(false);
                 if (metadataIntent is not null && (metadataIntent.Binding is null || updated.Snapshot.LocalBinding != metadataIntent.Binding))
                 { metadataIntent = metadataIntent with { RequiresReconciliation = true }; }
@@ -1401,6 +1418,7 @@ public sealed partial class CloudFileSystem
         RemoteMetadataIntent? metadataIntent,
         IReadOnlyList<RemoteMetadataIntent> metadataGrants,
         string? metadataProjectionName,
+        bool requireCleanFileForResolution,
         Action recordNativeAttempt,
         CancellationToken cancellationToken)
     {
@@ -1431,16 +1449,16 @@ public sealed partial class CloudFileSystem
             }
         }
 
-        if (options.PreserveUnsynchronizedLocalContent)
+        bool verifyInSync = options.PreserveUnsynchronizedLocalContent || requireCleanFileForResolution;
+        if (verifyInSync)
         {
             builder.WithInSyncVerification();
         }
 
         CloudItem item = CreateItemReference(change.RelativePath, change.ItemKind);
+        bool fileMetadataConflict = false;
         return await UpdatePlaceholderAsync(item, builder.Build(), cancellationToken,
-            options.PreserveUnsynchronizedLocalContent
-                ? token => GuardRemotePlaceholderWriteAsync(change, localState.ItemId, metadataBinding, metadataIntent, token)
-                : null,
+            verifyInSync ? AcquireGuardAsync : null,
             handle =>
             {
                 using SafeFileHandle reference = new(handle, ownsHandle: false);
@@ -1452,12 +1470,13 @@ public sealed partial class CloudFileSystem
                 {
                     throw new RemotePlaceholderWriteConflictException(CloudRemoteConflictReason.PathCollision);
                 }
-                if (options.PreserveUnsynchronizedLocalContent && target.SynchronizationState == CloudSynchronizationState.NotInSync)
+                if (verifyInSync && (target.SynchronizationState == CloudSynchronizationState.NotInSync ||
+                    HasUnverifiedFileContent(change, target.SynchronizationState, target.ModifiedDataSize)))
                 {
                     throw new RemotePlaceholderWriteConflictException(change.Kind == CloudRemoteChangeKind.MetadataUpdate
                         ? CloudRemoteConflictReason.Metadata : CloudRemoteConflictReason.Content);
                 }
-                if (metadataGrants.Any(grant => !_metadataEchoAuthority.IsAuthorized(grant)))
+                if ((!requireCleanFileForResolution && fileMetadataConflict) || metadataGrants.Any(grant => !_metadataEchoAuthority.IsAuthorized(grant)))
                 {
                     throw new RemotePlaceholderWriteConflictException(CloudRemoteConflictReason.Metadata);
                 }
@@ -1470,9 +1489,16 @@ public sealed partial class CloudFileSystem
                 ? (transaction, projectedAt, token) => StageRemoteMetadataProjectionAsync(transaction, metadataProjectionName,
                     metadataIntent, projectedAt, token)
                 : null).ConfigureAwait(false);
+
+        async ValueTask<IDisposable> AcquireGuardAsync(CancellationToken token)
+        {
+            (IDisposable publication, fileMetadataConflict) = await GuardRemotePlaceholderWriteAsync(
+                change, localState.ItemId, metadataBinding, metadataIntent, token).ConfigureAwait(false);
+            return publication;
+        }
     }
 
-    private async ValueTask<IDisposable> GuardRemotePlaceholderWriteAsync(CloudRemoteChange change, Guid itemId,
+    private async ValueTask<(IDisposable Publication, bool FileMetadataConflict)> GuardRemotePlaceholderWriteAsync(CloudRemoteChange change, Guid itemId,
         CloudLocalFileBinding? binding, RemoteMetadataIntent? preparation, CancellationToken cancellationToken)
     {
         IDisposable publication = await _metadataEchoAuthority.AcquirePublicationAsync(cancellationToken).ConfigureAwait(false);
@@ -1486,17 +1512,21 @@ public sealed partial class CloudFileSystem
             }
             (bool requiresReconciliation, _) = await ReadRemoteMetadataProtectionAsync(transaction, itemId, change.RelativePath,
                 binding, preparation, cancellationToken).ConfigureAwait(false);
-            if (requiresReconciliation)
+            bool fileUpsert = change.Kind == CloudRemoteChangeKind.FileUpsert;
+            if (requiresReconciliation && !fileUpsert)
             {
                 throw new RemotePlaceholderWriteConflictException(CloudRemoteConflictReason.Metadata);
             }
             IReadOnlyList<CloudOperationJournalEntry> operations = await ReadValidatedRemoteLocalOperationsAsync(
                 transaction, itemId, maximumCount: int.MaxValue, cancellationToken).ConfigureAwait(false);
-            if (operations.Count != 0)
+            CloudRemoteConflictReason? journalConflict = operations.Count == 0 ? null : GetLocalUpdateConflictReason(change, operations);
+            if (journalConflict is { } reason && (!fileUpsert || reason != CloudRemoteConflictReason.Metadata))
             {
-                throw new RemotePlaceholderWriteConflictException(GetLocalUpdateConflictReason(change, operations));
+                throw new RemotePlaceholderWriteConflictException(reason);
             }
-            return publication;
+            // An already published metadata observation cannot establish that the
+            // file is still clean. Classify it using the native update handle.
+            return (publication, requiresReconciliation || journalConflict.HasValue);
         }
         catch
         {
@@ -1504,6 +1534,9 @@ public sealed partial class CloudFileSystem
             throw;
         }
     }
+
+    private static bool HasUnverifiedFileContent(CloudRemoteChange change, CloudSynchronizationState state, long? modifiedDataSize) =>
+        change.Kind == CloudRemoteChangeKind.FileUpsert && (state != CloudSynchronizationState.InSync || modifiedDataSize != 0);
 
     private static CloudRemoteConflictReason GetLocalUpdateConflictReason(CloudRemoteChange change,
         IReadOnlyList<CloudOperationJournalEntry> operations) =>

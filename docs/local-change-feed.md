@@ -27,8 +27,12 @@ notification when it matches the provider session's successful transfer or data 
 the same native file and revision, and the clean resident snapshot still agrees with the notice.
 With `ValidationRequired`, the provider checks the file before and after a successful `ACK_DATA`
 call. If the evidence is unavailable or the snapshot changed, the feed keeps the attribute observation
-under the usual journal rules. Pending observations that consist only of metadata changes report
-a `Metadata` conflict for an upsert. The update still protects the pending work.
+under the usual journal rules. Pending metadata can block an upsert with a `Metadata` conflict.
+For a file upsert, that classification also requires an in-sync placeholder with zero locally
+modified data. If the file is dirty or its content state cannot be confirmed, the upsert reports a
+`Content` conflict even while the local content notification is still queued.
+An inline `KeepRemote` decision for a file upsert's `Metadata` conflict repeats the content
+check before applying the update.
 
 Size notifications have their own subscription because Windows can report a size change when
 hydration increases physical allocation and leaves the logical length unchanged. A size notice
