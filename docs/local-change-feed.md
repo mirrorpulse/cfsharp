@@ -35,11 +35,12 @@ time for that item. An out-of-sync size notice whose native change time is at or
 boundary remains unbound, since the modified data may belong to the acknowledged write even when
 Windows reports identical timestamps. The feed checks matching native times again around the journal commit.
 If the object was replaced, the captured and current states disagree, or modified data cannot be
-confirmed, the feed retains an unbound observation and requires reconciliation. At a path with no
-item row, a native add followed by a size notice for the same live ordinary file leaves discovery to
-the ordered Create notification. Without that evidence, or during a prepared remote namespace
-operation on that path, the feed retains the size notice and writes a path marker. Protected remote
-creation and moves check the marker until reconciliation.
+confirmed, the feed retains an unbound observation and requires reconciliation. When a native add
+precedes a size notice for the same ordinary file, the Windows source briefly waits for the ordered
+Create notification before forwarding Size. Every deferred notice is forwarded, including when the
+wait expires or the source shuts down. If no matching item was established, including when Create
+was suppressed as a provider echo, the feed retains the Size notice as unbound and writes a path
+marker. Protected remote creation and moves check the marker until reconciliation.
 When a local rename arrives at a prepared remote destination and ownership cannot be projected
 safely, the feed retains an unbound `Move` with the original operation ID and both historical
 paths. The same commit protects both paths. After reconciliation, the observation can be paged

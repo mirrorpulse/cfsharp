@@ -3067,7 +3067,7 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Fact]
-    public async Task NativeSizeBeforeCreateDoesNotRequireRescan()
+    public async Task SizeAfterSuppressedCreateIsRetainedForReconciliation()
     {
         AccessJournalFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
@@ -3076,37 +3076,105 @@ public sealed partial class CloudContentConfirmationTests
         ControlledMetadataSource source = new();
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
         await feed.StartAsync(token);
+        await feed.SuppressProviderEchoAsync(CloudStateOperationKind.Create, OriginalSizePath, DateTimeOffset.UtcNow.AddMinutes(1),
+            cancellationToken: token);
         await using WindowsLocalChangeSource native = new(fixture.Root, 4096);
         TaskCompletionSource<LocalChangeSourceEvent> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<LocalChangeSourceEvent> size = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<LocalChangeSourceEvent> truncated = new(TaskCreationOptions.RunContinuationsAsynchronously);
         await native.StartAsync(change =>
         {
             if (change.RelativePath == OriginalSizePath)
             {
                 if (change.Action == LocalChangeSourceAction.Created) { created.TrySetResult(change); }
-                if (change.SizeChange is { Length: 4 }) { size.TrySetResult(change); }
+                if (change.SizeChange is { Length: 2 }) { truncated.TrySetResult(change); }
             }
             return ValueTask.CompletedTask;
         }, token);
+
+        string path = Path.Combine(fixture.Root, OriginalSizePath);
+        await File.WriteAllBytesAsync(path, new byte[] { 11, 22, 33, 44 }, token);
+        await source.EmitAsync(await created.Task.WaitAsync(token));
+        await using (FileStream stream = File.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            stream.SetLength(2);
+            stream.Flush(flushToDisk: true);
+        }
+        await source.EmitAsync(await truncated.Task.WaitAsync(token));
+        const string fence = "after-truncate";
+        Directory.CreateDirectory(Path.Combine(fixture.Root, fence));
+        await source.EmitAsync(new(LocalChangeSourceAction.Created, fence));
+        await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => LocalChangePayload.Decode(row.Payload).RelativePath == fence));
+
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+        await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+        CloudLocalChangePage page = await feed.ReadPageAsync(await feed.BeginScanAsync(token), 0, 10, token);
+        CloudLocalChange retained = Assert.Single(page.Changes, change => change.RelativePath == OriginalSizePath);
+        Assert.Equal(CloudLocalChangeKind.ContentUpdate, retained.Kind);
+        Assert.Null(retained.ItemId);
+        await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
+        Assert.Null(await read.Items.GetByRelativePathAsync(OriginalSizePath, token));
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task NativeSizeBeforeCreateIsRetained(bool deliverCreate, bool disposeWhileWaiting)
+    {
+        await using Fixture fixture = await Fixture.StartAsync();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        CancellationToken token = deadline.Token;
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        using ManualResetEventSlim releaseCreate = new();
+        TaskCompletionSource deferred = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using WindowsLocalChangeSource native = new(fixture.Root, 4096,
+            beforeCreatedDelivery: () => releaseCreate.Wait(TimeSpan.FromSeconds(15)),
+            afterInitialSizeDeferred: change =>
+            {
+                if (change.RelativePath != OriginalSizePath || change.SizeChange is not { Length: 4 }) { return; }
+                deferred.TrySetResult();
+                if (deliverCreate) { releaseCreate.Set(); }
+            });
+        await native.StartAsync(change => change.RelativePath == OriginalSizePath &&
+            (change.Action == LocalChangeSourceAction.Created || change.SizeChange is { Length: 4 })
+            ? source.EmitAsync(change) : ValueTask.CompletedTask, token);
         byte[] bytes = [11, 22, 33, 44];
         string path = Path.Combine(fixture.Root, OriginalSizePath);
-        await File.WriteAllBytesAsync(path, bytes, token);
-        LocalChangeSourceEvent capturedCreate = await created.Task.WaitAsync(token);
-        LocalChangeSourceEvent capturedSize = await size.Task.WaitAsync(token);
+        try
+        {
+            await File.WriteAllBytesAsync(path, bytes, token);
+            await deferred.Task.WaitAsync(token);
+            if (disposeWhileWaiting)
+            {
+                Task disposing = native.DisposeAsync().AsTask();
+                releaseCreate.Set();
+                await disposing.WaitAsync(token);
+            }
+            CloudLocalChangeBatch batch = await feed.ReadBatchAsync(token);
+            Assert.Equal(!deliverCreate, batch.RequiresFullRescan);
+            Guid? itemId = null;
+            if (deliverCreate)
+            {
+                CloudLocalChange create = batch.Changes[0];
+                Assert.Equal((CloudLocalChangeKind.Create, OriginalSizePath), (create.Kind, create.RelativePath));
+                itemId = Assert.IsType<Guid>(create.ItemId);
+                await feed.AcknowledgeAsync([create.OperationId], token);
+            }
+            else
+            {
+                await feed.AcknowledgeFullRescanAsync(feed.BeginFullRescan(), token);
+            }
 
-        await source.EmitAsync(capturedSize);
-        await source.EmitAsync(capturedCreate);
-        await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => row.Kind == CloudStateOperationKind.Create));
-
-        CloudLocalChangeBatch batch = await feed.ReadBatchAsync(token);
-        Assert.False(batch.RequiresFullRescan);
-        CloudLocalChange change = Assert.Single(batch.Changes);
-        Assert.Equal((CloudLocalChangeKind.Create, OriginalSizePath), (change.Kind, change.RelativePath));
-        Assert.NotNull(change.ItemId);
-        Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
-        await feed.AcknowledgeAsync([change.OperationId], token);
-        await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
-        Assert.Null(await read.Operations.GetAsync(change.OperationId, token));
+            CloudLocalChangeBatch content = await feed.ReadBatchAsync(token);
+            Assert.False(content.RequiresFullRescan);
+            CloudLocalChange size = Assert.Single(content.Changes);
+            Assert.Equal((CloudLocalChangeKind.ContentUpdate, OriginalSizePath, itemId), (size.Kind, size.RelativePath, size.ItemId));
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
+            await feed.AcknowledgeAsync([size.OperationId], token);
+        }
+        finally { releaseCreate.Set(); }
     }
 
     [Trait("Category", "AccessJournal")]

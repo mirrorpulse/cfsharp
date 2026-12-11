@@ -11,7 +11,7 @@ public sealed partial class CloudLocalChangeFeed
 {
     private static readonly long FileTimeEpochTicks = DateTime.FromFileTimeUtc(0).Ticks;
 
-    private enum SizeObservationDisposition { Content, CleanPlaceholder, CoveredByCreate, Unbound }
+    private enum SizeObservationDisposition { Content, CleanPlaceholder, Unbound }
 
     private enum ContentEchoTarget { Unverified, OrdinaryFile, CleanPlaceholder }
 
@@ -30,7 +30,7 @@ public sealed partial class CloudLocalChangeFeed
         public void Dispose() { }
     }
 
-    private SizeObservationDisposition InspectSizeObservation(CloudItemPath path, CloudItemState? owner, LocalSizeChange size,
+    private SizeObservationDisposition InspectSizeObservation(CloudItemPath path, CloudItemState owner, LocalSizeChange size,
         out SizeObservationBinding? binding)
     {
         binding = null;
@@ -49,25 +49,20 @@ public sealed partial class CloudLocalChangeFeed
                 throw new CloudNamespaceObservationUncertainException(identity.IsDirectory);
             }
             LocalCloudItemInspection item = CloudItemInspector.Inspect(reference, path.FullPath, kind, _syncRootPath);
-            // Match the notice to the current object before relying on a preceding
-            // native creation or a recorded owner.
+            // Match the notice to the current object. Reusing an ordinary item's
+            // existing row also requires its recorded FileId to identify that object.
             if (NtfsFileId(item.LocalBinding) is not long fileId || unchecked((ulong)fileId) != identity.FileId ||
                 item.LocalBinding?.VolumeSerialNumber != identity.VolumeSerialNumber ||
                 item.LocalBinding.SyncRootFileId != identity.RootFileId ||
-                capturedPlaceholder != item.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) ||
+                owner.IsTombstone || owner.Kind != kind ||
+                (!capturedPlaceholder && owner.LocalFileId is null) ||
+                (owner.LocalFileId is long recorded && recorded != fileId) ||
                 !MatchesAttributePath(reference, path))
             {
                 throw new CloudNamespaceObservationUncertainException(identity.IsDirectory);
             }
-            if (owner is null)
-            {
-                return size.FollowsNativeCreate && kind == CloudItemKind.File && !capturedPlaceholder
-                    ? SizeObservationDisposition.CoveredByCreate
-                    : SizeObservationDisposition.Unbound;
-            }
-            // Reusing an ordinary item's row requires a recorded FileId for this object.
-            if (owner.IsTombstone || owner.Kind != kind || (!capturedPlaceholder && owner.LocalFileId is null) ||
-                (owner.LocalFileId is long recorded && recorded != fileId))
+
+            if (capturedPlaceholder != item.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder))
             {
                 throw new CloudNamespaceObservationUncertainException(identity.IsDirectory);
             }
