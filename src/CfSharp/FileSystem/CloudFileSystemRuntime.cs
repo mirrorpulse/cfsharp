@@ -24,6 +24,8 @@ internal interface ICloudFileSystemRuntimeSessionDrain
 internal interface ICloudTransferRuntimeSession
 {
     CloudProviderSession ProviderSession { get; }
+
+    CloudHydrationAttributeEvidence? HydrationAttributes { get; }
 }
 
 [SupportedOSPlatform("windows10.0.16299")]
@@ -66,6 +68,8 @@ internal sealed class WindowsCloudFileSystemRuntime : ICloudFileSystemRuntime
         CloudProviderSession ICloudTransferRuntimeSession.ProviderSession =>
             _providerSession ?? throw new InvalidOperationException(
                 "A content provider session is required for provider-initiated transfers.");
+
+        CloudHydrationAttributeEvidence? ICloudTransferRuntimeSession.HydrationAttributes => _providerSession?.HydrationAttributes;
 
         Task ICloudFileSystemRuntimeSessionDrain.DisposeCompletion =>
             _providerSession?.DisposeCompletion ?? Task.CompletedTask;

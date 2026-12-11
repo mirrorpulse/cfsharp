@@ -244,14 +244,16 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
     private sealed class FixtureContentProvider(byte[]? hydrationContent) : ICloudDemandProvider
     {
         private int _fetches;
+        private byte[]? _content = hydrationContent;
         internal int Fetches => Volatile.Read(ref _fetches);
+        internal void ReplaceContent(byte[] content) => Volatile.Write(ref _content, content);
 
         public ValueTask<Stream> OpenReadAsync(CloudFileFetchRequest request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _fetches);
-            if (hydrationContent is not null)
+            if (Volatile.Read(ref _content) is { } content)
             {
-                return ValueTask.FromResult<Stream>(new MemoryStream(hydrationContent, writable: false));
+                return ValueTask.FromResult<Stream>(new MemoryStream(content, writable: false));
             }
             throw new InvalidOperationException("Confirmation must not hydrate missing content.");
         }

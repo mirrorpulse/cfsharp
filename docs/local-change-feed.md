@@ -13,7 +13,7 @@ cannot establish that a provider write caused an independently reported DACL cha
 Attribute notifications follow the same identity validation, staging and reconciliation rules as
 security observations and bypass path/kind suppression. Remote `MetadataUpdate` now defaults to
 retaining possible echoes as unbound metadata observations behind a reconciliation fence. Automatic
-attribute suppression requires the explicit caller guarantee described in
+suppression of remote metadata writes requires the explicit caller guarantee described in
 [metadata echo coordination](metadata-echo-coordination.md). Security and data notifications bypass
 that authorization as well. Windows can report an attribute
 change during a rename without changing resident bytes. That observation remains metadata; the
@@ -21,6 +21,13 @@ independent last-write and creation-time subscription still reports conservative
 candidates, including same-length writes before, between or after successive renames. An attribute
 record delivered after its path has moved or been replaced remains an unbound metadata observation
 requiring reconciliation, rather than discovering a new object at the historical path.
+
+Read-only hydration can also change Windows residency attributes. The feed omits one such
+notification when it matches the provider session's successful transfer on the same native
+file and revision, and the clean resident snapshot still agrees with the notification. If the
+transfer evidence is unavailable or the snapshot changed, the feed keeps the attribute observation
+under the usual journal rules. Pending observations that consist only of metadata changes report
+a `Metadata` conflict for an upsert. The update still protects the pending work.
 
 Size notifications have their own subscription because Windows can report a size change when
 hydration increases physical allocation and leaves the logical length unchanged. A size notice

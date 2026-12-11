@@ -1,0 +1,233 @@
+namespace CfSharp.IntegrationTests;
+
+public sealed partial class CloudContentConfirmationTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RemoteUpsertConvergesAfterOrdinaryRead(bool hydrate, bool readRanges)
+    {
+        byte[] initial = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
+        byte[] replacement = Enumerable.Repeat((byte)0x39, 91_017).ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: initial,
+            hydrationPolicy: readRanges ? CloudHydrationPolicy.Partial : CloudHydrationPolicy.Progressive);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        CancellationToken token = deadline.Token;
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed();
+        await feed.StartAsync(token);
+        Guid itemId = Guid.NewGuid();
+        string path = fixture.File.RelativePath;
+        DateTimeOffset originalTime = new(2026, 11, 25, 1, 0, 0, TimeSpan.Zero);
+        const string remoteId = "resident-remote-update";
+        Assert.Empty(await ReadJournalAsync());
+        CloudRemoteChange birth = new("birth", CloudRemoteChangeKind.FileUpsert, remoteId, "v1", CloudItemKind.File,
+            path, itemId, length: initial.Length,
+            metadata: CloudPlaceholderMetadata.CreateFileBuilder().WithLastWriteTime(originalTime).Build());
+        CloudRemoteApplyResult born = await fixture.System.ApplyRemoteChangesAsync(new("resident-birth", ReadOnlyMemory<byte>.Empty, [birth], new byte[] { 1 }),
+            cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(born.Entries).Status);
+        await Task.Delay(TimeSpan.FromSeconds(2), token);
+        CloudItemSnapshot before = await fixture.File.InspectAsync(token);
+        Assert.Equal(CloudContentAvailability.OnlineOnly, before.ContentAvailability);
+        Assert.Empty(await ReadJournalAsync());
+
+        if (hydrate)
+        {
+            if (readRanges)
+            {
+                await fixture.File.HydrateAsync(new(0, Environment.SystemPageSize), token);
+                Assert.Equal(CloudContentAvailability.PartiallyAvailable, (await fixture.File.InspectAsync(token)).ContentAvailability);
+            }
+            Assert.Equal(initial, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+            Assert.True(fixture.Provider.Fetches > 0);
+            int fetches = fixture.Provider.Fetches;
+            Assert.Equal(initial, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+            Assert.Equal(fetches, fixture.Provider.Fetches);
+        }
+        await Task.Delay(TimeSpan.FromSeconds(3), token);
+        CloudItemSnapshot after = await fixture.File.InspectAsync(token);
+        Assert.Equal(CloudSynchronizationState.InSync, after.SynchronizationState);
+        Assert.Equal(hydrate ? CloudContentAvailability.FullyAvailable : CloudContentAvailability.OnlineOnly, after.ContentAvailability);
+        Assert.Equal((before.LocalBinding, before.ItemId, before.RemoteRevision), (after.LocalBinding, after.ItemId, after.RemoteRevision));
+        Assert.Empty(await ReadJournalAsync());
+        fixture.Provider.ReplaceContent(replacement);
+        CloudRemoteChange update = new("update", CloudRemoteChangeKind.FileUpsert, remoteId, "v2", CloudItemKind.File,
+            path, itemId, previousRemoteRevision: "v1", length: replacement.Length,
+            metadata: CloudPlaceholderMetadata.CreateFileBuilder().WithLastWriteTime(originalTime.AddHours(1)).Build());
+        CloudRemoteChangeBatch batch = new("resident-update", new byte[] { 1 }, [update], new byte[] { 2 });
+        CloudRemoteApplyResult applied = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        CloudRemoteApplyEntryResult outcome = Assert.Single(applied.Entries);
+        Assert.True(outcome.Status == CloudRemoteApplyEntryStatus.Applied, $"Outcome {outcome.Status}/{outcome.Conflict?.Reason}: {outcome.Error}");
+        Assert.Empty(applied.ConflictIds);
+        Assert.Equal(batch.FinalCursor.ToArray(), applied.SafeCursor.ToArray());
+        Assert.Equal(replacement, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        await feed.DisposeAsync();
+        IReadOnlyList<CloudOperationJournalEntry> afterUpdate = await ReadJournalAsync();
+        Assert.DoesNotContain(afterUpdate, row => row.Kind == CloudStateOperationKind.ContentUpdate);
+        await fixture.RestartAsync();
+        CloudItemSnapshot reopened = await fixture.File.InspectAsync(token);
+        Assert.Equal((before.LocalBinding, itemId, "v2"), (reopened.LocalBinding, reopened.ItemId, reopened.RemoteRevision));
+        CloudRemoteApplyResult replay = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Equal(CloudRemoteApplyEntryStatus.AlreadyApplied, Assert.Single(replay.Entries).Status);
+        Assert.Equal(batch.FinalCursor.ToArray(), replay.SafeCursor.ToArray());
+        int finalFetches = fixture.Provider.Fetches;
+        Assert.Equal(replacement, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        Assert.Equal(finalFetches, fixture.Provider.Fetches);
+        Assert.Equal(afterUpdate.Select(row => (row.OperationId, row.Sequence, row.Kind)),
+            (await ReadJournalAsync()).Select(row => (row.OperationId, row.Sequence, row.Kind)));
+
+        if (readRanges)
+        {
+            CloudRemoteApplyOptions authorized = CloudRemoteApplyOptions.Default with { PreserveUnsynchronizedLocalContent = false };
+            const string movedPath = "resident-moved.bin";
+            CloudRemoteChange move = new("move", CloudRemoteChangeKind.Move, remoteId, "v3", CloudItemKind.File,
+                movedPath, itemId, previousRemoteRevision: "v2", previousRelativePath: path);
+            CloudRemoteApplyResult moved = await fixture.System.ApplyRemoteChangesAsync(new("resident-move", new byte[] { 2 },
+                [move], new byte[] { 3 }), authorized, token);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(moved.Entries).Status);
+            Assert.False(File.Exists(fixture.File.FullPath));
+            CloudFile movedFile = fixture.System.GetFile(movedPath);
+            Assert.Equal(before.LocalBinding, (await movedFile.InspectAsync(token)).LocalBinding);
+            Assert.Equal(replacement, await File.ReadAllBytesAsync(movedFile.FullPath, token));
+
+            CloudRemoteChange delete = new("delete", CloudRemoteChangeKind.Delete, remoteId, "v4", CloudItemKind.File,
+                movedPath, itemId, previousRemoteRevision: "v3");
+            CloudRemoteApplyResult deleted = await fixture.System.ApplyRemoteChangesAsync(new("resident-delete", new byte[] { 3 },
+                [delete], new byte[] { 4 }), authorized, token);
+            Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(deleted.Entries).Status);
+            Assert.Equal(new byte[] { 4 }, deleted.SafeCursor.ToArray());
+            Assert.False(File.Exists(movedFile.FullPath));
+        }
+
+        async Task<IReadOnlyList<CloudOperationJournalEntry>> ReadJournalAsync()
+        {
+            await using ICloudStateTransaction read = await factory!.Store!.BeginTransactionAsync(token);
+            return await read.Operations.ListByItemIdAsync(itemId, 64, token);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HydrationEvidenceDoesNotConsumeALocalAttributeEdit(bool deliverHydrationFirst)
+    {
+        byte[] content = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: content);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        string relativePath = fixture.File.RelativePath;
+        ControlledMetadataSource source = new();
+        Guid itemId = Guid.NewGuid();
+        Guid peerId = Guid.NewGuid();
+        const string peerPath = "peer.bin";
+        await using (CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source))
+        {
+            await feed.StartAsync(token);
+            CloudRemoteApplyResult birth = await fixture.System.ApplyRemoteChangesAsync(new("birth", ReadOnlyMemory<byte>.Empty,
+                [Upsert("birth-file", relativePath, itemId, "v1"), Upsert("birth-peer", peerPath, peerId, "v1")], new byte[] { 1 }),
+                cancellationToken: token);
+            Assert.All(birth.Entries, entry => Assert.Equal(CloudRemoteApplyEntryStatus.Applied, entry.Status));
+            LocalChangeSourceEvent hydration = await CaptureNativeModificationAsync(fixture.Root, relativePath,
+                async () => Assert.Equal(content, await File.ReadAllBytesAsync(fixture.File.FullPath, token)),
+                token, LocalChangeSourceAction.AttributesModified);
+
+            if (deliverHydrationFirst)
+            {
+                await source.EmitAsync(hydration);
+                const string fence = "after-hydration";
+                Directory.CreateDirectory(Path.Combine(fixture.Root, fence));
+                await source.EmitAsync(new(LocalChangeSourceAction.Created, fence));
+                await WaitForAccessRowsAsync(factory!, rows => rows.Any(row => LocalChangePayload.Decode(row.Payload).RelativePath == fence));
+                Assert.DoesNotContain(await AccessRowsAsync(factory!), row => row.ItemId == itemId);
+            }
+
+            LocalChangeSourceEvent edit = await CaptureNativeModificationAsync(fixture.Root, relativePath, () =>
+            {
+                File.SetAttributes(fixture.File.FullPath, File.GetAttributes(fixture.File.FullPath) | FileAttributes.Hidden);
+                return Task.CompletedTask;
+            }, token, LocalChangeSourceAction.AttributesModified);
+            if (!deliverHydrationFirst) { await source.EmitAsync(hydration); }
+            await source.EmitAsync(edit);
+        }
+
+        CloudOperationJournalEntry[] beforeRestart = (await AccessRowsAsync(factory!)).Where(row => row.ItemId == itemId).ToArray();
+        Assert.Equal(deliverHydrationFirst ? 1 : 2, beforeRestart.Length);
+        Assert.All(beforeRestart, row => Assert.Equal(CloudStateOperationKind.MetadataUpdate, row.Kind));
+        CloudLocalFileBinding? binding = (await fixture.File.InspectAsync(token)).LocalBinding;
+        await fixture.RestartAsync();
+        Assert.Equal(beforeRestart.Select(row => (row.OperationId, row.Sequence)),
+            (await AccessRowsAsync(factory!)).Where(row => row.ItemId == itemId).Select(row => (row.OperationId, row.Sequence)));
+        CloudRemoteChangeBatch batch = new("update", new byte[] { 1 },
+            [Upsert("update-file", relativePath, itemId, "v2", "v1"), Upsert("update-peer", peerPath, peerId, "v2", "v1")], new byte[] { 2 });
+        CloudRemoteApplyResult result = await fixture.System.ApplyRemoteChangesAsync(batch, cancellationToken: token);
+        Assert.Collection(result.Entries,
+            entry =>
+            {
+                Assert.Equal(CloudRemoteApplyEntryStatus.Conflict, entry.Status);
+                Assert.Equal(CloudRemoteConflictReason.Metadata, entry.Conflict!.Reason);
+            },
+            entry => Assert.Equal(CloudRemoteApplyEntryStatus.Applied, entry.Status));
+        CloudItemSnapshot retained = await fixture.File.InspectAsync(token);
+        Assert.Equal((binding, itemId, "v1"), (retained.LocalBinding, retained.ItemId, retained.RemoteRevision));
+        Assert.True(retained.Attributes!.Value.HasFlag(FileAttributes.Hidden));
+        Assert.Equal(content, await File.ReadAllBytesAsync(fixture.File.FullPath, token));
+        Assert.Equal(batch.FinalCursor.ToArray(), result.SafeCursor.ToArray());
+        Assert.Equal(beforeRestart.Select(row => (row.OperationId, row.Sequence)),
+            (await AccessRowsAsync(factory!)).Where(row => row.ItemId == itemId).Select(row => (row.OperationId, row.Sequence)));
+
+        CloudRemoteChange Upsert(string changeId, string path, Guid id, string revision, string? previous = null) =>
+            new(changeId, CloudRemoteChangeKind.FileUpsert, path, revision, CloudItemKind.File, path, id,
+                previousRemoteRevision: previous, length: content.Length, metadata: CloudPlaceholderMetadata.CreateFileBuilder().Build());
+    }
+
+    [Fact]
+    public async Task AttributeEditDuringHydrationVerificationPreservesBothObservations()
+    {
+        byte[] bytes = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: bytes);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(20));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "concurrent-hydration-metadata", "v1");
+        (await fixture.System.Root.CreatePlaceholdersAsync([
+            CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, bytes.Length).WithInSyncState(true).Build(),
+        ], cancellationToken: token)).ThrowIfAnyFailed();
+
+        ControlledMetadataSource source = new();
+        CloudHydrationAttributeEvidence evidence = new();
+        int inspections = 0;
+        await using (CloudLocalChangeFeed feed = new(fixture.Root, factory!.Store!, new(), source,
+            securityInspection: (handle, path, kind, root) =>
+            {
+                if (Interlocked.Increment(ref inspections) == 2)
+                { File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden); }
+                return CloudItemInspector.Inspect(handle, path, kind, root);
+            }, hydrationAttributes: evidence))
+        {
+            await feed.StartAsync(token);
+            LocalCloudItemInspection before = CloudItemInspector.Inspect(file.FullPath, CloudItemKind.File, fixture.Root);
+            CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>(before.LocalBinding);
+            CloudHydrationAttributeEvidence.Probe probe = Assert.IsType<CloudHydrationAttributeEvidence.Probe>(evidence.Begin(binding));
+            LocalChangeSourceEvent hydration = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath,
+                async () => Assert.Equal(bytes, await File.ReadAllBytesAsync(file.FullPath, token)), token, LocalChangeSourceAction.AttributesModified);
+            LocalCloudItemInspection after = CloudItemInspector.Inspect(file.FullPath, CloudItemKind.File, fixture.Root);
+            evidence.Complete(binding, probe, file.FullPath, before, after);
+            Assert.NotNull(await probe.Completion.Task);
+
+            LocalChangeSourceEvent edit = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath,
+                () => source.EmitAsync(hydration).AsTask(), token, LocalChangeSourceAction.AttributesModified);
+            Assert.True(edit.AttributeChange!.Value.Attributes.HasFlag(FileAttributes.Hidden));
+            await source.EmitAsync(edit);
+        }
+
+        IReadOnlyList<CloudOperationJournalEntry> rows = await AccessRowsAsync(factory!);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.Equal((CloudStateOperationKind.MetadataUpdate, identity.ItemId), (row.Kind, row.ItemId)));
+        Assert.NotEqual(rows[0].OperationId, rows[1].OperationId);
+        Assert.True(File.GetAttributes(file.FullPath).HasFlag(FileAttributes.Hidden));
+    }
+}

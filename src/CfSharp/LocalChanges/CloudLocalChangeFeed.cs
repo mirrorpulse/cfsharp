@@ -41,6 +41,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly Func<IReadOnlyList<CloudItemOperationScope>, CancellationToken, ValueTask<IDisposable>>? _acquireAttributeOperation;
     private readonly CloudSecurityInspection? _securityInspection;
     private readonly CloudMetadataEchoAuthority? _metadataEchoAuthority;
+    private readonly CloudHydrationAttributeEvidence? _hydrationAttributes;
     private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
     private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -68,7 +69,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         Func<IReadOnlyList<CloudItemOperationScope>, CancellationToken, ValueTask<IDisposable>>? acquireOperation = null,
         CloudSecurityInspection? securityInspection = null,
         Func<IReadOnlyList<CloudItemOperationScope>, CancellationToken, ValueTask<IDisposable>>? acquireAttributeOperation = null,
-        CloudMetadataEchoAuthority? metadataEchoAuthority = null)
+        CloudMetadataEchoAuthority? metadataEchoAuthority = null,
+        CloudHydrationAttributeEvidence? hydrationAttributes = null)
     {
         _syncRootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(syncRootPath));
         _stateStore = stateStore;
@@ -80,6 +82,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         _acquireAttributeOperation = acquireAttributeOperation;
         _securityInspection = securityInspection;
         _metadataEchoAuthority = metadataEchoAuthority;
+        _hydrationAttributes = hydrationAttributes;
         _sourceEvents = Channel.CreateBounded<LocalChangeSourceEvent>(
             new BoundedChannelOptions(options.BufferCapacity)
             {
@@ -138,6 +141,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             await LoadCheckpointAsync(cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             sourceMayHaveStarted = true;
+            _hydrationAttributes?.SetWatching(true);
             _sourceTask = _source.StartAsync(PublishAsync, _shutdown.Token);
             await _sourceTask.ConfigureAwait(false);
             _processorTask = ProcessEventsAsync();
@@ -676,6 +680,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     private void CompleteDispose()
     {
+        _hydrationAttributes?.SetWatching(false);
         CloseAvailability();
         _shutdown.Dispose();
         if (!HasUnpersistedLoss)
@@ -1190,6 +1195,17 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                     attributeObservation: securityEvent.Action == LocalChangeSourceAction.AttributesModified) : null;
             if (projection is not null)
             {
+                try
+                {
+                    if (securityEvent is { Action: LocalChangeSourceAction.AttributesModified, AttributeChange: { } attributes } &&
+                        _hydrationAttributes is not null && await _hydrationAttributes.TryConsumeAsync(path.FullPath, projection.NativeSnapshot,
+                            attributes, current!.RemoteRevision, projection.ReadValidatedSnapshot, cancellationToken).ConfigureAwait(false))
+                    {
+                        projection.Dispose();
+                        return null;
+                    }
+                }
+                catch { projection.Dispose(); throw; }
                 return await StageMetadataObservationAsync(transaction, projection, current!, path, securityEvent,
                     operationId, observation, observedAt, checkpoint, cancellationToken).ConfigureAwait(false);
             }

@@ -192,6 +192,7 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
                 FileAttributes = record.FileAttributes,
                 ReparsePointTag = record.ReparsePointTag,
                 FileSize = record.FileSize,
+                CreationTime = record.CreationTime,
                 LastWriteTime = record.LastModificationTime,
                 ChangeTime = record.LastChangeTime,
             });
@@ -264,6 +265,7 @@ internal readonly record struct WindowsSecurityChange(string RelativePath, ulong
     internal uint FileAttributes { get; init; }
     internal uint ReparsePointTag { get; init; }
     internal long FileSize { get; init; }
+    internal long CreationTime { get; init; }
     internal long LastWriteTime { get; init; }
     internal long ChangeTime { get; init; }
 }

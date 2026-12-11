@@ -839,9 +839,7 @@ public sealed partial class CloudFileSystem
             return RemoteEntryOutcome.ConflictResult(CreateConflict(
                 change,
                 context.LocalState,
-                change.Kind is CloudRemoteChangeKind.MetadataUpdate
-                    ? CloudRemoteConflictReason.Metadata
-                    : CloudRemoteConflictReason.Content));
+                GetLocalUpdateConflictReason(change, context.LocalOperations)));
         }
 
         if (!upsert && context.LocalState is null)
@@ -1493,11 +1491,10 @@ public sealed partial class CloudFileSystem
                 throw new RemotePlaceholderWriteConflictException(CloudRemoteConflictReason.Metadata);
             }
             IReadOnlyList<CloudOperationJournalEntry> operations = await ReadValidatedRemoteLocalOperationsAsync(
-                transaction, itemId, maximumCount: 1, cancellationToken).ConfigureAwait(false);
+                transaction, itemId, maximumCount: int.MaxValue, cancellationToken).ConfigureAwait(false);
             if (operations.Count != 0)
             {
-                throw new RemotePlaceholderWriteConflictException(change.Kind == CloudRemoteChangeKind.MetadataUpdate
-                    ? CloudRemoteConflictReason.Metadata : CloudRemoteConflictReason.Content);
+                throw new RemotePlaceholderWriteConflictException(GetLocalUpdateConflictReason(change, operations));
             }
             return publication;
         }
@@ -1507,6 +1504,11 @@ public sealed partial class CloudFileSystem
             throw;
         }
     }
+
+    private static CloudRemoteConflictReason GetLocalUpdateConflictReason(CloudRemoteChange change,
+        IReadOnlyList<CloudOperationJournalEntry> operations) =>
+        change.Kind == CloudRemoteChangeKind.MetadataUpdate || operations.All(operation => operation.Kind == CloudStateOperationKind.MetadataUpdate)
+            ? CloudRemoteConflictReason.Metadata : CloudRemoteConflictReason.Content;
 
     private async ValueTask<RemoteMetadataIntent?> PrepareRemoteMetadataIntentAsync(CloudRemoteChange change,
         Guid itemId, CloudLocalFileBinding? binding, CloudRemoteApplyOptions options, string? metadataProjectionName,

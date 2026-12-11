@@ -56,6 +56,7 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
     private readonly CloudProviderSessionOptions _options;
     private readonly ICloudStateStore? _stateStore;
     private readonly string _syncRootPath;
+    internal CloudHydrationAttributeEvidence HydrationAttributes { get; } = new();
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _shutdown = new();
     private readonly ConcurrentDictionary<CloudProviderRequestRegistryKey, ActiveRequest> _requests = new();
@@ -539,7 +540,9 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             transferKey,
             requestKey,
             request,
-            cancellation);
+            cancellation,
+            callbackInfo->FileId,
+            callbackInfo->SyncRootFileId);
 
         CloudProviderRequestRegistryKey registryKey = CloudProviderRequestRegistryKey.Create(
             connectionKey,
@@ -618,7 +621,7 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
                         source,
                         buffer.AsMemory(0, requested),
                         cancellationToken).ConfigureAwait(false);
-                    SendData(activeRequest, buffer.AsSpan(0, read), offset);
+                    TransferHydrationData(activeRequest, buffer.AsSpan(0, read), offset);
                     offset += read;
                     remaining -= read;
                 }
@@ -656,6 +659,33 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
         {
             RemoveRequest(activeRequest);
         }
+    }
+
+    private void TransferHydrationData(ActiveRequest activeRequest, ReadOnlySpan<byte> data, long offset)
+    {
+        CloudFileFetchRequest request = activeRequest.Request;
+        string? path = null;
+        if (HydrationAttributes.IsWatching && activeRequest.FileId != 0 && activeRequest.SyncRootFileId != 0)
+        {
+            try { path = ResolveCallbackPath(request.NormalizedPath); }
+            catch (Exception exception) when (exception is ArgumentException or IOException or NotSupportedException) { }
+        }
+        LocalCloudItemInspection? before = path is null ? null : CloudHydrationAttributeEvidence.TryInspect(path, _syncRootPath, request);
+        if (path is null || before is not { LocalBinding: { } binding, ContentAvailability: CloudContentAvailability.OnlineOnly or CloudContentAvailability.PartiallyAvailable } ||
+            before.LocalFileId != activeRequest.FileId || before.SyncRootFileId != activeRequest.SyncRootFileId ||
+            !CloudHydrationAttributeEvidence.IsClean(before) || HydrationAttributes.Begin(binding) is not { } probe)
+        {
+            SendData(activeRequest, data, offset);
+            return;
+        }
+
+        LocalCloudItemInspection? after = null;
+        try
+        {
+            SendData(activeRequest, data, offset);
+            after = CloudHydrationAttributeEvidence.TryInspect(path, _syncRootPath, request);
+        }
+        finally { HydrationAttributes.Complete(binding, probe, path, before, after); }
     }
 
     private unsafe void DispatchFetchPlaceholders(
@@ -2595,13 +2625,17 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             CfTransferKey transferKey,
             CfRequestKey requestKey,
             CloudFileFetchRequest request,
-            CancellationTokenSource cancellation)
+            CancellationTokenSource cancellation,
+            long fileId,
+            long syncRootFileId)
         {
             ConnectionKey = connectionKey;
             TransferKey = transferKey;
             RequestKey = requestKey;
             Request = request;
             Cancellation = cancellation;
+            FileId = fileId;
+            SyncRootFileId = syncRootFileId;
         }
 
         internal CfConnectionKey ConnectionKey { get; }
@@ -2614,6 +2648,10 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             CloudProviderRequestRegistryKey.Create(ConnectionKey, TransferKey, RequestKey);
 
         internal CloudFileFetchRequest Request { get; }
+
+        internal long FileId { get; }
+
+        internal long SyncRootFileId { get; }
 
         internal CancellationTokenSource Cancellation { get; }
 
