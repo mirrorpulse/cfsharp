@@ -113,7 +113,7 @@ internal sealed class CloudHydrationAttributeEvidence
             receipt = await probe.Completion.Task.WaitAsync(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
         }
         catch (TimeoutException) { return false; }
-        if (receipt is null || receipt.Path != path || !Matches(receipt, current, notice) ||
+        if (receipt is null || !string.Equals(receipt.Path, path, StringComparison.OrdinalIgnoreCase) || !Matches(receipt, current, notice) ||
             !Matches(receipt, refresh(), notice)) { return false; }
 
         lock (_gate)

@@ -187,7 +187,7 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
 
         internal static async Task<Fixture> StartAsync(Func<string, ICloudStateStoreFactory>? createStore = null,
             CloudInSyncPolicy inSyncPolicy = CloudInSyncPolicy.None, bool allowHardLinks = false, byte[]? hydrationContent = null,
-            CloudHydrationPolicy hydrationPolicy = CloudHydrationPolicy.Progressive)
+            CloudHydrationPolicy hydrationPolicy = CloudHydrationPolicy.Progressive, bool useRootAlias = false)
         {
             // This acceptance fixture fails on unavailable Windows capabilities; it never
             // silently returns success when native confirmation has not actually executed.
@@ -195,6 +195,7 @@ public sealed partial class CloudContentConfirmationTests(ITestOutputHelper outp
             string directory = Path.Combine(Path.GetTempPath(), "CfSharp-confirmation", Guid.NewGuid().ToString("N"));
             string root = Path.Combine(directory, "root");
             Directory.CreateDirectory(root);
+            if (useRootAlias) { root = Path.Combine(directory, "ROOT"); }
             FixtureContentProvider provider = new(hydrationContent);
             string databasePath = Path.Combine(directory, "state.db");
             ICloudStateStoreFactory factory = createStore?.Invoke(databasePath) ?? new SqliteCloudStateStoreFactory(databasePath);

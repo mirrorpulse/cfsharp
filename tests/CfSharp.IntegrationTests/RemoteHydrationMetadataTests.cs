@@ -3,16 +3,18 @@ namespace CfSharp.IntegrationTests;
 public sealed partial class CloudContentConfirmationTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task RemoteUpsertConvergesAfterOrdinaryRead(bool hydrate, bool readRanges)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public async Task RemoteUpsertConvergesAfterOrdinaryRead(bool hydrate, bool readRanges, bool useRootAlias)
     {
         byte[] initial = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
         byte[] replacement = Enumerable.Repeat((byte)0x39, 91_017).ToArray();
         AccessJournalFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path), hydrationContent: initial,
-            hydrationPolicy: readRanges ? CloudHydrationPolicy.Partial : CloudHydrationPolicy.Progressive);
+            hydrationPolicy: readRanges ? CloudHydrationPolicy.Partial : CloudHydrationPolicy.Progressive,
+            useRootAlias: useRootAlias);
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
         CancellationToken token = deadline.Token;
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed();
