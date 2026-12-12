@@ -25,6 +25,8 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
     private Task? _disposal;
     private bool _pending;
     private bool _stopping;
+    private TaskCompletionSource? _rearm;
+    private bool _cancelRequested;
 
     internal WindowsSecurityChangeSource(string path, int capacity, Action<WindowsSecurityChange> changed,
         Action<int, bool> error, Action? beforeRearm = null, uint notifyFilter = 0x100)
@@ -66,6 +68,30 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
     internal ulong VolumeSerialNumber { get; }
     internal Guid RootFileId { get; }
 
+    // Move both the pending read and its predecessor past a binding change.
+    // Windows queues changes between calls on the same directory handle, so
+    // one rearm alone can still return a batch buffered before the change.
+    internal async ValueTask AdvanceReadWindowAsync()
+    {
+        await RequestRearmAsync().ConfigureAwait(false);
+        await RequestRearmAsync().ConfigureAwait(false);
+    }
+
+    private Task RequestRearmAsync()
+    {
+        lock (_gate)
+        {
+            if (_stopping || !_pending) { return Task.CompletedTask; }
+            if (_rearm is not null) { return _rearm.Task; }
+            // ERROR_NOT_FOUND means completion won the race. The pump will
+            // still consume that result and publish it with its original order.
+            _cancelRequested = CancelRead();
+            if (!_cancelRequested && Marshal.GetLastPInvokeError() != 1168) { return Task.CompletedTask; }
+            _rearm = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return _rearm.Task;
+        }
+    }
+
     private unsafe void IssueRead()
     {
         // One stable, DWORD-aligned buffer and OVERLAPPED belong to this handle until its
@@ -94,12 +120,17 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
             WindowsSecurityChange[] changes = [];
             int error = 0;
             bool terminal;
+            TaskCompletionSource? rearmed;
             lock (_gate)
             {
                 bool success = GetResult(out uint bytes);
                 _pending = false;
                 if (_stopping) { return; }
-                if (!success) { error = Marshal.GetLastPInvokeError(); }
+                if (!success)
+                {
+                    error = Marshal.GetLastPInvokeError();
+                    if (error == 995 && _cancelRequested) { error = 0; } // ERROR_OPERATION_ABORTED
+                }
                 else if (bytes == 0) { error = 1022; }
                 else
                 {
@@ -115,6 +146,9 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
                 }
                 terminal = !_pending;
                 if (terminal) { _stopping = true; }
+                _cancelRequested = false;
+                rearmed = _rearm;
+                _rearm = null;
             }
             // Rearm before publishing managed copies. A failed rearm does not invalidate
             // the completed batch, and publishing a terminal error closes the feed's input.
@@ -123,6 +157,7 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
             {
                 Deliver(() => _error(error, terminal));
             }
+            rearmed?.TrySetResult();
             if (terminal) { return; }
         }
     }
@@ -147,6 +182,8 @@ internal sealed partial class WindowsSecurityChangeSource : IAsyncDisposable
         lock (_gate)
         {
             _stopping = true;
+            _rearm?.TrySetResult();
+            _rearm = null;
             if (_pending && !CancelRead())
             {
                 int error = Marshal.GetLastPInvokeError();

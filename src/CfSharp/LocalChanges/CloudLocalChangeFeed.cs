@@ -102,6 +102,23 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
     internal Task DisposeCompletion => _disposeCompletion.Task;
 
+    internal async ValueTask AdvanceReadWindowsAsync(CancellationToken token)
+    {
+        if (_processorTask is not { IsCompleted: false } processor || !IsStarted) { return; }
+        if (!await _source.AdvanceReadWindowsAsync().ConfigureAwait(false)) { return; }
+        // Publish the conversion's own attribute observation before a caller can
+        // truncate the file and remove its placeholder tag. Never wait on a failed
+        // worker or turn cancellation after a committed conversion into failure.
+        TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_sourceEvents.Writer.TryWrite(new(LocalChangeSourceAction.ConversionBarrier, string.Empty, Barrier: drained)))
+        { return; }
+        // An unrelated event can be waiting on a lease held by the caller. If
+        // processing stalls, normal identity validation still applies to the queue.
+        try { await Task.WhenAny(drained.Task, processor).WaitAsync(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
     /// <summary>Starts the native watcher and the durable normalization worker.</summary>
     /// <param name="cancellationToken">Token that cancels startup before the watcher is opened.</param>
     /// <remarks>
@@ -707,6 +724,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             // caller's UI/test context remaining available to commit loss or finish draining.
             await foreach (LocalChangeSourceEvent change in _sourceEvents.Reader.ReadAllAsync(_shutdown.Token).ConfigureAwait(false))
             {
+                if (change.Barrier is { } barrier) { barrier.TrySetResult(); continue; }
                 await ProcessEventAsync(change, _shutdown.Token).ConfigureAwait(false);
                 if (Interlocked.Exchange(ref _overflowSignaled, 0) != 0)
                 {

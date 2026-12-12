@@ -2,6 +2,14 @@ namespace CfSharp;
 
 public sealed partial class CloudFileSystem
 {
+    private async ValueTask CompleteFileConversionAsync(CloudFileSystemOperationLease operation, CancellationToken token)
+    {
+        if (Volatile.Read(ref _localChangeFeed) is not { } feed) { return; }
+        // The attribute worker needs the same path lease to inspect the conversion.
+        operation.Dispose();
+        await feed.AdvanceReadWindowsAsync(token).ConfigureAwait(false);
+    }
+
     internal async ValueTask<CloudPlaceholderMutationResult> ConvertToPlaceholderAsync(
         CloudItem item,
         CloudPlaceholderIdentity identity,
@@ -26,20 +34,19 @@ public sealed partial class CloudFileSystem
         }
 
         long? operationUsn = null;
+        CloudLocalFileBinding? binding = before.LocalBinding;
         bool identityMatches = before.PlaceholderIdentity.AsSpan().SequenceEqual(identity.Encode());
         if (!identityMatches)
         {
             operationUsn = CloudPlaceholderMutationPlatform.Convert(
-                item.FullPath,
+                item,
                 identity,
-                options);
+                options,
+                out binding);
         }
 
         try
         {
-            CloudLocalFileBinding? binding = item.Kind == CloudItemKind.File && operationUsn is long usn
-                ? CloudFileProvenance.TryCaptureMutation(item, identity, usn)
-                : before.LocalBinding;
             await PersistIdentityAsync(
                 operation.StateStore,
                 item,
@@ -62,6 +69,8 @@ public sealed partial class CloudFileSystem
             item,
             operation.StateStore,
             CancellationToken.None).ConfigureAwait(false);
+        if (item.Kind == CloudItemKind.File && !identityMatches)
+        { await CompleteFileConversionAsync(operation, cancellationToken).ConfigureAwait(false); }
         return new CloudPlaceholderMutationResult(
             item.FullPath,
             operationUsn,

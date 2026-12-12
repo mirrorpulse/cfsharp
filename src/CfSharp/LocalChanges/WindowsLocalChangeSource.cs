@@ -8,6 +8,8 @@ internal interface ILocalChangeSource : IAsyncDisposable
     Task StartAsync(
         Func<LocalChangeSourceEvent, ValueTask> eventHandler,
         CancellationToken cancellationToken);
+
+    ValueTask<bool> AdvanceReadWindowsAsync() => ValueTask.FromResult(false);
 }
 
 /// <summary>
@@ -124,6 +126,20 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             }
             throw;
         }
+    }
+
+    public async ValueTask<bool> AdvanceReadWindowsAsync()
+    {
+        WindowsSecurityChangeSource? size;
+        WindowsSecurityChangeSource? attributes;
+        lock (_gate)
+        {
+            size = _sizeWatcher;
+            attributes = _attributeWatcher;
+        }
+        if (size is not null) { await size.AdvanceReadWindowAsync().ConfigureAwait(false); }
+        if (attributes is not null) { await attributes.AdvanceReadWindowAsync().ConfigureAwait(false); }
+        return size is not null || attributes is not null;
     }
 
     public ValueTask DisposeAsync()

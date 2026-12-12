@@ -92,6 +92,52 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FirstTruncateAfterConversionWithActiveFeedRetainsTheFileBinding(bool confirmUpload)
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(35));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        byte[] accepted = Enumerable.Repeat((byte)0x42, 65_537).ToArray();
+        await File.WriteAllBytesAsync(file.FullPath, accepted, token);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(token)).LocalBinding);
+        CloudContentConfirmationRequest request = Proof(binding, accepted, CloudContentPreparation.ConvertRegularFile);
+        SourceWriteWatcher watcher = new(fixture.Root);
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, watcher);
+        await feed.StartAsync(token);
+        if (confirmUpload)
+        {
+            Assert.Equal(CloudContentConfirmationOutcome.Confirmed, (await file.ConfirmUploadedContentAsync(request, token)).Outcome);
+        }
+        else
+        {
+            await file.ConvertToPlaceholderAsync(request.AcceptedIdentity,
+                CloudPlaceholderConversionOptions.CreateBuilder().WithInSyncState().Build(), token);
+        }
+
+        // Leave the original Size subscription idle until the first user write.
+        byte[] changed = Enumerable.Repeat((byte)0x34, 74_013).ToArray();
+        await File.WriteAllBytesAsync(file.FullPath, changed, token);
+        await watcher.SizeObserved.Task.WaitAsync(token);
+        await watcher.WriteObserved.Task.WaitAsync(token);
+        await feed.DisposeAsync();
+        Assert.Equal(binding, (await file.InspectAsync(token)).LocalBinding);
+        Assert.Equal(changed, await File.ReadAllBytesAsync(file.FullPath, token));
+        CloudOperationJournalEntry[] rows = (await AccessRowsAsync(factory!))
+            .Where(row => row.Kind == CloudStateOperationKind.ContentUpdate).ToArray();
+        Assert.Equal(watcher.ContentCount, rows.Length);
+        Assert.All(rows, row => Assert.Equal(request.AcceptedIdentity.ItemId, row.ItemId));
+
+        await using CloudLocalChangeFeed resumed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
+        await resumed.StartAsync(token);
+        Assert.False((await resumed.BeginScanAsync(token)).RequiresFullRescan);
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task DelayedTruncateCannotClaimAnExternalRenameOrItsReplacement(bool replace)
@@ -353,6 +399,7 @@ public sealed partial class CloudContentConfirmationTests
                 return delivery;
             }, cancellationToken);
 
+        public ValueTask<bool> AdvanceReadWindowsAsync() => _source.AdvanceReadWindowsAsync();
         public ValueTask DisposeAsync() => _source.DisposeAsync();
     }
 }

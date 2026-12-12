@@ -8,10 +8,12 @@ namespace CfSharp;
 internal static class CloudPlaceholderMutationPlatform
 {
     internal static unsafe long Convert(
-        string path,
+        CloudItem item,
         CloudPlaceholderIdentity identity,
-        CloudPlaceholderConversionOptions options)
+        CloudPlaceholderConversionOptions options,
+        out CloudLocalFileBinding? binding)
     {
+        string path = item.FullPath;
         byte[] encodedIdentity = identity.Encode();
         CfOpenFileFlags openFlags = options.Dehydrate
             ? CfOpenFileFlags.Exclusive | CfOpenFileFlags.WriteAccess
@@ -22,6 +24,10 @@ internal static class CloudPlaceholderMutationPlatform
             "CloudItem.ConvertToPlaceholder.Open");
         using SafeCloudFilesProtectedHandle.CloudFilesHandleReference handle =
             protectedHandle.AcquireReference();
+        // A successful conversion can return USN zero. Take the file ID from
+        // the same protected handle that receives the identity.
+        binding = item.Kind == CloudItemKind.File
+            ? CloudLocalFileBindingPlatform.TryRead(handle.Win32Handle, item.SyncRootPath) : null;
         return Convert(handle.Win32Handle, path, encodedIdentity, options);
     }
 

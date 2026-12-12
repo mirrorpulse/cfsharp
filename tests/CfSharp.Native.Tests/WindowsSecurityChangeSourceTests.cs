@@ -9,6 +9,33 @@ namespace CfSharp.Native.Tests;
 public sealed class WindowsSecurityChangeSourceTests
 {
     [Fact]
+    public async Task AdvancingAnIdleSizeReadDeliversChangesBufferedDuringRearm()
+    {
+        string root = Directory.CreateTempSubdirectory("CfSharp-size-").FullName;
+        try
+        {
+            string path = Path.Combine(root, "sibling.bin");
+            File.WriteAllBytes(path, []);
+            TaskCompletionSource<WindowsSecurityChange> observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            int rearms = 0;
+            await using WindowsSecurityChangeSource source = new(root, 4096,
+                change => observed.TrySetResult(change),
+                (error, _) => observed.TrySetException(new System.ComponentModel.Win32Exception(error)),
+                beforeRearm: () =>
+                {
+                    if (++rearms == 1) { File.WriteAllBytes(path, [1, 2, 3]); }
+                }, notifyFilter: WindowsSecurityChangeSource.SizeAndFileNameFilter);
+
+            await source.AdvanceReadWindowAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+            WindowsSecurityChange change = await observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("sibling.bin", change.RelativePath);
+            Assert.Equal(3, change.FileSize);
+            Assert.NotEqual(0ul, change.FileId);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     public async Task NativeSecuritySubscriptionSurvivesItsStartingThread()
     {
         string root = Path.Combine(Path.GetTempPath(), "CfSharp-security-thread", Guid.NewGuid().ToString("N"));

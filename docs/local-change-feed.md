@@ -103,6 +103,13 @@ the preceding read. After a process restart the feed requires a fresh subscripti
 store owner. A missing or overlapping window leaves the observation unresolved even if the NTFS ID
 matches. Changing the system clock cannot reorder these boundaries.
 
+When a running feed observes a regular file being converted through `ConvertToPlaceholderAsync`
+or `ConfirmUploadedContentAsync`, CfSharp advances the Size and attribute reads after committing
+the binding, before returning to the caller. Both reads stay on their original directory handles.
+Completed batches keep their original boundaries. This lets the first subsequent truncation use
+the new binding without waiting for an unrelated notification or restarting the feed. If a read
+cannot be advanced, the same conservative ordering check still applies.
+
 `CloudLocalChange.Association` reports `Bound` for a row with an item ID and `Unresolved`
 otherwise. Without durable evidence, including for older rows, a matching path cannot establish
 ownership. A full rescan leaves the original observations intact. Reconcile unresolved rows

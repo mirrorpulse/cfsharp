@@ -216,6 +216,7 @@ internal enum LocalChangeSourceAction
     AttributeSubscriptionFailed,
     SizeModified,
     SizeSubscriptionFailed,
+    ConversionBarrier,
 }
 
 internal readonly record struct LocalChangeSourceEvent(
@@ -224,7 +225,8 @@ internal readonly record struct LocalChangeSourceEvent(
     int ErrorCode = 0,
     LocalSecurityChangeIdentity? SecurityIdentity = null,
     LocalSizeChange? SizeChange = null,
-    LocalAttributeChange? AttributeChange = null);
+    LocalAttributeChange? AttributeChange = null,
+    TaskCompletionSource? Barrier = null);
 
 internal readonly record struct LocalSecurityChangeIdentity(ulong VolumeSerialNumber, Guid RootFileId, ulong FileId, ulong ParentFileId, bool IsDirectory);
 
