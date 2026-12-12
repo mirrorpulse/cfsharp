@@ -104,7 +104,7 @@ public sealed partial class CloudFileSystem
                     ? CloudContentConfirmationOutcome.NativeAppliedProjectionPending : native.Outcome, error);
         }
 
-        if (request.Preparation == CloudContentPreparation.ConvertRegularFile && native.NativeIdentityPrepared)
+        if (request.Preparation == CloudContentPreparation.ConvertRegularFile)
         {
             await CompleteFileConversionAsync(operation, stop.Token).ConfigureAwait(false);
         }

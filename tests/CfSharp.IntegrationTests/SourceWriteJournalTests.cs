@@ -92,11 +92,15 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task FirstTruncateAfterConversionWithActiveFeedRetainsTheFileBinding(bool confirmUpload)
+    [InlineData(true, null)]
+    [InlineData(false, null)]
+    [InlineData(true, "commit")]
+    [InlineData(false, "commit")]
+    [InlineData(true, "dispose")]
+    [InlineData(false, "dispose")]
+    public async Task FirstTruncateAfterConversionWithActiveFeedRetainsTheFileBinding(bool confirmUpload, string? projectionFailure)
     {
-        AccessJournalFactory? factory = null;
+        FaultFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
         using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(35));
         CancellationToken token = deadline.Token;
@@ -105,17 +109,44 @@ public sealed partial class CloudContentConfirmationTests
         await File.WriteAllBytesAsync(file.FullPath, accepted, token);
         CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(token)).LocalBinding);
         CloudContentConfirmationRequest request = Proof(binding, accepted, CloudContentPreparation.ConvertRegularFile);
+        CloudPlaceholderConversionOptions options = CloudPlaceholderConversionOptions.CreateBuilder().WithInSyncState().Build();
         SourceWriteWatcher watcher = new(fixture.Root);
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, watcher);
-        await feed.StartAsync(token);
+        // A failed commit leaves no item to own the conversion's attribute event.
+        // Start before the retry in that case, and before the original commit otherwise.
+        if (projectionFailure != "commit") { await feed.StartAsync(token); }
+        if (projectionFailure is not null)
+        {
+            factory!.LimitFaultsToCurrentRequest();
+            ProjectionFault fault = new();
+            if (projectionFailure == "commit") { factory.NextCommitFault = fault; }
+            else { factory.NextDisposeFault = fault; }
+            if (confirmUpload)
+            {
+                CloudContentConfirmationResult pending = await file.ConfirmUploadedContentAsync(request, token);
+                Assert.Equal(CloudContentConfirmationOutcome.NativeAppliedProjectionPending, pending.Outcome);
+                Assert.Same(fault, pending.ProjectionError);
+                Assert.Equal(projectionFailure == "dispose", pending.DurableProjectionCommitted);
+            }
+            else
+            {
+                CloudItemCoordinationException pending = await Assert.ThrowsAsync<CloudItemCoordinationException>(
+                    () => file.ConvertToPlaceholderAsync(request.AcceptedIdentity, options, token).AsTask());
+                Assert.Same(fault, pending.InnerException);
+            }
+            if (projectionFailure == "commit") { await feed.StartAsync(token); }
+        }
         if (confirmUpload)
         {
-            Assert.Equal(CloudContentConfirmationOutcome.Confirmed, (await file.ConfirmUploadedContentAsync(request, token)).Outcome);
+            CloudContentConfirmationResult result = await file.ConfirmUploadedContentAsync(request, token);
+            Assert.Equal(projectionFailure is null ? CloudContentConfirmationOutcome.Confirmed :
+                CloudContentConfirmationOutcome.AlreadyConfirmed, result.Outcome);
+            Assert.True(result.DurableProjectionCommitted);
         }
         else
         {
-            await file.ConvertToPlaceholderAsync(request.AcceptedIdentity,
-                CloudPlaceholderConversionOptions.CreateBuilder().WithInSyncState().Build(), token);
+            CloudPlaceholderMutationResult result = await file.ConvertToPlaceholderAsync(request.AcceptedIdentity, options, token);
+            if (projectionFailure is not null) { Assert.Null(result.OperationUsn); }
         }
 
         // Leave the original Size subscription idle until the first user write.
@@ -126,10 +157,13 @@ public sealed partial class CloudContentConfirmationTests
         await feed.DisposeAsync();
         Assert.Equal(binding, (await file.InspectAsync(token)).LocalBinding);
         Assert.Equal(changed, await File.ReadAllBytesAsync(file.FullPath, token));
-        CloudOperationJournalEntry[] rows = (await AccessRowsAsync(factory!))
-            .Where(row => row.Kind == CloudStateOperationKind.ContentUpdate).ToArray();
-        Assert.Equal(watcher.ContentCount, rows.Length);
-        Assert.All(rows, row => Assert.Equal(request.AcceptedIdentity.ItemId, row.ItemId));
+        await using (ICloudStateTransaction transaction = await factory!.Store.BeginTransactionAsync(token))
+        {
+            CloudOperationJournalEntry[] rows = (await transaction.Operations.ListAsync(1000, token))
+                .Where(row => row.Kind == CloudStateOperationKind.ContentUpdate).ToArray();
+            Assert.Equal(watcher.ContentCount, rows.Length);
+            Assert.All(rows, row => Assert.Equal(request.AcceptedIdentity.ItemId, row.ItemId));
+        }
 
         await using CloudLocalChangeFeed resumed = fixture.System.CreateLocalChangeFeed(null, new ControlledMetadataSource());
         await resumed.StartAsync(token);

@@ -5,6 +5,9 @@ public sealed partial class CloudFileSystem
     private async ValueTask CompleteFileConversionAsync(CloudFileSystemOperationLease operation, CancellationToken token)
     {
         if (Volatile.Read(ref _localChangeFeed) is not { } feed) { return; }
+        // A successful projection retry may be the first chance to advance the
+        // reads, even if both the native conversion and SQLite commit survived
+        // the original failure. Keep the persisted binding order unchanged.
         // The attribute worker needs the same path lease to inspect the conversion.
         operation.Dispose();
         await feed.AdvanceReadWindowsAsync(token).ConfigureAwait(false);
@@ -69,7 +72,7 @@ public sealed partial class CloudFileSystem
             item,
             operation.StateStore,
             CancellationToken.None).ConfigureAwait(false);
-        if (item.Kind == CloudItemKind.File && !identityMatches)
+        if (item.Kind == CloudItemKind.File)
         { await CompleteFileConversionAsync(operation, cancellationToken).ConfigureAwait(false); }
         return new CloudPlaceholderMutationResult(
             item.FullPath,

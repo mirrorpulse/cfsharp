@@ -105,7 +105,9 @@ matches. Changing the system clock cannot reorder these boundaries.
 
 When a running feed observes a regular file being converted through `ConvertToPlaceholderAsync`
 or `ConfirmUploadedContentAsync`, CfSharp advances the Size and attribute reads after committing
-the binding, before returning to the caller. Both reads stay on their original directory handles.
+the binding, before returning to the caller. This also applies when retrying a failed projection
+with the same conversion request, even if the native identity already matches. Retrying preserves
+the order of an existing binding. Both reads stay on their original directory handles.
 Completed batches keep their original boundaries. This lets the first subsequent truncation use
 the new binding without waiting for an unrelated notification or restarting the feed. If a read
 cannot be advanced, the same conservative ordering check still applies.
