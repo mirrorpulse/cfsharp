@@ -1050,6 +1050,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 ? SizeObservationDisposition.Unbound
                 : InspectSizeObservation(path, current, size, out sizeBinding);
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
+            if (sizeBinding is { Kind: CloudItemKind.File, Placeholder: null } &&
+                current!.LocalFileId is null &&
+                !await CloudFileProvenance.MatchesAsync(transaction, current, sizeBinding.Local, cancellationToken).ConfigureAwait(false))
+            {
+                throw new CloudNamespaceObservationUncertainException(isDirectory: false);
+            }
             // The ordered name source establishes ownership. An unbound Size notice also
             // needs durable path protection when it arrives before remote preparation.
             // The live dirty ranges may still belong to an acknowledged write. NTFS can
@@ -1191,8 +1197,16 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         if (securityObservation is { } securityEvent)
         {
             SecurityFeedProjection? projection = uncertainDirectory is null
-                ? TryBindSecurityObservation(path, current, securityEvent.SecurityIdentity,
+                ? TryCaptureSecurityObservation(path, current, securityEvent.SecurityIdentity,
                     attributeObservation: securityEvent.Action == LocalChangeSourceAction.AttributesModified) : null;
+            if (projection is not null && current!.LocalFileId is null &&
+                !projection.NativeSnapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) &&
+                !await CloudFileProvenance.MatchesAsync(transaction, current, projection.NativeSnapshot.LocalBinding!,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                projection.Dispose();
+                projection = null;
+            }
             if (projection is not null)
             {
                 try

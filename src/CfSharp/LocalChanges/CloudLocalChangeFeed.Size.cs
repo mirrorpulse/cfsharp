@@ -49,13 +49,13 @@ public sealed partial class CloudLocalChangeFeed
                 throw new CloudNamespaceObservationUncertainException(identity.IsDirectory);
             }
             LocalCloudItemInspection item = CloudItemInspector.Inspect(reference, path.FullPath, kind, _syncRootPath);
-            // Match the notice to the current object. Reusing an ordinary item's
-            // existing row also requires its recorded FileId to identify that object.
+            // Match the notice to the current object. The caller also requires
+            // durable ownership for ordinary files that have lost their cloud tag.
             if (NtfsFileId(item.LocalBinding) is not long fileId || unchecked((ulong)fileId) != identity.FileId ||
                 item.LocalBinding?.VolumeSerialNumber != identity.VolumeSerialNumber ||
                 item.LocalBinding.SyncRootFileId != identity.RootFileId ||
                 owner.IsTombstone || owner.Kind != kind ||
-                (!capturedPlaceholder && owner.LocalFileId is null) ||
+                (!capturedPlaceholder && identity.IsDirectory && owner.LocalFileId is null) ||
                 (owner.LocalFileId is long recorded && recorded != fileId) ||
                 !MatchesAttributePath(reference, path))
             {

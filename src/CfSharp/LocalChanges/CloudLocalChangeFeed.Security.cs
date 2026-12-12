@@ -253,7 +253,7 @@ public sealed partial class CloudLocalChangeFeed
         }
     }
 
-    private SecurityFeedProjection? TryBindSecurityObservation(CloudItemPath path, CloudItemState? state,
+    private SecurityFeedProjection? TryCaptureSecurityObservation(CloudItemPath path, CloudItemState? state,
         LocalSecurityChangeIdentity? identity, bool attributeObservation = false)
     {
         // Official creation/conversion rows can omit LocalFileId. The kernel/native ID match
@@ -277,8 +277,11 @@ public sealed partial class CloudLocalChangeFeed
             long? fileId = observed.LocalFileId ?? NtfsFileId(observed.LocalBinding);
             bool placeholderMatches = CloudPlaceholderIdentity.TryDecode(observed.PlaceholderIdentity, out CloudPlaceholderIdentity? placeholder) &&
                 placeholder.ItemId == state.ItemId && string.Equals(placeholder.RemoteId, state.RemoteId, StringComparison.Ordinal);
+            // Ordinary files without a legacy ID still need proof from the original
+            // projection. The caller verifies that proof outside this native error filter.
             bool ordinaryMatches = attributeObservation && observed.PlaceholderIdentity.Length == 0 &&
-                !observed.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) && state.LocalFileId == fileId;
+                !observed.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) &&
+                (state.LocalFileId == fileId || state.Kind == CloudItemKind.File);
             if (fileId is not long nativeFileId || unchecked((ulong)nativeFileId) != identity.Value.FileId ||
                 observed.LocalBinding?.VolumeSerialNumber != identity.Value.VolumeSerialNumber ||
                 observed.LocalBinding?.SyncRootFileId != identity.Value.RootFileId ||

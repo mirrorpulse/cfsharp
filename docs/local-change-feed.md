@@ -83,8 +83,21 @@ separately.
 
 For newly discovered ordinary files and directories, the feed also retains the native NTFS file
 reference in the official item row. A later attribute record can bind to that exact object without
-requiring a placeholder identity. Older ordinary rows without that binding remain unbound until
-reconciliation; a path alone never establishes the association.
+requiring a placeholder identity.
+
+Truncating a resident placeholder can remove its cloud tag while preserving the NTFS file.
+When CfSharp can verify the file during placeholder creation, conversion or upload confirmation,
+it saves a fingerprint of the volume, sync root and file IDs together with the item ID and remote
+ID in the same transaction as the item. After restart, an ordinary Size or attribute notification
+can use that proof if the item row lacks a native file ID. The notification and the live object
+must agree, and the feed rechecks the native binding around publication. Multiple notifications
+from one write keep separate operation IDs and sequences.
+
+`CloudLocalChange.Association` reports `Bound` for a row with an item ID and `Unresolved`
+otherwise. Without durable evidence, including for older rows, a matching path cannot establish
+ownership. A full rescan leaves the original observations intact. Reconcile unresolved rows
+individually before acknowledging their operation IDs. A later write has its own operation ID.
+
 Attribute inspection uses zero-access metadata handles with delete sharing, retaining neither item
 nor ancestor handles across journal transactions. Facade operation ordering and store lifetime still apply.
 A user can rename the object or its parent while persistence waits. The feed reopens and compares

@@ -18,7 +18,8 @@ public sealed partial class CloudFileSystem
             cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        LocalCloudItemInspection before = CloudItemInspector.Inspect(item.FullPath, item.Kind);
+        LocalCloudItemInspection before = CloudItemInspector.Inspect(item.FullPath, item.Kind,
+            item.Kind == CloudItemKind.File ? item.SyncRootPath : null);
         if (!before.Exists)
         {
             throw new FileNotFoundException("The cloud item does not exist.", item.FullPath);
@@ -36,11 +37,17 @@ public sealed partial class CloudFileSystem
 
         try
         {
+            CloudLocalFileBinding? binding = item.Kind == CloudItemKind.File && operationUsn is long usn
+                ? CloudFileProvenance.TryCaptureMutation(item, identity, usn)
+                : before.LocalBinding;
             await PersistIdentityAsync(
                 operation.StateStore,
                 item,
                 identity,
-                CancellationToken.None).ConfigureAwait(false);
+                CancellationToken.None,
+                stageIdentityProjection: item.Kind == CloudItemKind.File
+                    ? (transaction, now, token) => CloudFileProvenance.RetainAsync(transaction, identity, binding, now, token)
+                    : null).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -262,6 +269,10 @@ public sealed partial class CloudFileSystem
         {
             await transaction.Items.RemoveAsync(existing.ItemId, cancellationToken)
                 .ConfigureAwait(false);
+            if (existing.Kind == CloudItemKind.File)
+            {
+                await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
+            }
         }
 
         DateTimeOffset projectedAt = DateTimeOffset.UtcNow;
@@ -343,6 +354,10 @@ public sealed partial class CloudFileSystem
         {
             await transaction.Checkpoints.RemoveAsync(CloudDirectoryProvenance.BindingName(existing.ItemId), cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.RemoveAsync(CloudDirectoryProvenance.MembersName(existing.ItemId), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);

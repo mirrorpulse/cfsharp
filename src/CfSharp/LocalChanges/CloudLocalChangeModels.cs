@@ -30,6 +30,18 @@ public enum CloudLocalChangeKind
     Delete = 4,
 }
 
+/// <summary>Describes the item association recorded for an individual journal observation.</summary>
+/// <remarks>This immutable classification describes the observation at publication time.
+/// It cannot establish who owns the path when the consumer reads it.</remarks>
+public enum CloudLocalChangeAssociation
+{
+    /// <summary>The observation has no proven owner. Retain it for individual reconciliation.</summary>
+    Unresolved = 0,
+
+    /// <summary>The journal records an item ID for this observation.</summary>
+    Bound = 1,
+}
+
 /// <summary>Configures one explicit local-change watcher and durable journal consumer.</summary>
 public sealed record CloudLocalChangeFeedOptions
 {
@@ -108,6 +120,14 @@ public sealed class CloudLocalChange
 
     /// <summary>Gets the stable item identity when one was already known.</summary>
     public Guid? ItemId { get; }
+
+    /// <summary>Gets the association of this original observation, including after a full rescan.</summary>
+    /// <remarks>Available on both legacy batches and paged reads, including existing journal rows.
+    /// A bound observation identifies the item, not a specific version of its bytes. An unresolved
+    /// observation cannot be attributed using the current path alone. Acknowledging a full rescan
+    /// neither assigns an item ID nor acknowledges this operation.</remarks>
+    public CloudLocalChangeAssociation Association => ItemId.HasValue
+        ? CloudLocalChangeAssociation.Bound : CloudLocalChangeAssociation.Unresolved;
 
     /// <summary>Gets the canonical path relative to the owning sync root.</summary>
     public string RelativePath { get; }
