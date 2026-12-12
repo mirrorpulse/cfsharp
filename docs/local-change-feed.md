@@ -112,6 +112,8 @@ Completed batches keep their original boundaries. This lets the first subsequent
 the new binding without waiting for an unrelated notification or restarting the feed.
 
 Refreshing both reads and draining queued observations share a single one-second wait budget.
+The feed waits for notifications accepted through the refresh point without taking any of the
+slots reserved by `BufferCapacity`. Later notifications can still use all available slots.
 Cancellation or the upload confirmation deadline can end the wait earlier. The caller keeps the
 committed result while the watcher completes outstanding work. If a write arrives before the
 read window advances, the same conservative ordering check still applies.

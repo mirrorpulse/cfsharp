@@ -36,6 +36,52 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
         Assert.Throws<InvalidOperationException>(() => LocalChangePayload.Decode(payload));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConversionRefreshDoesNotConsumeTheLastNotificationSlot(bool overflow)
+    {
+        await using ICloudStateStore store = await OpenStoreAsync();
+        RaceStore paused = new(store);
+        FakeSource source = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (CloudLocalChangeFeed feed = CloudLocalChangeFeed.CreateForTesting(
+            _syncRootPath, paused, new() { BufferCapacity = 1 }, source))
+        {
+            await feed.StartAsync(deadline.Token);
+            paused.BeforeCommit = () =>
+            {
+                entered.TrySetResult();
+                return new ValueTask(resume.Task);
+            };
+            try
+            {
+                await source.EmitAsync(new(LocalChangeSourceAction.Created, "first.txt"));
+                await entered.Task.WaitAsync(deadline.Token);
+                // Let the refresh exhaust its wait budget with the first event
+                // still in flight. The only buffer slot must remain available.
+                await feed.AdvanceReadWindowsAsync(deadline.Token).AsTask().WaitAsync(deadline.Token);
+                await source.EmitAsync(new(LocalChangeSourceAction.Created, "second.txt"));
+                if (overflow) { await source.EmitAsync(new(LocalChangeSourceAction.Created, "third.txt")); }
+            }
+            finally { resume.TrySetResult(); }
+        }
+
+        await using CloudLocalChangeFeed restarted = CreateFeed(store, new FakeSource());
+        await restarted.StartAsync(deadline.Token);
+        CloudLocalChangeBatch batch = await restarted.ReadBatchAsync(deadline.Token);
+        if (overflow)
+        {
+            Assert.True(batch.RequiresFullRescan);
+            await AcknowledgePersistedRescanAsync(restarted);
+            batch = await restarted.ReadBatchAsync(deadline.Token);
+        }
+        Assert.False(batch.RequiresFullRescan);
+        Assert.Equal(["first.txt", "second.txt"], batch.Changes.Select(change => change.RelativePath));
+    }
+
     [Fact]
     public async Task CreateMoveAndDeleteChangesAreDurableAndAcknowledged()
     {
@@ -378,6 +424,8 @@ public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
     private sealed class FakeSource : ILocalChangeSource
     {
         private Func<LocalChangeSourceEvent, ValueTask>? _handler;
+
+        public ValueTask<bool> AdvanceReadWindowsAsync() => ValueTask.FromResult(true);
 
         public Task StartAsync(
             Func<LocalChangeSourceEvent, ValueTask> eventHandler,

@@ -44,6 +44,11 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly CloudHydrationAttributeEvidence? _hydrationAttributes;
     private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
+    // Waiters share a completion for each outstanding position in the single
+    // reader's FIFO. They never compete with native notifications for capacity.
+    private readonly Dictionary<long, TaskCompletionSource> _sourceDrains = [];
+    private long _acceptedEvents;
+    private long _processedEvents;
     private readonly long _feedCreated = CloudFileProvenance.NextOrder();
     private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
@@ -116,10 +121,20 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
 
             // Let the worker publish the conversion's attribute observation before
             // the caller can truncate the file, using only the remaining budget.
-            TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_sourceEvents.Writer.TryWrite(new(LocalChangeSourceAction.ConversionBarrier, string.Empty, Barrier: drained)))
-            { return; }
-            await Task.WhenAny(drained.Task, processor).WaitAsync(budget.Token).ConfigureAwait(false);
+            Task drained;
+            lock (_sourceDrains)
+            {
+                if (_processedEvents == _acceptedEvents) { return; }
+                if (!_sourceDrains.TryGetValue(_acceptedEvents, out TaskCompletionSource? completion))
+                {
+                    completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _sourceDrains.Add(_acceptedEvents, completion);
+                }
+                drained = completion.Task;
+            }
+            // Detach this caller on timeout even if the shared position stays
+            // blocked. Other conversions can still wait for the same position.
+            await Task.WhenAny(drained.WaitAsync(budget.Token), processor).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (budget.IsCancellationRequested) { }
     }
@@ -743,11 +758,16 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             // caller's UI/test context remaining available to commit loss or finish draining.
             await foreach (LocalChangeSourceEvent change in _sourceEvents.Reader.ReadAllAsync(_shutdown.Token).ConfigureAwait(false))
             {
-                if (change.Barrier is { } barrier) { barrier.TrySetResult(); continue; }
                 await ProcessEventAsync(change, _shutdown.Token).ConfigureAwait(false);
                 if (Interlocked.Exchange(ref _overflowSignaled, 0) != 0)
                 {
                     await MarkRescanRequiredAsync(_shutdown.Token).ConfigureAwait(false);
+                }
+                lock (_sourceDrains)
+                {
+                    _processedEvents++;
+                    if (_sourceDrains.Remove(_processedEvents, out TaskCompletionSource? drained))
+                    { drained.TrySetResult(); }
                 }
             }
 
@@ -1560,9 +1580,15 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             SignalLoss();
         }
 
-        if (_sourceEvents.Writer.TryWrite(sourceEvent))
+        // Serialize successful admission with the count so a concurrent producer
+        // cannot make a refresh observe the wrong position in the channel.
+        lock (_sourceDrains)
         {
-            return;
+            if (_sourceEvents.Writer.TryWrite(sourceEvent))
+            {
+                _acceptedEvents++;
+                return;
+            }
         }
 
         Interlocked.Exchange(ref _overflowSignaled, 1);
