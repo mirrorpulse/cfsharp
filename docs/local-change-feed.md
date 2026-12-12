@@ -90,8 +90,10 @@ When CfSharp can verify the file during placeholder creation, conversion or uplo
 it saves a fingerprint of the volume, sync root and file IDs together with the item ID and remote
 ID in the same transaction as the item. After restart, an ordinary Size or attribute notification
 can use that proof if the item row lacks a native file ID. The notification and the live object
-must agree, and the feed rechecks the native binding around publication. Multiple notifications
-from one write keep separate operation IDs and sequences.
+must agree, and the feed rechecks the native binding around publication. The notification's native
+change time must be strictly later than the recorded binding time. This prevents an older queued
+notice from claiming a subsequent item on the same NTFS file. Missing or equal times leave the
+association unresolved. Multiple notifications from one write keep separate operation IDs and sequences.
 
 `CloudLocalChange.Association` reports `Bound` for a row with an item ID and `Unresolved`
 otherwise. Without durable evidence, including for older rows, a matching path cannot establish

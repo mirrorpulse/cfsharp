@@ -29,11 +29,15 @@ internal static class CloudFileProvenance
     }
 
     internal static async ValueTask<bool> MatchesAsync(ICloudStateTransaction transaction, CloudItemState owner,
-        CloudLocalFileBinding binding, CancellationToken cancellationToken)
+        CloudLocalFileBinding binding, long changeTime, CancellationToken cancellationToken)
     {
         CloudStateCheckpoint? proof = await transaction.Checkpoints.GetAsync(Name(owner.ItemId), cancellationToken)
             .ConfigureAwait(false);
-        return proof is not null && proof.Value.Span.SequenceEqual(Fingerprint(owner.ItemId, owner.RemoteId, binding));
+        // The same NTFS object can lose its tag and be confirmed as another item.
+        // Use the kernel observation time, never the arrival time of a queued notice.
+        // Equal timestamps cannot establish which side of the projection it belongs to.
+        return proof is not null && changeTime > proof.UpdatedAt.ToFileTime() &&
+            proof.Value.Span.SequenceEqual(Fingerprint(owner.ItemId, owner.RemoteId, binding));
     }
 
     private static byte[] Fingerprint(Guid itemId, string remoteId, CloudLocalFileBinding binding)

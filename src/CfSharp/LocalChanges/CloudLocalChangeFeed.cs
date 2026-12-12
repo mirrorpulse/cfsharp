@@ -1052,7 +1052,8 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
             if (sizeBinding is { Kind: CloudItemKind.File, Placeholder: null } &&
                 current!.LocalFileId is null &&
-                !await CloudFileProvenance.MatchesAsync(transaction, current, sizeBinding.Local, cancellationToken).ConfigureAwait(false))
+                !await CloudFileProvenance.MatchesAsync(transaction, current, sizeBinding.Local,
+                    size.ChangeTime, cancellationToken).ConfigureAwait(false))
             {
                 throw new CloudNamespaceObservationUncertainException(isDirectory: false);
             }
@@ -1202,7 +1203,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             if (projection is not null && current!.LocalFileId is null &&
                 !projection.NativeSnapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) &&
                 !await CloudFileProvenance.MatchesAsync(transaction, current, projection.NativeSnapshot.LocalBinding!,
-                    cancellationToken).ConfigureAwait(false))
+                    securityEvent.AttributeChange?.ChangeTime ?? 0, cancellationToken).ConfigureAwait(false))
             {
                 projection.Dispose();
                 projection = null;
