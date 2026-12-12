@@ -92,6 +92,51 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CommittedConfirmationReturnsBeforeDelayedWatcherRearm(bool cancel)
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        using CancellationTokenSource requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        CloudFile file = fixture.File;
+        byte[] bytes = "accepted"u8.ToArray();
+        await File.WriteAllBytesAsync(file.FullPath, bytes, deadline.Token);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(deadline.Token)).LocalBinding);
+        CloudContentConfirmationRequest request = Proof(binding, bytes, CloudContentPreparation.ConvertRegularFile);
+        TaskCompletionSource paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        SourceWriteWatcher watcher = new(fixture.Root, () =>
+        {
+            paused.TrySetResult();
+            return resume.Task;
+        });
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, watcher);
+        await feed.StartAsync(deadline.Token);
+        Task<CloudContentConfirmationResult> confirmation = file.ConfirmUploadedContentAsync(request, requestCancellation.Token).AsTask();
+        try
+        {
+            await paused.Task.WaitAsync(deadline.Token);
+            if (cancel) { requestCancellation.Cancel(); }
+            CloudContentConfirmationResult result = await confirmation.WaitAsync(TimeSpan.FromSeconds(4), deadline.Token);
+            Assert.Equal(CloudContentConfirmationOutcome.Confirmed, result.Outcome);
+            Assert.True(result.NativeConfirmationVerified);
+            Assert.True(result.DurableProjectionCommitted);
+            Assert.False(watcher.Rearmed.Task.IsCompleted);
+        }
+        finally { resume.TrySetResult(); }
+
+        await watcher.Rearmed.Task.WaitAsync(deadline.Token);
+        await File.WriteAllBytesAsync(file.FullPath, new byte[74_013], deadline.Token);
+        await watcher.SizeObserved.Task.WaitAsync(deadline.Token);
+        await feed.DisposeAsync();
+        Assert.Contains(await AccessRowsAsync(factory!), row =>
+            row.Kind == CloudStateOperationKind.ContentUpdate && row.ItemId == request.AcceptedIdentity.ItemId);
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Theory]
     [InlineData(true, null)]
     [InlineData(false, null)]
     [InlineData(true, "commit")]
@@ -409,13 +454,14 @@ public sealed partial class CloudContentConfirmationTests
         }
     }
 
-    private sealed class SourceWriteWatcher(string root) : ILocalChangeSource
+    private sealed class SourceWriteWatcher(string root, Func<Task>? beforeRearm = null) : ILocalChangeSource
     {
         private readonly WindowsLocalChangeSource _source = new(root, 4096);
         private int _contentCount;
         internal int ContentCount => Volatile.Read(ref _contentCount);
         internal TaskCompletionSource WriteObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource SizeObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Rearmed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task StartAsync(Func<LocalChangeSourceEvent, ValueTask> eventHandler, CancellationToken cancellationToken) =>
             _source.StartAsync(change =>
@@ -433,7 +479,14 @@ public sealed partial class CloudContentConfirmationTests
                 return delivery;
             }, cancellationToken);
 
-        public ValueTask<bool> AdvanceReadWindowsAsync() => _source.AdvanceReadWindowsAsync();
+        public async ValueTask<bool> AdvanceReadWindowsAsync()
+        {
+            if (beforeRearm is not null) { await beforeRearm(); }
+            bool advanced = await _source.AdvanceReadWindowsAsync();
+            Rearmed.TrySetResult();
+            return advanced;
+        }
+
         public ValueTask DisposeAsync() => _source.DisposeAsync();
     }
 }

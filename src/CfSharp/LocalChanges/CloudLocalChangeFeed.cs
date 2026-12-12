@@ -105,18 +105,37 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     internal async ValueTask AdvanceReadWindowsAsync(CancellationToken token)
     {
         if (_processorTask is not { IsCompleted: false } processor || !IsStarted) { return; }
-        if (!await _source.AdvanceReadWindowsAsync().ConfigureAwait(false)) { return; }
-        // Publish the conversion's own attribute observation before a caller can
-        // truncate the file and remove its placeholder tag. Never wait on a failed
-        // worker or turn cancellation after a committed conversion into failure.
-        TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_sourceEvents.Writer.TryWrite(new(LocalChangeSourceAction.ConversionBarrier, string.Empty, Barrier: drained)))
-        { return; }
-        // An unrelated event can be waiting on a lease held by the caller. If
-        // processing stalls, normal identity validation still applies to the queue.
-        try { await Task.WhenAny(drained.Task, processor).WaitAsync(TimeSpan.FromSeconds(1), token).ConfigureAwait(false); }
-        catch (TimeoutException) { }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        // Bound only the caller's wait. The watcher owns the native reads until
+        // cancellation completes, even if the projection's deadline has elapsed.
+        using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            // Entering the native pump lock to request cancellation can itself block.
+            if (!await Task.Run(RearmSourceAsync).WaitAsync(budget.Token).ConfigureAwait(false)) { return; }
+
+            // Let the worker publish the conversion's attribute observation before
+            // the caller can truncate the file, using only the remaining budget.
+            TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_sourceEvents.Writer.TryWrite(new(LocalChangeSourceAction.ConversionBarrier, string.Empty, Barrier: drained)))
+            { return; }
+            await Task.WhenAny(drained.Task, processor).WaitAsync(budget.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested) { }
+    }
+
+    private async Task<bool> RearmSourceAsync()
+    {
+        try { return await _source.AdvanceReadWindowsAsync().ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            // A late source failure belongs to the feed. The conversion is committed.
+            if (IsStarted)
+            {
+                await PublishAsync(new(LocalChangeSourceAction.Error, string.Empty, error.HResult)).ConfigureAwait(false);
+            }
+            return false;
+        }
     }
 
     /// <summary>Starts the native watcher and the durable normalization worker.</summary>

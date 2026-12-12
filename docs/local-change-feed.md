@@ -104,13 +104,17 @@ store owner. A missing or overlapping window leaves the observation unresolved e
 matches. Changing the system clock cannot reorder these boundaries.
 
 When a running feed observes a regular file being converted through `ConvertToPlaceholderAsync`
-or `ConfirmUploadedContentAsync`, CfSharp advances the Size and attribute reads after committing
-the binding, before returning to the caller. This also applies when retrying a failed projection
-with the same conversion request, even if the native identity already matches. Retrying preserves
+or `ConfirmUploadedContentAsync`, CfSharp requests fresh Size and attribute reads after committing
+the binding. This also applies when retrying a failed projection with the same conversion
+request, even if the native identity already matches. Retrying preserves
 the order of an existing binding. Both reads stay on their original directory handles.
 Completed batches keep their original boundaries. This lets the first subsequent truncation use
-the new binding without waiting for an unrelated notification or restarting the feed. If a read
-cannot be advanced, the same conservative ordering check still applies.
+the new binding without waiting for an unrelated notification or restarting the feed.
+
+Refreshing both reads and draining queued observations share a single one-second wait budget.
+Cancellation or the upload confirmation deadline can end the wait earlier. The caller keeps the
+committed result while the watcher completes outstanding work. If a write arrives before the
+read window advances, the same conservative ordering check still applies.
 
 `CloudLocalChange.Association` reports `Bound` for a row with an item ID and `Unresolved`
 otherwise. Without durable evidence, including for older rows, a matching path cannot establish
