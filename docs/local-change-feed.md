@@ -83,8 +83,46 @@ separately.
 
 For newly discovered ordinary files and directories, the feed also retains the native NTFS file
 reference in the official item row. A later attribute record can bind to that exact object without
-requiring a placeholder identity. Older ordinary rows without that binding remain unbound until
-reconciliation; a path alone never establishes the association.
+requiring a placeholder identity.
+
+Truncating a resident placeholder can remove its cloud tag while preserving the NTFS file.
+When CfSharp can verify the file during placeholder creation, conversion or upload confirmation,
+it saves a fingerprint of the volume, sync root and file IDs together with the item ID and remote
+ID in the same transaction as the item. After restart, an ordinary Size or attribute notification
+can use that proof if the item row lacks a native file ID. The notification and the live object
+must agree on file identity and placeholder state, and the feed rechecks the native binding
+around publication. Multiple notifications from one write keep separate operation IDs and sequences.
+
+The proof records the order of the binding within the runtime. A matching creation retry preserves
+that boundary. Changing the remote ID retires the previous proof in the same transaction as the
+item update, even if the item ID and NTFS file remain unchanged. Restoring an earlier remote ID
+starts a new binding. A revision-only update keeps the current binding.
+A notification can use the proof only when the earliest possible start of its native
+read window follows the binding. Windows can buffer changes between reads, so the window includes
+the preceding read. After a process restart the feed requires a fresh subscription under the new
+store owner. A missing or overlapping window leaves the observation unresolved even if the NTFS ID
+matches. Changing the system clock cannot reorder these boundaries.
+
+When a running feed observes a regular file being converted through `ConvertToPlaceholderAsync`
+or `ConfirmUploadedContentAsync`, CfSharp requests fresh Size and attribute reads after committing
+the binding. This also applies when retrying a failed projection with the same conversion
+request, even if the native identity already matches. Retrying preserves
+the order of an existing binding. Both reads stay on their original directory handles.
+Completed batches keep their original boundaries. This lets the first subsequent truncation use
+the new binding without waiting for an unrelated notification or restarting the feed.
+
+Refreshing both reads and draining queued observations share a single one-second wait budget.
+The feed waits for notifications accepted through the refresh point without taking any of the
+slots reserved by `BufferCapacity`. Later notifications can still use all available slots.
+Cancellation or the upload confirmation deadline can end the wait earlier. The caller keeps the
+committed result while the watcher completes outstanding work. If a write arrives before the
+read window advances, the same conservative ordering check still applies.
+
+`CloudLocalChange.Association` reports `Bound` for a row with an item ID and `Unresolved`
+otherwise. Without durable evidence, including for older rows, a matching path cannot establish
+ownership. A full rescan leaves the original observations intact. Reconcile unresolved rows
+individually before acknowledging their operation IDs. A later write has its own operation ID.
+
 Attribute inspection uses zero-access metadata handles with delete sharing, retaining neither item
 nor ancestor handles across journal transactions. Facade operation ordering and store lifetime still apply.
 A user can rename the object or its parent while persistence waits. The feed reopens and compares

@@ -88,11 +88,12 @@ public sealed partial class CloudFileSystem
             CheckProjectionIdentity();
             await PersistIdentityAsync(operation.StateStore, file, request.AcceptedIdentity,
                 CancellationToken.None, validateBeforeCommit: CheckProjectionIdentity,
-                onCommitted: () => committed = true).ConfigureAwait(false);
+                onCommitted: () => committed = true,
+                stageIdentityProjection: (transaction, now, token) => CloudFileProvenance.RetainAsync(
+                    transaction, request.AcceptedIdentity, request.ExpectedBinding, now, token)).ConfigureAwait(false);
             // Detect identity changes across the commit as well as later content writes.
             // Never force either the old identity or its in-sync bit back onto the file.
             CheckProjectionIdentity();
-            return Projected(native.Outcome);
         }
         catch (Exception exception)
         {
@@ -102,6 +103,12 @@ public sealed partial class CloudFileSystem
                 native.NativeConfirmationVerified
                     ? CloudContentConfirmationOutcome.NativeAppliedProjectionPending : native.Outcome, error);
         }
+
+        if (request.Preparation == CloudContentPreparation.ConvertRegularFile)
+        {
+            await CompleteFileConversionAsync(operation, stop.Token).ConfigureAwait(false);
+        }
+        return Projected(native.Outcome);
 
         CloudContentConfirmationResult Projected(CloudContentConfirmationOutcome outcome, Exception? error = null) =>
             native.WithProjection(outcome, committed, Stopwatch.GetElapsedTime(projectionStarted),

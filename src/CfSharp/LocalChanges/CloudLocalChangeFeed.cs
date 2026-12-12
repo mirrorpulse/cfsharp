@@ -44,6 +44,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly CloudHydrationAttributeEvidence? _hydrationAttributes;
     private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
+    // Waiters share a completion for each outstanding position in the single
+    // reader's FIFO. They never compete with native notifications for capacity.
+    private readonly Dictionary<long, TaskCompletionSource> _sourceDrains = [];
+    private long _acceptedEvents;
+    private long _processedEvents;
+    private readonly long _feedCreated = CloudFileProvenance.NextOrder();
     private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource<object?> _disposeCompletion =
@@ -100,6 +106,52 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     public bool IsStarted => Volatile.Read(ref _started) != 0 && Volatile.Read(ref _disposed) == 0;
 
     internal Task DisposeCompletion => _disposeCompletion.Task;
+
+    internal async ValueTask AdvanceReadWindowsAsync(CancellationToken token)
+    {
+        if (_processorTask is not { IsCompleted: false } processor || !IsStarted) { return; }
+        // Bound only the caller's wait. The watcher owns the native reads until
+        // cancellation completes, even if the projection's deadline has elapsed.
+        using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(1));
+        try
+        {
+            // Entering the native pump lock to request cancellation can itself block.
+            if (!await Task.Run(RearmSourceAsync).WaitAsync(budget.Token).ConfigureAwait(false)) { return; }
+
+            // Let the worker publish the conversion's attribute observation before
+            // the caller can truncate the file, using only the remaining budget.
+            Task drained;
+            lock (_sourceDrains)
+            {
+                if (_processedEvents == _acceptedEvents) { return; }
+                if (!_sourceDrains.TryGetValue(_acceptedEvents, out TaskCompletionSource? completion))
+                {
+                    completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _sourceDrains.Add(_acceptedEvents, completion);
+                }
+                drained = completion.Task;
+            }
+            // Detach this caller on timeout even if the shared position stays
+            // blocked. Other conversions can still wait for the same position.
+            await Task.WhenAny(drained.WaitAsync(budget.Token), processor).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (budget.IsCancellationRequested) { }
+    }
+
+    private async Task<bool> RearmSourceAsync()
+    {
+        try { return await _source.AdvanceReadWindowsAsync().ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            // A late source failure belongs to the feed. The conversion is committed.
+            if (IsStarted)
+            {
+                await PublishAsync(new(LocalChangeSourceAction.Error, string.Empty, error.HResult)).ConfigureAwait(false);
+            }
+            return false;
+        }
+    }
 
     /// <summary>Starts the native watcher and the durable normalization worker.</summary>
     /// <param name="cancellationToken">Token that cancels startup before the watcher is opened.</param>
@@ -711,6 +763,12 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 {
                     await MarkRescanRequiredAsync(_shutdown.Token).ConfigureAwait(false);
                 }
+                lock (_sourceDrains)
+                {
+                    _processedEvents++;
+                    if (_sourceDrains.Remove(_processedEvents, out TaskCompletionSource? drained))
+                    { drained.TrySetResult(); }
+                }
             }
 
             // A producer can lose the race with channel completion after the last queued event
@@ -1050,6 +1108,13 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
                 ? SizeObservationDisposition.Unbound
                 : InspectSizeObservation(path, current, size, out sizeBinding);
             if (disposition == SizeObservationDisposition.CleanPlaceholder) { return null; }
+            if (sizeBinding is { Kind: CloudItemKind.File, Placeholder: null } &&
+                current!.LocalFileId is null &&
+                !await CloudFileProvenance.MatchesAsync(transaction, current, sizeBinding.Local,
+                    size.ReadBoundary, _feedCreated, cancellationToken).ConfigureAwait(false))
+            {
+                throw new CloudNamespaceObservationUncertainException(isDirectory: false);
+            }
             // The ordered name source establishes ownership. An unbound Size notice also
             // needs durable path protection when it arrives before remote preparation.
             // The live dirty ranges may still belong to an acknowledged write. NTFS can
@@ -1191,8 +1256,22 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
         if (securityObservation is { } securityEvent)
         {
             SecurityFeedProjection? projection = uncertainDirectory is null
-                ? TryBindSecurityObservation(path, current, securityEvent.SecurityIdentity,
+                ? TryCaptureSecurityObservation(path, current, securityEvent.SecurityIdentity,
                     attributeObservation: securityEvent.Action == LocalChangeSourceAction.AttributesModified) : null;
+            if (projection is not null && securityEvent.Action == LocalChangeSourceAction.AttributesModified &&
+                current!.Kind == CloudItemKind.File)
+            {
+                bool placeholder = projection.NativeSnapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder);
+                if (securityEvent.AttributeChange is not { } captured ||
+                    captured.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) != placeholder ||
+                    (!placeholder && current.LocalFileId is null &&
+                        !await CloudFileProvenance.MatchesAsync(transaction, current, projection.NativeSnapshot.LocalBinding!,
+                            captured.ReadBoundary, _feedCreated, cancellationToken).ConfigureAwait(false)))
+                {
+                    projection.Dispose();
+                    projection = null;
+                }
+            }
             if (projection is not null)
             {
                 try
@@ -1501,9 +1580,15 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             SignalLoss();
         }
 
-        if (_sourceEvents.Writer.TryWrite(sourceEvent))
+        // Serialize successful admission with the count so a concurrent producer
+        // cannot make a refresh observe the wrong position in the channel.
+        lock (_sourceDrains)
         {
-            return;
+            if (_sourceEvents.Writer.TryWrite(sourceEvent))
+            {
+                _acceptedEvents++;
+                return;
+            }
         }
 
         Interlocked.Exchange(ref _overflowSignaled, 1);

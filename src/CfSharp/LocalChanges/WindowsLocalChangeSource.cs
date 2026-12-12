@@ -8,6 +8,8 @@ internal interface ILocalChangeSource : IAsyncDisposable
     Task StartAsync(
         Func<LocalChangeSourceEvent, ValueTask> eventHandler,
         CancellationToken cancellationToken);
+
+    ValueTask<bool> AdvanceReadWindowsAsync() => ValueTask.FromResult(false);
 }
 
 /// <summary>
@@ -30,6 +32,8 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
     private readonly object _gate = new();
     private readonly Dictionary<string, (ulong FileId, ulong ParentId)> _recentFileCreations = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<LocalChangeSourceEvent> _initialSizes = [];
+    private readonly ReadWindow _sizes = new();
+    private readonly ReadWindow _attributes = new();
     private Timer? _initialSizeTimer;
     private long _initialSizeDeadline;
     private FileSystemWatcher? _watcher;
@@ -97,14 +101,17 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
                 // Hydration can raise Size without changing logical length. Keep it separate
                 // from LastWrite, and include names as evidence for the first sizes before
                 // the ordered name watcher delivers Created. Only that watcher publishes names.
-                _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError,
+                _sizes.Start();
+                _sizeWatcher = new(_rootPath, _bufferCapacity, OnSizeChanged, OnSizeError, _sizes.BeforeRearm,
                     notifyFilter: WindowsSecurityChangeSource.SizeAndFileNameFilter);
                 // Arm Size before enabling the name and time watcher. A size-only edit can
                 // occur while the remaining subscriptions are opening.
                 watcher.EnableRaisingEvents = true;
                 _securityWatcher = new(_rootPath, _bufferCapacity, OnSecurityChanged, OnSecurityError, _beforeSecurityRearm);
                 _beforeAttributeStart?.Invoke();
-                _attributeWatcher = new(_rootPath, _bufferCapacity, OnAttributesChanged, OnAttributeError, notifyFilter: 0x4);
+                _attributes.Start();
+                _attributeWatcher = new(_rootPath, _bufferCapacity, OnAttributesChanged, OnAttributeError,
+                    _attributes.BeforeRearm, notifyFilter: 0x4);
             }
         }
         catch (Exception startupFailure)
@@ -119,6 +126,20 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             }
             throw;
         }
+    }
+
+    public async ValueTask<bool> AdvanceReadWindowsAsync()
+    {
+        WindowsSecurityChangeSource? size;
+        WindowsSecurityChangeSource? attributes;
+        lock (_gate)
+        {
+            size = _sizeWatcher;
+            attributes = _attributeWatcher;
+        }
+        if (size is not null) { await size.AdvanceReadWindowAsync().ConfigureAwait(false); }
+        if (attributes is not null) { await attributes.AdvanceReadWindowAsync().ConfigureAwait(false); }
+        return size is not null || attributes is not null;
     }
 
     public ValueTask DisposeAsync()
@@ -218,7 +239,7 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             PublishCore(new(LocalChangeSourceAction.AttributesModified, change.RelativePath, SecurityIdentity:
                 new(_attributeWatcher.VolumeSerialNumber, _attributeWatcher.RootFileId, change.FileId, change.ParentFileId, change.IsDirectory),
                 AttributeChange: change.IsDirectory ? null : new((FileAttributes)change.FileAttributes, (CloudPlaceholderState)GetPlaceholderState(change),
-                    change.FileSize, change.CreationTime, change.LastWriteTime, change.ChangeTime)),
+                    change.FileSize, change.CreationTime, change.LastWriteTime, change.ChangeTime, _attributes.CompletedBoundary)),
                 fromSecurityPump: true);
         }
     }
@@ -259,7 +280,8 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
             CfPlaceholderState state = GetPlaceholderState(change);
             LocalChangeSourceEvent observed = new(LocalChangeSourceAction.SizeModified, change.RelativePath,
                 SizeChange: new(identity, change.FileSize, state == CfPlaceholderState.Invalid
-                    ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime));
+                    ? CloudPlaceholderState.None : (CloudPlaceholderState)state, change.LastWriteTime, change.ChangeTime,
+                    _sizes.CompletedBoundary));
             if (!change.IsDirectory && (state & CfPlaceholderState.Placeholder) == 0 &&
                 Volatile.Read(ref _disposed) == 0 && _recentFileCreations.TryGetValue(change.RelativePath, out var created) &&
                 created == (change.FileId, change.ParentFileId))
@@ -283,6 +305,25 @@ internal sealed class WindowsLocalChangeSource : ILocalChangeSource
         OperatingSystem.IsWindowsVersionAtLeast(10, 0, 16299)
             ? CfApi.CfGetPlaceholderStateFromAttributeTag(change.FileAttributes, change.ReparsePointTag)
             : CfPlaceholderState.Invalid;
+
+    // Each pump rearms before delivering its completed batch on the same thread.
+    // Windows also buffers changes between reads. The previous read's issue is
+    // a conservative lower bound for the next batch, even if delivery is delayed.
+    private sealed class ReadWindow
+    {
+        private long _issued;
+        private long _pendingBoundary;
+        internal long CompletedBoundary { get; private set; }
+
+        internal void Start() => _pendingBoundary = _issued = CloudFileProvenance.NextOrder();
+
+        internal void BeforeRearm()
+        {
+            CompletedBoundary = _pendingBoundary;
+            _pendingBoundary = _issued;
+            _issued = CloudFileProvenance.NextOrder();
+        }
+    }
 
     private void OnInitialSizeTimeout(object? _)
     {

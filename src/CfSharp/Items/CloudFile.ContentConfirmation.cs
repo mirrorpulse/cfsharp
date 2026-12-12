@@ -48,7 +48,10 @@ public sealed partial class CloudFile
     /// After a successful native mark, cancellation cannot report that nothing happened. Projection
     /// completes without caller cancellation or returns a recoverable receipt. Replay the same proof
     /// to repair a pending projection; each replay verifies the entire content, including already
-    /// in-sync objects. This operation does not acknowledge change-feed or journal entries. A later
+    /// in-sync objects. After a conversion projection commits, the caller waits up to one second
+    /// in total for the feed to refresh its reads and process queued notifications. Cancellation
+    /// or the request deadline ends this wait early and preserves the committed receipt.
+    /// This operation does not acknowledge change-feed or journal entries. A later
     /// write remains a new local change. Retain the request durably in the caller before invoking.
     /// </para>
     /// </remarks>

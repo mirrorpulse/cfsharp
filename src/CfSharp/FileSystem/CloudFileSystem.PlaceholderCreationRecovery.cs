@@ -187,6 +187,12 @@ public sealed partial class CloudFileSystem
         await projection.Items.UpsertAsync(new(specification.Identity.ItemId, specification.Identity.RemoteId,
             relativePath, specification.Kind, specification.Identity.RemoteRevision, localFileId: null, isTombstone: false, now),
             CancellationToken.None).ConfigureAwait(false);
+        if (specification.Kind == CloudItemKind.File)
+        {
+            CloudLocalFileBinding binding = new(parentBinding.VolumeSerialNumber, parentBinding.SyncRootFileId, objectId);
+            await CloudFileProvenance.RetainAsync(projection, specification.Identity, binding, now, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
         await CloudDirectoryProvenance.RetainProjectionAsync(projection, SyncRootPath, relativePath, specification.Kind,
             CancellationToken.None).ConfigureAwait(false);
         await projection.Checkpoints.UpsertAsync(new(checkpointName, evidence.Encode(), now), CancellationToken.None).ConfigureAwait(false);

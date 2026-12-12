@@ -204,9 +204,11 @@ public sealed partial class CloudFileSystem
             {
                 LocalCloudItemInspection local = CloudItemInspector.Inspect(
                     entry.Path,
-                    existingKind);
+                    existingKind,
+                    existingKind == CloudItemKind.File ? entry.Item.SyncRootPath : null);
                 identityMatches = local.PlaceholderIdentity.AsSpan().SequenceEqual(
                     entry.Specification.Identity.Encode());
+                if (identityMatches) { entry.MatchedBinding = local.LocalBinding; }
             }
 
             if (identityMatches)
@@ -306,6 +308,14 @@ public sealed partial class CloudFileSystem
                     isTombstone: false,
                     updatedAt),
                 CancellationToken.None).ConfigureAwait(false);
+            if (entry.Specification.Kind == CloudItemKind.File)
+            {
+                CloudLocalFileBinding? binding = entry.CreateUsn is long usn
+                    ? CloudFileProvenance.TryCaptureMutation(entry.Item, identity, usn)
+                    : entry.MatchedBinding;
+                await CloudFileProvenance.RetainAsync(transaction, identity, binding, updatedAt, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
         }
 
         await CloudDirectoryProvenance.RetainProjectionsAsync(transaction, entries[0].Item.SyncRootPath,
@@ -350,6 +360,8 @@ public sealed partial class CloudFileSystem
         internal CloudPlaceholderCreationProgress Progress { get; set; }
 
         internal long? CreateUsn { get; set; }
+
+        internal CloudLocalFileBinding? MatchedBinding { get; set; }
 
         internal CloudFilesException? Error { get; set; }
 

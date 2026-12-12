@@ -2,6 +2,17 @@ namespace CfSharp;
 
 public sealed partial class CloudFileSystem
 {
+    private async ValueTask CompleteFileConversionAsync(CloudFileSystemOperationLease operation, CancellationToken token)
+    {
+        if (Volatile.Read(ref _localChangeFeed) is not { } feed) { return; }
+        // A successful projection retry may be the first chance to advance the
+        // reads, even if both the native conversion and SQLite commit survived
+        // the original failure. Keep the persisted binding order unchanged.
+        // The attribute worker needs the same path lease to inspect the conversion.
+        operation.Dispose();
+        await feed.AdvanceReadWindowsAsync(token).ConfigureAwait(false);
+    }
+
     internal async ValueTask<CloudPlaceholderMutationResult> ConvertToPlaceholderAsync(
         CloudItem item,
         CloudPlaceholderIdentity identity,
@@ -18,20 +29,23 @@ public sealed partial class CloudFileSystem
             cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
 
-        LocalCloudItemInspection before = CloudItemInspector.Inspect(item.FullPath, item.Kind);
+        LocalCloudItemInspection before = CloudItemInspector.Inspect(item.FullPath, item.Kind,
+            item.Kind == CloudItemKind.File ? item.SyncRootPath : null);
         if (!before.Exists)
         {
             throw new FileNotFoundException("The cloud item does not exist.", item.FullPath);
         }
 
         long? operationUsn = null;
+        CloudLocalFileBinding? binding = before.LocalBinding;
         bool identityMatches = before.PlaceholderIdentity.AsSpan().SequenceEqual(identity.Encode());
         if (!identityMatches)
         {
             operationUsn = CloudPlaceholderMutationPlatform.Convert(
-                item.FullPath,
+                item,
                 identity,
-                options);
+                options,
+                out binding);
         }
 
         try
@@ -40,7 +54,10 @@ public sealed partial class CloudFileSystem
                 operation.StateStore,
                 item,
                 identity,
-                CancellationToken.None).ConfigureAwait(false);
+                CancellationToken.None,
+                stageIdentityProjection: item.Kind == CloudItemKind.File
+                    ? (transaction, now, token) => CloudFileProvenance.RetainAsync(transaction, identity, binding, now, token)
+                    : null).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -55,6 +72,8 @@ public sealed partial class CloudFileSystem
             item,
             operation.StateStore,
             CancellationToken.None).ConfigureAwait(false);
+        if (item.Kind == CloudItemKind.File)
+        { await CompleteFileConversionAsync(operation, cancellationToken).ConfigureAwait(false); }
         return new CloudPlaceholderMutationResult(
             item.FullPath,
             operationUsn,
@@ -102,6 +121,7 @@ public sealed partial class CloudFileSystem
                     operation.StateStore,
                     item,
                     patch,
+                    operationUsn,
                     requireCurrentOwner: verifyRemoteTarget is not null,
                     stageIdentityProjection,
                     CancellationToken.None).ConfigureAwait(false);
@@ -242,6 +262,7 @@ public sealed partial class CloudFileSystem
         bool preserveExistingState = false,
         long? observedLocalFileId = null,
         bool requireCurrentOwner = false,
+        long? identityUpdateUsn = null,
         Func<ICloudStateTransaction, DateTimeOffset, CancellationToken, ValueTask>? stageIdentityProjection = null)
     {
         await using ICloudStateTransaction transaction = await stateStore
@@ -263,12 +284,25 @@ public sealed partial class CloudFileSystem
             await transaction.Items.RemoveAsync(existing.ItemId, cancellationToken)
                 .ConfigureAwait(false);
         }
+        // A remote owner can change and later return on the same NTFS file and
+        // item ID. Retire the old read boundary even when the item row survives.
+        bool sameOwner = existing is { IsTombstone: false } && existing.Kind == item.Kind &&
+            existing.ItemId == identity.ItemId && existing.RemoteId == identity.RemoteId;
+        if (!sameOwner && existing is { Kind: CloudItemKind.File })
+        {
+            await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
+        }
 
         DateTimeOffset projectedAt = DateTimeOffset.UtcNow;
         await WriteIdentityProjectionAsync(transaction, item, identity,
             preserveExistingState ? existing?.RemoteRevision : identity.RemoteRevision,
             preserveExistingState ? existing?.LocalFileId ?? observedLocalFileId : null,
             projectedAt, cancellationToken).ConfigureAwait(false);
+        if (!sameOwner && item.Kind == CloudItemKind.File && identityUpdateUsn is long usn)
+        {
+            CloudLocalFileBinding? binding = CloudFileProvenance.TryCaptureMutation(item, identity, usn);
+            await CloudFileProvenance.RetainAsync(transaction, identity, binding, projectedAt, cancellationToken).ConfigureAwait(false);
+        }
         if (stageIdentityProjection is not null)
         { await stageIdentityProjection(transaction, projectedAt, cancellationToken).ConfigureAwait(false); }
         validateBeforeCommit?.Invoke();
@@ -299,6 +333,7 @@ public sealed partial class CloudFileSystem
         ICloudStateStore stateStore,
         CloudItem item,
         CloudPlaceholderPatch patch,
+        long operationUsn,
         bool requireCurrentOwner,
         Func<ICloudStateTransaction, DateTimeOffset, CancellationToken, ValueTask>? stageIdentityProjection,
         CancellationToken cancellationToken)
@@ -311,6 +346,7 @@ public sealed partial class CloudFileSystem
                 patch.ReplacementIdentity!,
                 cancellationToken,
                 requireCurrentOwner: requireCurrentOwner,
+                identityUpdateUsn: operationUsn,
                 stageIdentityProjection: stageIdentityProjection).ConfigureAwait(false);
             return;
         }
@@ -343,6 +379,10 @@ public sealed partial class CloudFileSystem
         {
             await transaction.Checkpoints.RemoveAsync(CloudDirectoryProvenance.BindingName(existing.ItemId), cancellationToken).ConfigureAwait(false);
             await transaction.Checkpoints.RemoveAsync(CloudDirectoryProvenance.MembersName(existing.ItemId), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
         }
 
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
