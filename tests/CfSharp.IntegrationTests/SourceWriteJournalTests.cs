@@ -167,8 +167,10 @@ public sealed partial class CloudContentConfirmationTests
     }
 
     [Trait("Category", "AccessJournal")]
-    [Fact]
-    public async Task DelayedSizeCannotCrossARebindingOfTheSameNativeFile()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DelayedSizeCannotCrossARebindingOfTheSameNativeFile(bool restoreOriginalRemoteId)
     {
         AccessJournalFactory? factory = null;
         await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
@@ -180,6 +182,17 @@ public sealed partial class CloudContentConfirmationTests
         CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(token)).LocalBinding);
         CloudContentConfirmationRequest first = Proof(binding, original, CloudContentPreparation.ConvertRegularFile);
         Assert.Equal(CloudContentConfirmationOutcome.Confirmed, (await file.ConfirmUploadedContentAsync(first, token)).Outcome);
+        if (restoreOriginalRemoteId)
+        {
+            // Keep the item, revision and file ID fixed. Only the remote owner changes
+            // while Windows produces the observations that will be delivered later.
+            CloudPlaceholderIdentity interim = new(first.AcceptedIdentity.ItemId, "interim-owner", first.AcceptedIdentity.RemoteRevision);
+            CloudPlaceholderMutationResult updated = await file.UpdatePlaceholderAsync(
+                CloudPlaceholderPatch.CreateBuilder().WithIdentity(interim).Build(), token);
+            Assert.True(updated.DurableStateUpdated);
+            Assert.Equal(binding, updated.Snapshot.LocalBinding);
+            Assert.Equal(interim.RemoteId, updated.Snapshot.RemoteId);
+        }
         await File.WriteAllBytesAsync(file.FullPath, [31], token);
         LocalChangeSourceEvent delayed = await CaptureContentGrowthAsync(fixture.Root, file.RelativePath, file.FullPath, 32, token);
         Assert.False(delayed.SizeChange!.Value.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder));
@@ -187,7 +200,8 @@ public sealed partial class CloudContentConfirmationTests
         File.SetAttributes(file.FullPath, File.GetAttributes(file.FullPath) & ~FileAttributes.Hidden);
 
         byte[] accepted = [31, 32];
-        CloudPlaceholderIdentity second = new(Guid.NewGuid(), "second-source", "r1");
+        CloudPlaceholderIdentity second = restoreOriginalRemoteId
+            ? first.AcceptedIdentity : new(Guid.NewGuid(), "second-source", "r1");
         CloudContentConfirmationResult result = await file.ConfirmUploadedContentAsync(new(binding, second, accepted.Length,
             SHA256.HashData(accepted), CloudContentPreparation.ConvertRegularFile), token);
         Assert.Equal(CloudContentConfirmationOutcome.Confirmed, result.Outcome);

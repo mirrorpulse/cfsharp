@@ -85,8 +85,8 @@ internal static class CloudFileProvenance
         {
             using SafeFileHandle handle = WindowsFileMetadata.Open(file.FullPath);
             LocalCloudItemInspection native = CloudItemInspector.Inspect(handle, file.FullPath, CloudItemKind.File, file.SyncRootPath);
-            // A path can already hold another placeholder with the same identity. For
-            // creation or conversion, verify the returned USN on the inspected handle.
+            // A path can already hold another placeholder with the same identity.
+            // Verify the mutation's returned USN on the inspected handle.
             if (native.LocalBinding is null || !native.PlaceholderIdentity.AsSpan().SequenceEqual(identity.Encode()) ||
                 !CloudDirectoryStateProjection.SamePath(WindowsFileMetadata.ReadFinalPath(handle.DangerousGetHandle()), file.FullPath) ||
                 WindowsFileUsn.Read(handle, expectedDirectory: false) != expectedUsn)

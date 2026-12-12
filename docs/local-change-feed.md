@@ -94,7 +94,10 @@ must agree on file identity and placeholder state, and the feed rechecks the nat
 around publication. Multiple notifications from one write keep separate operation IDs and sequences.
 
 The proof records the order of the binding within the runtime. A matching creation retry preserves
-that boundary. A notification can use the proof only when the earliest possible start of its native
+that boundary. Changing the remote ID retires the previous proof in the same transaction as the
+item update, even if the item ID and NTFS file remain unchanged. Restoring an earlier remote ID
+starts a new binding. A revision-only update keeps the current binding.
+A notification can use the proof only when the earliest possible start of its native
 read window follows the binding. Windows can buffer changes between reads, so the window includes
 the preceding read. After a process restart the feed requires a fresh subscription under the new
 store owner. A missing or overlapping window leaves the observation unresolved even if the NTFS ID

@@ -109,6 +109,7 @@ public sealed partial class CloudFileSystem
                     operation.StateStore,
                     item,
                     patch,
+                    operationUsn,
                     requireCurrentOwner: verifyRemoteTarget is not null,
                     stageIdentityProjection,
                     CancellationToken.None).ConfigureAwait(false);
@@ -249,6 +250,7 @@ public sealed partial class CloudFileSystem
         bool preserveExistingState = false,
         long? observedLocalFileId = null,
         bool requireCurrentOwner = false,
+        long? identityUpdateUsn = null,
         Func<ICloudStateTransaction, DateTimeOffset, CancellationToken, ValueTask>? stageIdentityProjection = null)
     {
         await using ICloudStateTransaction transaction = await stateStore
@@ -269,10 +271,14 @@ public sealed partial class CloudFileSystem
         {
             await transaction.Items.RemoveAsync(existing.ItemId, cancellationToken)
                 .ConfigureAwait(false);
-            if (existing.Kind == CloudItemKind.File)
-            {
-                await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
-            }
+        }
+        // A remote owner can change and later return on the same NTFS file and
+        // item ID. Retire the old read boundary even when the item row survives.
+        bool sameOwner = existing is { IsTombstone: false } && existing.Kind == item.Kind &&
+            existing.ItemId == identity.ItemId && existing.RemoteId == identity.RemoteId;
+        if (!sameOwner && existing is { Kind: CloudItemKind.File })
+        {
+            await transaction.Checkpoints.RemoveAsync(CloudFileProvenance.Name(existing.ItemId), cancellationToken).ConfigureAwait(false);
         }
 
         DateTimeOffset projectedAt = DateTimeOffset.UtcNow;
@@ -280,6 +286,11 @@ public sealed partial class CloudFileSystem
             preserveExistingState ? existing?.RemoteRevision : identity.RemoteRevision,
             preserveExistingState ? existing?.LocalFileId ?? observedLocalFileId : null,
             projectedAt, cancellationToken).ConfigureAwait(false);
+        if (!sameOwner && item.Kind == CloudItemKind.File && identityUpdateUsn is long usn)
+        {
+            CloudLocalFileBinding? binding = CloudFileProvenance.TryCaptureMutation(item, identity, usn);
+            await CloudFileProvenance.RetainAsync(transaction, identity, binding, projectedAt, cancellationToken).ConfigureAwait(false);
+        }
         if (stageIdentityProjection is not null)
         { await stageIdentityProjection(transaction, projectedAt, cancellationToken).ConfigureAwait(false); }
         validateBeforeCommit?.Invoke();
@@ -310,6 +321,7 @@ public sealed partial class CloudFileSystem
         ICloudStateStore stateStore,
         CloudItem item,
         CloudPlaceholderPatch patch,
+        long operationUsn,
         bool requireCurrentOwner,
         Func<ICloudStateTransaction, DateTimeOffset, CancellationToken, ValueTask>? stageIdentityProjection,
         CancellationToken cancellationToken)
@@ -322,6 +334,7 @@ public sealed partial class CloudFileSystem
                 patch.ReplacementIdentity!,
                 cancellationToken,
                 requireCurrentOwner: requireCurrentOwner,
+                identityUpdateUsn: operationUsn,
                 stageIdentityProjection: stageIdentityProjection).ConfigureAwait(false);
             return;
         }
