@@ -44,6 +44,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
     private readonly CloudHydrationAttributeEvidence? _hydrationAttributes;
     private readonly SemaphoreSlim _acknowledgementGate = new(1);
     private readonly Channel<LocalChangeSourceEvent> _sourceEvents;
+    private readonly long _feedCreated = CloudFileProvenance.NextOrder();
     private TaskCompletionSource<bool>? _availability = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _shutdown = new();
     private readonly TaskCompletionSource<object?> _disposeCompletion =
@@ -1053,7 +1054,7 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             if (sizeBinding is { Kind: CloudItemKind.File, Placeholder: null } &&
                 current!.LocalFileId is null &&
                 !await CloudFileProvenance.MatchesAsync(transaction, current, sizeBinding.Local,
-                    size.ChangeTime, cancellationToken).ConfigureAwait(false))
+                    size.ReadBoundary, _feedCreated, cancellationToken).ConfigureAwait(false))
             {
                 throw new CloudNamespaceObservationUncertainException(isDirectory: false);
             }
@@ -1200,13 +1201,19 @@ public sealed partial class CloudLocalChangeFeed : IDisposable, IAsyncDisposable
             SecurityFeedProjection? projection = uncertainDirectory is null
                 ? TryCaptureSecurityObservation(path, current, securityEvent.SecurityIdentity,
                     attributeObservation: securityEvent.Action == LocalChangeSourceAction.AttributesModified) : null;
-            if (projection is not null && current!.LocalFileId is null &&
-                !projection.NativeSnapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) &&
-                !await CloudFileProvenance.MatchesAsync(transaction, current, projection.NativeSnapshot.LocalBinding!,
-                    securityEvent.AttributeChange?.ChangeTime ?? 0, cancellationToken).ConfigureAwait(false))
+            if (projection is not null && securityEvent.Action == LocalChangeSourceAction.AttributesModified &&
+                current!.Kind == CloudItemKind.File)
             {
-                projection.Dispose();
-                projection = null;
+                bool placeholder = projection.NativeSnapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder);
+                if (securityEvent.AttributeChange is not { } captured ||
+                    captured.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder) != placeholder ||
+                    (!placeholder && current.LocalFileId is null &&
+                        !await CloudFileProvenance.MatchesAsync(transaction, current, projection.NativeSnapshot.LocalBinding!,
+                            captured.ReadBoundary, _feedCreated, cancellationToken).ConfigureAwait(false)))
+                {
+                    projection.Dispose();
+                    projection = null;
+                }
             }
             if (projection is not null)
             {

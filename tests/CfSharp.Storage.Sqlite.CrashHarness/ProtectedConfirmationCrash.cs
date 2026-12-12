@@ -18,7 +18,7 @@ internal static class ProtectedConfirmationCrash
                 values.GetProperty("Remote").GetString()!, values.GetProperty("Revision").GetString()),
             values.GetProperty("Length").GetInt64(), values.GetProperty("Hash").GetBytesFromBase64(),
             CloudContentPreparation.ConvertRegularFile);
-        CrashFactory factory = new(databasePath);
+        CrashFactory factory = new(databasePath, values.GetProperty("AfterCommit").GetBoolean());
         await using CloudFileSystem system = CloudFileSystem.CreateBuilder(root)
             .WithStateStore(factory).WithContentProvider(new NoFetchProvider()).Build();
         await system.StartAsync();
@@ -33,10 +33,11 @@ internal static class ProtectedConfirmationCrash
             ValueTask.FromException<Stream>(new InvalidOperationException("The crash fixture must not hydrate content."));
     }
 
-    private sealed class CrashFactory(string path) : ICloudStateStoreFactory
+    private sealed class CrashFactory(string path, bool afterCommit) : ICloudStateStoreFactory
     {
         private readonly SqliteCloudStateStoreFactory _inner = new(path);
         internal bool Armed { get; set; }
+        private bool AfterCommit => afterCommit;
         public async ValueTask<ICloudStateStore> OpenAsync(CloudStateStoreContext context,
             CancellationToken cancellationToken = default) =>
             new Store(await _inner.OpenAsync(context, cancellationToken), this);
@@ -58,7 +59,7 @@ internal static class ProtectedConfirmationCrash
             public ICloudEchoSuppressionRepository EchoSuppressions => inner.EchoSuppressions;
             public async ValueTask CommitAsync(CancellationToken cancellationToken = default)
             {
-                if (owner.Armed)
+                if (owner.Armed && !owner.AfterCommit)
                 {
                     // Exit terminates this isolated process without running finally blocks or
                     // disposing the uncommitted real transaction. Recovery must reopen its WAL.
@@ -66,6 +67,7 @@ internal static class ProtectedConfirmationCrash
                 }
 
                 await inner.CommitAsync(cancellationToken);
+                if (owner.Armed) { Environment.Exit(92); }
             }
 
             public ValueTask RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);

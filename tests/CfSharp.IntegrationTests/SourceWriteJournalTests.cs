@@ -200,24 +200,17 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(binding, (await file.InspectAsync(token)).LocalBinding);
         Assert.Equal(accepted, await File.ReadAllBytesAsync(file.FullPath, token));
 
-        long boundary;
-        await using (ICloudStateTransaction transaction = await factory!.Store!.BeginTransactionAsync(token))
-        {
-            CloudStateCheckpoint proof = Assert.IsType<CloudStateCheckpoint>(
-                await transaction.Checkpoints.GetAsync(CloudFileProvenance.Name(second.ItemId), token));
-            boundary = proof.UpdatedAt.ToFileTime();
-        }
         ControlledMetadataSource source = new();
         await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
         await feed.StartAsync(token);
         await source.EmitAsync(delayed);
         await source.EmitAsync(delayedAttribute);
-        // Even an otherwise current notice cannot establish ordering at the exact boundary.
-        await source.EmitAsync(current with { SizeChange = current.SizeChange.Value with { ChangeTime = boundary } });
+        // Model a clock rollback between the original notice and the second projection.
+        await source.EmitAsync(delayed with { SizeChange = delayed.SizeChange.Value with { ChangeTime = DateTime.UtcNow.AddHours(1).ToFileTimeUtc() } });
         await source.EmitAsync(current);
         await source.EmitAsync(currentAttribute);
-        await WaitForAccessRowsAsync(factory, rows => rows.Count == 5);
-        CloudOperationJournalEntry[] rows = (await AccessRowsAsync(factory)).OrderBy(row => row.Sequence).ToArray();
+        await WaitForAccessRowsAsync(factory!, rows => rows.Count == 5);
+        CloudOperationJournalEntry[] rows = (await AccessRowsAsync(factory!)).OrderBy(row => row.Sequence).ToArray();
         Assert.All(rows.Take(3), row => Assert.Null(row.ItemId));
         Assert.All(rows.Skip(3), row => Assert.Equal(second.ItemId, row.ItemId));
         Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
@@ -233,6 +226,93 @@ public sealed partial class CloudContentConfirmationTests
                 File.SetAttributes(file.FullPath, File.GetAttributes(file.FullPath) ^ FileAttributes.Hidden);
                 return Task.CompletedTask;
             }, token, LocalChangeSourceAction.AttributesModified);
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task DelayedOrdinaryAttributeCannotClaimAReboundPlaceholder()
+    {
+        AccessJournalFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        byte[] bytes = [31];
+        await File.WriteAllBytesAsync(file.FullPath, bytes, token);
+        CloudLocalFileBinding binding = Assert.IsType<CloudLocalFileBinding>((await file.InspectAsync(token)).LocalBinding);
+        CloudContentConfirmationRequest first = Proof(binding, bytes, CloudContentPreparation.ConvertRegularFile);
+        Assert.Equal(CloudContentConfirmationOutcome.Confirmed, (await file.ConfirmUploadedContentAsync(first, token)).Outcome);
+        await File.WriteAllBytesAsync(file.FullPath, bytes, token);
+        LocalChangeSourceEvent delayed = await CaptureNativeModificationAsync(fixture.Root, file.RelativePath, () =>
+        {
+            File.SetAttributes(file.FullPath, File.GetAttributes(file.FullPath) | FileAttributes.Hidden);
+            return Task.CompletedTask;
+        }, token, LocalChangeSourceAction.AttributesModified);
+        Assert.False(delayed.AttributeChange!.Value.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder));
+        CloudPlaceholderIdentity second = new(Guid.NewGuid(), "other-source", "r1");
+        CloudContentConfirmationResult result = await file.ConfirmUploadedContentAsync(new(binding, second, bytes.Length,
+            SHA256.HashData(bytes), CloudContentPreparation.ConvertRegularFile), token);
+        Assert.Equal(CloudContentConfirmationOutcome.Confirmed, result.Outcome);
+        await fixture.RestartAsync();
+        CloudItemSnapshot snapshot = await fixture.File.InspectAsync(token);
+        Assert.Equal(binding, snapshot.LocalBinding);
+        Assert.Equal(second.ItemId, snapshot.ItemId);
+        Assert.True(snapshot.PlaceholderState.HasFlag(CloudPlaceholderState.Placeholder));
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        await source.EmitAsync(delayed);
+        await WaitForAccessRowsAsync(factory!, rows => rows.Count == 1);
+        CloudOperationJournalEntry row = Assert.Single(await AccessRowsAsync(factory!));
+        Assert.Equal(CloudStateOperationKind.MetadataUpdate, row.Kind);
+        Assert.Null(row.ItemId);
+        Assert.True((await feed.BeginScanAsync(token)).RequiresFullRescan);
+    }
+
+    [Trait("Category", "AccessJournal")]
+    [Fact]
+    public async Task MatchedCreationRetryKeepsTheOriginalFileBindingBoundary()
+    {
+        MetadataFaultFactory? factory = null;
+        await using Fixture fixture = await Fixture.StartAsync(path => factory = new(path, "pause-creation-retry"));
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(25));
+        CancellationToken token = deadline.Token;
+        CloudFile file = fixture.File;
+        CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "retry-source", "r1");
+        CloudFilePlaceholderSpec spec = CloudFilePlaceholderSpec.CreateBuilder(file.RelativePath, identity, 0)
+            .WithInSyncState(true).Build();
+        (await fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token)).ThrowIfAnyFailed();
+        CloudStateCheckpoint original = await ReadProofAsync();
+        factory!.PauseNextTransaction();
+        Task<CloudPlaceholderBatchResult> retry = fixture.System.Root.CreatePlaceholdersAsync([spec], cancellationToken: token).AsTask();
+        LocalChangeSourceEvent size;
+        try
+        {
+            await factory.TransactionPaused.Task.WaitAsync(token);
+            await File.WriteAllBytesAsync(file.FullPath, [31], token);
+            size = await CaptureContentGrowthAsync(fixture.Root, file.RelativePath, file.FullPath, 32, token);
+        }
+        finally { factory.ResumeTransaction.TrySetResult(); }
+        (await retry.WaitAsync(token)).ThrowIfAnyFailed();
+        CloudStateCheckpoint retained = await ReadProofAsync();
+        Assert.Equal(original.UpdatedAt, retained.UpdatedAt);
+        Assert.Equal(original.Value.ToArray(), retained.Value.ToArray());
+
+        ControlledMetadataSource source = new();
+        await using CloudLocalChangeFeed feed = fixture.System.CreateLocalChangeFeed(null, source);
+        await feed.StartAsync(token);
+        await source.EmitAsync(size);
+        CloudOperationJournalEntry entry = await WaitForSingleMetadataJournalEntryAsync(factory.Store!, token);
+        Assert.Equal(identity.ItemId, entry.ItemId);
+        Assert.False((await feed.BeginScanAsync(token)).RequiresFullRescan);
+
+        async Task<CloudStateCheckpoint> ReadProofAsync()
+        {
+            await using ICloudStateTransaction transaction = await factory!.Store!.BeginTransactionAsync(token);
+            return Assert.IsType<CloudStateCheckpoint>(
+                await transaction.Checkpoints.GetAsync(CloudFileProvenance.Name(identity.ItemId), token));
+        }
     }
 
     private sealed class SourceWriteWatcher(string root) : ILocalChangeSource

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Runtime.Versioning;
 using System.Security.Cryptography;
@@ -13,31 +14,55 @@ namespace CfSharp;
 // Keep proof from the identity projection, independent of the mutable path and revision.
 internal static class CloudFileProvenance
 {
-    internal static string Name(Guid itemId) => $"cfsharp/namespace/files/{itemId:N}/binding/v1";
+    private const int FingerprintLength = SHA256.HashSizeInBytes;
+    private const int ProofLength = FingerprintLength + 16 + sizeof(long);
+    private static readonly Guid RuntimeId = Guid.NewGuid();
+    private static long s_order;
 
-    internal static ValueTask RetainAsync(ICloudStateTransaction transaction, CloudPlaceholderIdentity identity,
+    internal static long NextOrder() => Interlocked.Increment(ref s_order);
+
+    internal static string Name(Guid itemId) => $"cfsharp/namespace/files/{itemId:N}/binding/v2";
+
+    internal static async ValueTask RetainAsync(ICloudStateTransaction transaction, CloudPlaceholderIdentity identity,
         CloudLocalFileBinding? binding, DateTimeOffset now, CancellationToken cancellationToken)
     {
         string name = Name(identity.ItemId);
         if (binding is null)
         {
-            return transaction.Checkpoints.RemoveAsync(name, cancellationToken);
+            await transaction.Checkpoints.RemoveAsync(name, cancellationToken).ConfigureAwait(false);
+            return;
         }
 
-        byte[] proof = Fingerprint(identity.ItemId, identity.RemoteId, binding);
-        return transaction.Checkpoints.UpsertAsync(new(name, proof, now), cancellationToken);
+        byte[] fingerprint = Fingerprint(identity.ItemId, identity.RemoteId, binding);
+        CloudStateCheckpoint? existing = await transaction.Checkpoints.GetAsync(name, cancellationToken).ConfigureAwait(false);
+        // Replaying an existing projection must not invalidate observations already in flight.
+        if (existing?.Value.Length == ProofLength && existing.Value.Span[..FingerprintLength].SequenceEqual(fingerprint))
+        { return; }
+
+        byte[] proof = new byte[ProofLength];
+        fingerprint.CopyTo(proof, 0);
+        RuntimeId.TryWriteBytes(proof.AsSpan(FingerprintLength));
+        BinaryPrimitives.WriteInt64LittleEndian(proof.AsSpan(ProofLength - sizeof(long)), NextOrder());
+        await transaction.Checkpoints.UpsertAsync(new(name, proof, now), cancellationToken).ConfigureAwait(false);
     }
 
     internal static async ValueTask<bool> MatchesAsync(ICloudStateTransaction transaction, CloudItemState owner,
-        CloudLocalFileBinding binding, long changeTime, CancellationToken cancellationToken)
+        CloudLocalFileBinding binding, long readBoundary, long feedCreated, CancellationToken cancellationToken)
     {
+        if (readBoundary <= 0) { return false; }
         CloudStateCheckpoint? proof = await transaction.Checkpoints.GetAsync(Name(owner.ItemId), cancellationToken)
             .ConfigureAwait(false);
-        // The same NTFS object can lose its tag and be confirmed as another item.
-        // Use the kernel observation time, never the arrival time of a queued notice.
-        // Equal timestamps cannot establish which side of the projection it belongs to.
-        return proof is not null && changeTime > proof.UpdatedAt.ToFileTime() &&
-            proof.Value.Span.SequenceEqual(Fingerprint(owner.ItemId, owner.RemoteId, binding));
+        if (proof?.Value.Length != ProofLength ||
+            !proof.Value.Span[..FingerprintLength].SequenceEqual(Fingerprint(owner.ItemId, owner.RemoteId, binding)))
+        { return false; }
+
+        // A native subscription cannot survive its owning process. A projection from
+        // a previous runtime requires a fresh read after the store owner opened the
+        // feed. Within one runtime the order also covers owner and feed restarts.
+        Guid runtime = new(proof.Value.Span.Slice(FingerprintLength, 16));
+        long projected = BinaryPrimitives.ReadInt64LittleEndian(proof.Value.Span[^sizeof(long)..]);
+        return runtime != Guid.Empty && projected > 0 &&
+            readBoundary > (runtime == RuntimeId ? projected : feedCreated);
     }
 
     private static byte[] Fingerprint(Guid itemId, string remoteId, CloudLocalFileBinding binding)
