@@ -786,7 +786,7 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
                 reader.GetInt64(7));
     }
 
-    private sealed class ConflictRepository : ICloudConflictRepository
+    private sealed class ConflictRepository : ICloudConflictRepository, ICloudConflictCount
     {
         private const string SelectColumns = """
             SELECT conflict_id, item_id, kind, payload, created_at_ticks
@@ -819,6 +819,18 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
                 },
                 "The SQLite conflict could not be read.",
                 cancellationToken).ConfigureAwait(false);
+
+        public ValueTask<long> CountAsync(CancellationToken cancellationToken = default) =>
+            _owner.ExecuteAsync(
+                async token =>
+                {
+                    await using SqliteCommand command = _owner.CreateCommand("SELECT COUNT(*) FROM conflicts;", token);
+                    object? result = await command.ExecuteScalarAsync(token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+                },
+                "The SQLite conflicts could not be counted.",
+                cancellationToken);
 
         public async ValueTask<IReadOnlyList<CloudConflictState>> ListAsync(
             CancellationToken cancellationToken = default) =>

@@ -5,6 +5,105 @@ public abstract class CloudStateStoreContractTests
     protected abstract ICloudStateStoreFactory CreateFactory();
 
     [Fact]
+    public async Task ConflictCountTracksTransactionChangesAndLifetime()
+    {
+        await using ICloudStateStore store = await CreateFactory().OpenAsync(CreateContext());
+        Guid id = Guid.NewGuid();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        await using ICloudStateTransaction write = await store.BeginTransactionAsync();
+        ICloudConflictCount count = Assert.IsAssignableFrom<ICloudConflictCount>(write.Conflicts);
+        Assert.Equal(0, await count.CountAsync());
+        await write.Conflicts.UpsertAsync(new(id, null, CloudStateConflictKind.Content, [1], now));
+        Assert.Equal(1, await count.CountAsync());
+        CloudItemState item = CreateItem("target", "target.txt", CloudItemKind.File, now);
+        await write.Items.UpsertAsync(item);
+        await write.Conflicts.UpsertAsync(new(id, item.ItemId, CloudStateConflictKind.Metadata, [2], now));
+        Assert.Equal(1, await count.CountAsync());
+        Assert.Equal(CloudStateConflictKind.Metadata, (await write.Conflicts.GetAsync(id))!.Kind);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await count.CountAsync(new CancellationToken(canceled: true)));
+        Assert.Equal(1, await count.CountAsync());
+        await write.CommitAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await count.CountAsync());
+
+        await using ICloudStateTransaction remove = await store.BeginTransactionAsync();
+        ICloudConflictCount removed = Assert.IsAssignableFrom<ICloudConflictCount>(remove.Conflicts);
+        await remove.Conflicts.RemoveAsync(id);
+        Assert.Equal(0, await removed.CountAsync());
+        Assert.Null(await remove.Conflicts.GetAsync(id));
+        await remove.RollbackAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await removed.CountAsync());
+
+        ICloudConflictCount disposed;
+        await using (ICloudStateTransaction read = await store.BeginTransactionAsync())
+        {
+            disposed = Assert.IsAssignableFrom<ICloudConflictCount>(read.Conflicts);
+            Assert.Equal(1, await disposed.CountAsync());
+            Assert.NotNull(await read.Conflicts.GetAsync(id));
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await disposed.CountAsync());
+    }
+
+    [Fact]
+    public async Task ConflictCountMatchesReopenedBacklogWithBoundedCandidateLookups()
+    {
+        ICloudStateStoreFactory factory = CreateFactory();
+        CloudStateStoreContext context = CreateContext();
+        Guid[] candidates = new Guid[50];
+        await using (ICloudStateStore store = await factory.OpenAsync(context))
+        await using (ICloudStateTransaction write = await store.BeginTransactionAsync())
+        {
+            byte[] payload = new byte[1024];
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            for (int index = 0; index < 10_000; index++)
+            {
+                Guid id = Guid.NewGuid();
+                if (index % 200 == 0)
+                {
+                    candidates[index / 200] = id;
+                }
+
+                id.TryWriteBytes(payload);
+                await write.Conflicts.UpsertAsync(new(id, null, CloudStateConflictKind.Content, payload, now));
+            }
+
+            await write.CommitAsync();
+        }
+
+        await using ICloudStateStore reopened = await factory.OpenAsync(context);
+        await using ICloudStateTransaction read = new ForwardingTransaction(await reopened.BeginTransactionAsync());
+        ICloudConflictCount count = Assert.IsAssignableFrom<ICloudConflictCount>(read.Conflicts);
+        long total = await count.CountAsync();
+        Assert.Equal(10_000, total);
+        foreach (Guid id in candidates)
+        {
+            Assert.Equal(id, (await read.Conflicts.GetAsync(id))!.ConflictId);
+        }
+
+        Assert.Equal(total, (await read.Conflicts.ListAsync()).Count);
+        await read.Conflicts.RemoveAsync(candidates[0]);
+        await read.CommitAsync();
+
+        await using ICloudStateTransaction next = await reopened.BeginTransactionAsync();
+        Assert.Equal(total - 1, await Assert.IsAssignableFrom<ICloudConflictCount>(next.Conflicts).CountAsync());
+        Assert.Null(await next.Conflicts.GetAsync(candidates[0]));
+    }
+
+    private sealed class ForwardingTransaction(ICloudStateTransaction inner) : ICloudStateTransaction
+    {
+        public ICloudItemStateRepository Items => inner.Items;
+        public ICloudCheckpointRepository Checkpoints => inner.Checkpoints;
+        public ICloudOperationJournal Operations => inner.Operations;
+        public ICloudConflictRepository Conflicts => inner.Conflicts;
+        public ICloudRemoteBatchRepository RemoteBatches => inner.RemoteBatches;
+        public ICloudEchoSuppressionRepository EchoSuppressions => inner.EchoSuppressions;
+        public ValueTask CommitAsync(CancellationToken cancellationToken = default) => inner.CommitAsync(cancellationToken);
+        public ValueTask RollbackAsync(CancellationToken cancellationToken = default) => inner.RollbackAsync(cancellationToken);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
+    [Fact]
     public async Task PathLookupPrefersLiveOwnerAndRetainsDeterministicRetiredHistory()
     {
         await using ICloudStateStore store = await CreateFactory().OpenAsync(CreateContext());
