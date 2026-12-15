@@ -17,9 +17,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Documentation source version label'
+        description: 'Package version label for the checked-out source, if applicable'
         required: false
-        default: '0.1.0-preview.1'
         type: string
 
 concurrency:
@@ -53,7 +52,7 @@ jobs:
       - name: Generate integrated documentation
         shell: pwsh
         env:
-          DOCS_VERSION: ${{ inputs.version || '0.1.0-preview.1' }}
+          DOCS_VERSION: ${{ inputs.version }}
         run: ./eng/docs/build-docs.ps1 -Configuration Release -Version $env:DOCS_VERSION
 
       - name: Verify documentation bundle

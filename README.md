@@ -9,9 +9,9 @@ idiomatic C# API. It keeps the complete Windows Cloud Files surface reachable wh
 of native structure layout, callback lifetime, cancellation, durable coordination, and failure
 translation.
 
-> **Preview channel:** CfSharp preview packages are published from `develop` by the manually
-> triggered Preview release workflow. Stable `1.0.0` is reserved for the protected `main` release
-> path.
+Stable packages come from the protected `main` branch. Preview packages come from `develop`.
+See [Releases](https://github.com/mirrorpulse/cfsharp/releases) for published versions and
+[Installation and prerequisites](docs/installation.md) for package selection and upgrade guidance.
 
 ## What is included
 

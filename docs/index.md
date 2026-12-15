@@ -8,6 +8,7 @@ working directly with `cfapi.h` and `CldApi.dll`.
 
 | If you want to… | Start here |
 | --- | --- |
+| Install packages or upgrade from a preview | [Installation and prerequisites](installation.md) |
 | Build the repository and run the sample | [Getting started](getting-started.md) |
 | Understand the package boundaries | [Architecture](architecture.md) |
 | Register and operate a sync root | [Sync-root lifecycle](sync-root-lifecycle.md) |
@@ -28,7 +29,7 @@ under `api/` in the published documentation site.
 
 ## Scope and status
 
-The guides describe the current development preview. They do not provide a remote service,
-authentication implementation, or business conflict policy. Those responsibilities stay with the
-application hosting CfSharp. If a guide and the generated API reference disagree, treat the API
-reference and the tested source as authoritative and open an issue with a minimal reproduction.
+The guides and generated API reference describe the source revision recorded in the documentation
+manifest. Consult the [published releases](https://github.com/mirrorpulse/cfsharp/releases) for the
+source of a specific package version. The application hosting CfSharp owns remote transport,
+authentication, and business conflict policy.

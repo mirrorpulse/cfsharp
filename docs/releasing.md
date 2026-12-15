@@ -43,14 +43,25 @@ repository.
 
 ## Stable releases
 
-When a `develop` pull request is merged into `main`, the stable workflow starts automatically. The
-`stable` environment remains the approval gate for the stable publication policy. After approval, it
-calculates the next stable version from NuGet, runs the full release gates, publishes all three
-packages, creates the matching `v<version>` tag, and creates the GitHub release.
+1. Open a pull request from this repository's `develop` branch to `main`. Apply exactly one
+   release label. For the first stable release, use `breaking` after confirming that NuGet
+   has no stable version of any of the three packages.
+2. Wait for the x64, ARM64, native ABI, and branch-policy checks and the required pull request
+   review. GitHub then permits the promotion to `main`.
+3. After the merge, open **Stable release** for the merge commit and find the job awaiting
+   approval in the `stable` environment. An eligible reviewer approves the deployment in
+   GitHub Actions. When the environment prevents self-review, the person triggering the
+   release must be different from the deployment reviewer.
+4. After approval, the job verifies the merge commit, calculates the next version from NuGet,
+   publishes all three packages, and creates the matching tag and GitHub release.
 
 Configure a second NuGet trusted-publishing policy with workflow file `release.yml` and environment
-`stable`, using the same `NUGET_USER` secret. The first `breaking` release from an empty NuGet
-namespace calculates `1.0.0`.
+`stable`, using the same `NUGET_USER` secret. The first `breaking` release calculates `1.0.0`
+when only preview versions exist or the package namespace is empty.
+
+The documentation workflow generates the site from `main`. Its manifest records the source
+commit. A manually dispatched documentation build can include a package version label such
+as `1.0.0`. Select source that matches the supplied package version.
 
 ## Version and artifact rules
 
