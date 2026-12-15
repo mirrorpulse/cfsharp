@@ -79,6 +79,7 @@ public interface ICloudStateTransaction : IAsyncDisposable
     ICloudOperationJournal Operations { get; }
 
     /// <summary>Gets durable unresolved-conflict records.</summary>
+    /// <remarks>Test the returned repository for <see cref="ICloudConflictCount"/> to obtain an exact total.</remarks>
     ICloudConflictRepository Conflicts { get; }
 
     /// <summary>Gets resumable remote-batch progress.</summary>
@@ -243,6 +244,29 @@ public interface ICloudConflictRepository
 
     /// <summary>Removes a resolved conflict.</summary>
     ValueTask RemoveAsync(Guid conflictId, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Provides an optional exact count on <see cref="ICloudStateTransaction.Conflicts"/>.</summary>
+/// <remarks>
+/// The repository shares its owning transaction's single-consumer lifetime. Implementations must
+/// count within that transaction without materializing individual identifiers or payloads.
+/// A wrapper can expose the inner repository directly or forward this capability when supported.
+/// </remarks>
+public interface ICloudConflictCount
+{
+    /// <summary>Counts all conflicts visible to the current transaction.</summary>
+    /// <param name="cancellationToken">Token that cancels the read without changing any conflict.</param>
+    /// <returns>
+    /// The number of rows <see cref="ICloudConflictRepository.ListAsync"/> would return at this point,
+    /// including records without an associated item. An empty repository returns zero.
+    /// </returns>
+    /// <remarks>
+    /// The count and <see cref="ICloudConflictRepository.GetAsync"/> share the same view, including
+    /// the transaction's own inserts, replacements and removals. Counting does not end the transaction.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The owning transaction has terminated.</exception>
+    /// <exception cref="OperationCanceledException">The read was canceled.</exception>
+    ValueTask<long> CountAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>Maintains resumable application of remote change batches.</summary>

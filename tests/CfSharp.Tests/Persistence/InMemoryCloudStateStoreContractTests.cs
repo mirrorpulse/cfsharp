@@ -58,6 +58,7 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
         ICloudOperationJournalItemAssociationUpdates,
         ICloudOperationJournalPaging,
         ICloudConflictRepository,
+        ICloudConflictCount,
         ICloudRemoteBatchRepository,
         ICloudEchoSuppressionRepository
     {
@@ -336,6 +337,12 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
             CheckActive(cancellationToken);
             _state.Conflicts.TryGetValue(conflictId, out CloudConflictState? conflict);
             return ValueTask.FromResult(conflict);
+        }
+
+        ValueTask<long> ICloudConflictCount.CountAsync(CancellationToken cancellationToken)
+        {
+            CheckActive(cancellationToken);
+            return ValueTask.FromResult((long)_state.Conflicts.Count);
         }
 
         ValueTask<IReadOnlyList<CloudConflictState>> ICloudConflictRepository.ListAsync(

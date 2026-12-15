@@ -220,14 +220,22 @@ internal static class Smoke
             await using ICloudStateStore store = await new SqliteCloudStateStoreFactory(Path.Combine(area, "state.db"))
                 .OpenAsync(new CloudStateStoreContext(root));
             Guid first = Guid.NewGuid();
+            Guid conflictId = Guid.NewGuid();
             await using (ICloudStateTransaction write = await store.BeginTransactionAsync())
             {
+                await write.Conflicts.UpsertAsync(new(conflictId, null, CloudStateConflictKind.Metadata, new byte[] { 3 }, DateTimeOffset.UtcNow));
                 await write.Operations.EnqueueAsync(new(first, CloudStateOperationKind.Create, null, new byte[] { 1 }, DateTimeOffset.UtcNow));
                 await write.Operations.EnqueueAsync(new(Guid.NewGuid(), CloudStateOperationKind.Delete, null, new byte[] { 2 }, DateTimeOffset.UtcNow));
                 await write.CommitAsync();
             }
 
             await using ICloudStateTransaction read = await store.BeginTransactionAsync();
+            if (read.Conflicts is not ICloudConflictCount conflicts || await conflicts.CountAsync() != 1 ||
+                await read.Conflicts.GetAsync(conflictId) is null)
+            {
+                throw new InvalidOperationException("The package lacks a consistent SQLite conflict count.");
+            }
+
             ICloudOperationJournalPaging paging = read.Operations as ICloudOperationJournalPaging
                 ?? throw new InvalidOperationException("The package lacks official SQLite paging.");
             long through = await paging.GetHighWaterSequenceAsync();

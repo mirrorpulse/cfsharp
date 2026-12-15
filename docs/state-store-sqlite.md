@@ -82,6 +82,41 @@ Applications that need another database can implement `ICloudStateStoreFactory`,
 `ICloudStateStore`, and `ICloudStateTransaction`. Preserve the same commit, rollback, ownership,
 checkpoint, and retry semantics; the high-level API does not require SQLite.
 
+### Exact conflict counts
+
+Every official SQLite transaction exposes `ICloudConflictCount` on `Conflicts`. For a status
+snapshot, count once and look up only the notification candidates in the same transaction.
+The preview limit applies only to the lookups. Missing IDs do not reduce the total.
+
+```csharp
+await using ICloudStateTransaction read = await store.BeginTransactionAsync(cancellationToken);
+if (read.Conflicts is not ICloudConflictCount counter)
+{
+    throw new NotSupportedException("This state store cannot count conflicts without listing them.");
+}
+
+long total = await counter.CountAsync(cancellationToken);
+List<CloudConflictState> preview = [];
+foreach (Guid id in candidateIds.Take(50))
+{
+    if (await read.Conflicts.GetAsync(id, cancellationToken) is { } conflict)
+    {
+        preview.Add(conflict);
+    }
+}
+```
+
+The total matches `ListAsync` at the same point, including rows without an item or application
+projection. It reflects this transaction's inserts, replacements and removals. SQLite executes
+`COUNT(*)` on the owning connection without returning individual IDs or payloads. Managed memory
+for the count stays bounded even when SQLite must visit more index pages. The read leaves the
+transaction open and does not acknowledge or resolve conflicts.
+
+The capability is optional for custom stores. A transaction wrapper can return
+`inner.Conflicts` directly. If it wraps the repository too, expose `ICloudConflictCount` only
+when the inner repository supports it and forward the cancellation token on the same transaction.
+Keep the count and candidate reads sequential and finish them before disposing the transaction.
+
 ### Optional bounded journal paging
 
 SQLite implements `ICloudOperationJournalPaging` on each transaction's `Operations` repository.

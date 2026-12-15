@@ -56,6 +56,69 @@ public sealed partial class SqliteCloudStateStoreTests(ITestOutputHelper output)
     protected override CloudStateStoreContext CreateContext() => new(_syncRootPath);
 
     [Fact]
+    public async Task ConflictCountUsesAggregateWithoutReadingConflictColumns()
+    {
+        SqliteConnection? connection = null;
+        await using ICloudStateStore store = await new SqliteCloudStateStoreFactory(_databasePath).OpenAsync(
+            CreateContext(), settings => connection = new SqliteConnection(settings), CancellationToken.None);
+        await using ICloudStateTransaction transaction = await store.BeginTransactionAsync();
+        await transaction.Conflicts.UpsertAsync(
+            new(Guid.NewGuid(), null, CloudStateConflictKind.Content, new byte[64 * 1024], DateTimeOffset.UtcNow));
+        ICloudConflictCount count = Assert.IsAssignableFrom<ICloudConflictCount>(transaction.Conflicts);
+
+        bool sawCount = false;
+        strdelegate_authorizer aggregateOnly = (_, operation, table, column, _, _) =>
+        {
+            if (operation == raw.SQLITE_FUNCTION && string.Equals(column, "count", StringComparison.OrdinalIgnoreCase))
+            {
+                sawCount = true;
+            }
+
+            // COUNT(*) reads the table with an empty column name. Reject even an ID-only enumeration.
+            return operation == raw.SQLITE_READ && table == "conflicts" && !string.IsNullOrEmpty(column)
+                ? raw.SQLITE_DENY : raw.SQLITE_OK;
+        };
+        Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(connection!.Handle, aggregateOnly, null));
+        try
+        {
+            Assert.Equal(1, await count.CountAsync());
+            Assert.True(sawCount);
+            SqliteCloudStateStoreException denied = await Assert.ThrowsAsync<SqliteCloudStateStoreException>(
+                async () => await transaction.Conflicts.ListAsync());
+            Assert.Equal(raw.SQLITE_AUTH, denied.SqliteErrorCode);
+        }
+        finally
+        {
+            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(connection.Handle, (strdelegate_authorizer?)null, null));
+        }
+
+        Assert.Single(await transaction.Conflicts.ListAsync());
+    }
+
+    [Fact]
+    public async Task ConflictCountAndCandidateLookupShareSnapshotWhileWriterWaits()
+    {
+        await using ICloudStateStore store = await CreateFactory().OpenAsync(CreateContext());
+        Guid id = Guid.NewGuid();
+        await using ICloudStateTransaction read = await store.BeginTransactionAsync();
+        ICloudConflictCount count = Assert.IsAssignableFrom<ICloudConflictCount>(read.Conflicts);
+        Assert.Equal(0, await count.CountAsync());
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        ValueTask<ICloudStateTransaction> waiting = store.BeginTransactionAsync(deadline.Token);
+        Assert.False(waiting.IsCompleted);
+        Assert.Null(await read.Conflicts.GetAsync(id));
+        Assert.Equal(0, await count.CountAsync());
+        await read.RollbackAsync();
+
+        await using ICloudStateTransaction write = await waiting;
+        await write.Conflicts.UpsertAsync(new(id, null, CloudStateConflictKind.Metadata, [1], DateTimeOffset.UtcNow));
+        await write.CommitAsync();
+        await using ICloudStateTransaction next = await store.BeginTransactionAsync(deadline.Token);
+        Assert.Equal(1, await Assert.IsAssignableFrom<ICloudConflictCount>(next.Conflicts).CountAsync());
+        Assert.NotNull(await next.Conflicts.GetAsync(id));
+    }
+
+    [Fact]
     public async Task JournalPagingUsesSequenceIndexWithoutTemporarySort()
     {
         await using (ICloudStateStore store = await CreateFactory().OpenAsync(CreateContext()))
