@@ -1,8 +1,8 @@
 # Installation and prerequisites
 
-CfSharp preview packages are published from the protected release workflow. This page records the
-runtime assumptions that an application must satisfy; stable `1.0.0` compatibility is reserved for
-the protected `main` release path.
+Find the available stable and preview releases on [NuGet](https://www.nuget.org/packages/CfSharp)
+and in the [release archive](https://github.com/mirrorpulse/cfsharp/releases).
+Use the same version across all CfSharp packages in your application.
 
 ## Supported runtime
 
@@ -39,3 +39,15 @@ Reference `CfSharp` for the high-level API. Reference `CfSharp.Native` only when
 requires direct native coverage. Add `CfSharp.Storage.Sqlite` when the official SQLite state store
 is appropriate; custom implementations can satisfy the core state interfaces without taking a
 SQLite dependency.
+
+## Upgrade from a preview to 1.0.0
+
+Update the core, native, and SQLite packages together. Preview `0.1.0-preview.20` already uses the
+SQLite schema and conflict count API included in 1.0.0. If upgrading from an earlier preview,
+check the [SQLite migration and recovery guidance](state-store-sqlite.md) before opening the store.
+Close the store before taking a backup. Preserve the database and its sidecars together with
+the corresponding sync state if you need a rollback point.
+
+For a status snapshot, obtain the exact count with
+[`ICloudConflictCount`](state-store-sqlite.md#exact-conflict-counts) and use
+`GetAsync` for selected notification candidates in the same transaction.

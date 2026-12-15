@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [string]$Version = '0.1.0-preview.1'
+    [ValidatePattern('^(?:[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]+)?)?$')]
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -170,10 +171,13 @@ try {
             version = $docfxVersion
         }
         configuration = $Configuration
-        sourceVersion = $Version
         contentRoot = 'cfsharp'
         files = @($fileRecords)
     }
+    if ($Version) {
+        $manifest.sourceVersion = $Version
+    }
+
     Set-Utf8File $manifestPath ($manifest | ConvertTo-Json -Depth 8)
     Write-Output "CfSharp documentation generated: $outputRoot"
 }
