@@ -48,15 +48,27 @@ repository.
    has no stable version of any of the three packages.
 2. Wait for the x64, ARM64, native ABI, and branch-policy checks and the required pull request
    review. GitHub then permits the promotion to `main`.
-3. After the merge, open **Stable release**, select `main`, and supply the merged pull request
-   number and expected stable package version. The workflow verifies that the promoted commit
-   belongs to `main` and displays the pull request, commit, and version before requesting approval.
+3. After the merge, determine the next stable version from NuGet. A maintainer creates the
+   annotated `v<version>` tag at the release pull request's exact merge commit. Use that commit
+   even if `main` has advanced. This lets GitHub Actions use the existing tag when GitHub
+   restricts creating tags on historical commits with different workflow files.
+4. Open **Stable release**, select `main`, and supply the merged pull request number and expected
+   stable package version. The workflow verifies the promoted commit's ancestry and tag, then
+   displays the pull request, commit, and version before requesting approval.
    When the environment prevents self-review, the person dispatching the release must be
    different from the deployment reviewer.
-4. An eligible reviewer approves the `stable` deployment in GitHub Actions. The publish job
+5. An eligible reviewer approves the `stable` deployment in GitHub Actions. The publish job
    checks out the verified merge commit, runs the release gates, and confirms that NuGet's
-   calculated version matches the requested version before packaging. It publishes all three
-   packages and creates the matching tag and GitHub release.
+   calculated version matches the requested version before packaging. It uploads the packages,
+   symbols, and metadata to a draft GitHub release before publishing to NuGet. After all three
+   NuGet pushes succeed, `publish-github-release` verifies the tag and the draft's asset digests,
+   then makes the release public.
+
+If `publish-github-release` fails, rerun that job on the same workflow run. It uses the existing
+draft and the successful NuGet job's recorded digests. If preparation fails before any NuGet push,
+inspect the failed attempt and remove any incomplete draft while keeping the matching tag before
+retrying. If a NuGet push fails, check which packages NuGet accepted and keep the original Actions
+artifact and draft for recovery.
 
 Configure a second NuGet trusted-publishing policy with workflow file `release.yml` and environment
 `stable`, using the same `NUGET_USER` secret. The first `breaking` release calculates `1.0.0`
