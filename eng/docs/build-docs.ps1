@@ -2,7 +2,8 @@
 param(
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [string]$Version = '0.1.0-preview.1'
+    [ValidatePattern('^(?:[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]+)?)?$')]
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +14,7 @@ $workspaceRoot = Join-Path $artifactRoot 'workspace'
 $outputRoot = Join-Path $artifactRoot 'cfsharp'
 $articlesRoot = Join-Path $workspaceRoot 'articles'
 $manifestPath = Join-Path $outputRoot 'manifest.json'
+. (Join-Path $PSScriptRoot 'source-links.ps1')
 
 function Set-Utf8File {
     param(
@@ -52,10 +54,11 @@ try {
 
     $readmeText = Get-Content -LiteralPath (Join-Path $repoRoot 'README.md') -Raw
     $readmeText = $readmeText.Replace('](docs/','](articles/')
-    $readmeText = $readmeText.Replace('](samples/CfSharp.SampleProvider)','](https://github.com/MirrorPulse/CfSharp/tree/main/samples/CfSharp.SampleProvider)')
-    $readmeText = $readmeText.Replace('](global.json)','](https://github.com/MirrorPulse/CfSharp/blob/main/global.json)')
-    $readmeText = $readmeText.Replace('](CONTRIBUTING.md)','](https://github.com/MirrorPulse/CfSharp/blob/main/CONTRIBUTING.md)')
-    $readmeText = $readmeText.Replace('](LICENSE)','](https://github.com/MirrorPulse/CfSharp/blob/main/LICENSE)')
+    $readmeText = $readmeText.Replace('](samples/CfSharp.SampleProvider)','](https://github.com/mirrorpulse/cfsharp/tree/main/samples/CfSharp.SampleProvider)')
+    $readmeText = $readmeText.Replace('](global.json)','](https://github.com/mirrorpulse/cfsharp/blob/main/global.json)')
+    $readmeText = $readmeText.Replace('](CONTRIBUTING.md)','](https://github.com/mirrorpulse/cfsharp/blob/main/CONTRIBUTING.md)')
+    $readmeText = $readmeText.Replace('](SECURITY.md)','](https://github.com/mirrorpulse/cfsharp/blob/develop/SECURITY.md)')
+    $readmeText = $readmeText.Replace('](LICENSE)','](https://github.com/mirrorpulse/cfsharp/blob/main/LICENSE)')
     Set-Utf8File (Join-Path $workspaceRoot 'index.md') $readmeText
 
     $sourceDocsRoot = Join-Path $repoRoot 'docs'
@@ -90,6 +93,8 @@ try {
       href: articles/remote-change-application.md
     - name: SQLite state store
       href: articles/state-store-sqlite.md
+    - name: Protected local operations
+      href: articles/protected-local-operations.md
     - name: CfSharp Sample
       href: articles/sample-provider.md
     - name: Platform support
@@ -120,24 +125,9 @@ try {
     # authored files. Rewrite contribution links back to their real sources
     # before publishing the bundle; otherwise "Edit this page" points at the
     # non-existent artifacts/docs/workspace tree.
-    $sourceLinkReplacements = @(
-        @{
-            Old = 'https://github.com/MirrorPulse/CfSharp/blob/main/artifacts/docs/workspace/index.md/#L'
-            New = 'https://github.com/MirrorPulse/CfSharp/blob/main/README.md#L'
-        },
-        @{
-            Old = 'https://github.com/MirrorPulse/CfSharp/blob/main/artifacts/docs/workspace/articles/'
-            New = 'https://github.com/MirrorPulse/CfSharp/blob/main/docs/'
-        }
-    )
-
     foreach ($htmlFile in Get-ChildItem -LiteralPath $outputRoot -Recurse -File -Filter '*.html') {
         $htmlText = Get-Content -LiteralPath $htmlFile.FullName -Raw
-        $rewritten = $htmlText
-        foreach ($replacement in $sourceLinkReplacements) {
-            $rewritten = $rewritten.Replace($replacement.Old, $replacement.New)
-        }
-        $rewritten = $rewritten.Replace('.md/#L', '.md#L')
+        $rewritten = Convert-DocumentationSourceLinks $htmlText
 
         # The modern template does not load a custom public/main.js by itself.
         # Load it from every generated page so breadcrumb repairs apply to
@@ -181,10 +171,13 @@ try {
             version = $docfxVersion
         }
         configuration = $Configuration
-        sourceVersion = $Version
         contentRoot = 'cfsharp'
         files = @($fileRecords)
     }
+    if ($Version) {
+        $manifest.sourceVersion = $Version
+    }
+
     Set-Utf8File $manifestPath ($manifest | ConvertTo-Json -Depth 8)
     Write-Output "CfSharp documentation generated: $outputRoot"
 }

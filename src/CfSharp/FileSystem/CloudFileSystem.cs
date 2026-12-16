@@ -1,5 +1,7 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
 
 namespace CfSharp;
 
@@ -13,6 +15,11 @@ namespace CfSharp;
 /// configured durable state store, opens or registers the persistent sync root, and optionally
 /// connects a content provider. The state-store factory is never called for invalid local-root or
 /// builder configuration.
+/// </para>
+/// <para>
+/// Construction resolves managed access-descriptor types without reading or changing permissions.
+/// Build the file system while the application identity can read its deployed assemblies, before
+/// entering an impersonated execution context that may have different access to packaged binaries.
 /// </para>
 /// <para>
 /// A successfully opened state store and provider session are owned exclusively by this instance.
@@ -39,6 +46,7 @@ namespace CfSharp;
 public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
 {
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim _disposalGate = new(1, 1);
     private readonly CloudItemOperationCoordinator _operationCoordinator = new();
     private readonly AsyncLocal<CloudFileSystemOperationLease?> _operationContext = new();
     private readonly ICloudStateStoreFactory _stateStoreFactory;
@@ -65,6 +73,12 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         _registration = registration;
         _contentProvider = contentProvider;
         _runtime = runtime;
+        _protectedLocalStopping = _contentConfirmationStopping.Token;
+        // Protected access-descriptor callbacks expose FileSystemSecurity to the caller.
+        // Resolve that managed contract before an impersonated MSIX startup can JIT the
+        // callback; resolving its return type there can otherwise fail before our API runs.
+        // Type initialization reads no descriptor and acquires no filesystem resource.
+        RuntimeHelpers.RunClassConstructor(typeof(FileSystemSecurity).TypeHandle);
     }
 
     /// <summary>Gets the normalized absolute path of the managed sync root.</summary>
@@ -93,7 +107,9 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
     /// reconciliation of <see cref="SyncRootPath"/>.
     /// </remarks>
     public CloudLocalChangeFeed CreateLocalChangeFeed(
-        CloudLocalChangeFeedOptions? options = null)
+        CloudLocalChangeFeedOptions? options = null) => CreateLocalChangeFeed(options, source: null);
+
+    internal CloudLocalChangeFeed CreateLocalChangeFeed(CloudLocalChangeFeedOptions? options, ILocalChangeSource? source)
     {
         lock (_localChangeFeedGate)
         {
@@ -103,7 +119,7 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                 _stateStore ?? throw new InvalidOperationException(
                     "The cloud file system has no open state store."),
                 options ?? CloudLocalChangeFeedOptions.Default,
-                new WindowsLocalChangeSource(
+                source ?? new WindowsLocalChangeSource(
                     SyncRootPath,
                     (options ?? CloudLocalChangeFeedOptions.Default).BufferCapacity),
                 disposedFeed =>
@@ -115,7 +131,14 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                             _localChangeFeed = null;
                         }
                     }
-                });
+                },
+                async (scopes, cancellationToken) => await AcquireOperationCoreAsync(
+                    scopes, allowLocalChangeDrain: true, cancellationToken: cancellationToken).ConfigureAwait(false),
+                acquireAttributeOperation: async (scopes, cancellationToken) => await AcquireOperationCoreAsync(
+                    scopes, allowLocalChangeDrain: true, protectNamespace: false,
+                    cancellationToken: cancellationToken).ConfigureAwait(false),
+                metadataEchoAuthority: _metadataEchoAuthority,
+                hydrationAttributes: (_runtimeSession as ICloudTransferRuntimeSession)?.HydrationAttributes);
         }
     }
 
@@ -135,13 +158,22 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         ICloudFileSystemRuntime runtime) =>
         new(syncRootPath, runtime);
 
-    /// <summary>Creates an immutable path-bound file reference without opening the item.</summary>
+    /// <summary>Creates an immutable path-bound file reference without opening its content.</summary>
     /// <param name="relativePath">Path relative to the sync root. It need not currently exist.</param>
     /// <returns>A file reference whose inspections read fresh state.</returns>
+    /// <remarks>
+    /// Path containment uses metadata-only queries and distinguishes Cloud Files placeholders
+    /// from name-redirecting links. Existing placeholders do not require a connected provider
+    /// merely to construct a reference, including when placeholder attributes are exposed.
+    /// Content reads and discovery beneath an unpopulated directory may still require a provider.
+    /// Reference construction does not reserve the namespace; operations validate it again.
+    /// </remarks>
     /// <exception cref="ArgumentException">
     /// The path is rooted, identifies the sync root, escapes it lexically, or resolves outside it
-    /// through an existing symbolic link or junction.
+    /// through an existing symbolic link or junction, or contains an unsupported reparse tag.
     /// </exception>
+    /// <exception cref="IOException">Path metadata cannot be read or a link chain cannot be resolved.</exception>
+    /// <exception cref="UnauthorizedAccessException">Access to path metadata is denied.</exception>
     /// <exception cref="InvalidOperationException">The file system has not finished starting.</exception>
     /// <exception cref="ObjectDisposedException">The file system is stopping or disposed.</exception>
     public CloudFile GetFile(string relativePath)
@@ -154,15 +186,23 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         return new CloudFile(this, path.FullPath, path.RelativePath);
     }
 
-    /// <summary>Creates an immutable path-bound directory reference without opening the item.</summary>
+    /// <summary>Creates an immutable path-bound directory reference without enumerating its content.</summary>
     /// <param name="relativePath">
     /// Path relative to the sync root, or an empty string for the root. It need not currently exist.
     /// </param>
     /// <returns>A directory reference whose inspections read fresh state.</returns>
+    /// <remarks>
+    /// Containment uses metadata-only queries and permits Cloud Files directory tags without
+    /// recalling the directory. This also applies to the root and populated cloud ancestors.
+    /// Discovery beneath an unpopulated directory may require a connected provider. Each operation
+    /// revalidates the namespace; a reference does not hold a directory handle or prevent renames.
+    /// </remarks>
     /// <exception cref="ArgumentException">
     /// The path is rooted, escapes the sync root lexically, or resolves outside it through an
-    /// existing symbolic link or junction.
+    /// existing symbolic link or junction, or contains an unsupported reparse tag.
     /// </exception>
+    /// <exception cref="IOException">Path metadata cannot be read or a link chain cannot be resolved.</exception>
+    /// <exception cref="UnauthorizedAccessException">Access to path metadata is denied.</exception>
     /// <exception cref="InvalidOperationException">The file system has not finished starting.</exception>
     /// <exception cref="ObjectDisposedException">The file system is stopping or disposed.</exception>
     public CloudDirectory GetDirectory(string relativePath)
@@ -210,8 +250,9 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
 
     /// <summary>Opens all configured process resources and makes the file system ready.</summary>
     /// <param name="cancellationToken">
-    /// Token that cancels waiting for lifecycle ownership or opening the state store. Native
-    /// registration and connection calls are synchronous and cannot be interrupted once entered.
+    /// Token that cancels waiting for lifecycle ownership, opening the state store, or recovering
+    /// staged local observations. Native registration and connection calls are synchronous and
+    /// cannot be interrupted once entered.
     /// </param>
     /// <returns>An operation that completes after the store and optional provider session open.</returns>
     /// <exception cref="DirectoryNotFoundException">
@@ -222,6 +263,14 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
     /// </exception>
     /// <exception cref="ObjectDisposedException">The instance is stopping or disposed.</exception>
     /// <exception cref="OperationCanceledException">Startup was canceled before completion.</exception>
+    /// <exception cref="NotSupportedException">
+    /// The official SQLite provider cannot enforce the required state schema, or the store cannot
+    /// safely clear a staged journal association.
+    /// </exception>
+    /// <remarks>
+    /// Startup recovers staged local observations before admitting remote changes or opening the feed.
+    /// Recovered observations require local reconciliation.
+    /// </remarks>
     /// <exception cref="CloudFilesException">
     /// Windows rejects sync-root registration, lookup, or provider connection.
     /// </exception>
@@ -246,6 +295,7 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                     $"The sync-root directory does not exist: '{SyncRootPath}'.");
             }
 
+            SqliteStateStoreProtocol.EnsureCompatible(_stateStoreFactory);
             Volatile.Write(ref _state, (int)CloudFileSystemLifecycleState.Starting);
             ICloudStateStore? openedStore = null;
             ICloudFileSystemRuntimeSession? openedRuntimeSession = null;
@@ -260,6 +310,9 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                         "The state-store factory returned no store.");
                 }
 
+                SqliteStateStoreProtocol.EnsureCompatible(openedStore);
+                // Remote apply can be the first operation after reopening the store.
+                await CloudLocalChangeFeed.RecoverStagedObservationsOnOpenAsync(openedStore, cancellationToken).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 openedRuntimeSession = _runtime.Start(
                     SyncRootPath,
@@ -310,7 +363,8 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
     /// context should call <see cref="DisposeAsync"/> instead and await it.
     /// </remarks>
     /// <exception cref="AggregateException">
-    /// More than one owned resource failed during disposal. Every resource is still attempted.
+    /// More than one owned resource failed during disposal. Resources are attempted in dependency
+    /// order; an unfinished or failed feed drain keeps its dependent resources alive for a retry.
     /// Failed resources remain owned so disposal can be retried.
     /// </exception>
     public void Dispose()
@@ -324,46 +378,54 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
     /// An operation that completes after admitted item operations drain and the provider session
     /// and state store terminate.
     /// </returns>
+    /// <remarks>
+    /// Public operation admission stops immediately. Accepted local notifications retain internal
+    /// path-scope admission until their feed drains, without holding the lifecycle admission lock.
+    /// A failed feed drain retains dependent resources for a later disposal attempt.
+    /// </remarks>
     /// <exception cref="AggregateException">
-    /// More than one owned resource failed during disposal. Every resource is still attempted.
+    /// More than one owned resource failed during disposal. Resources are attempted in dependency order.
     /// Failed resources remain owned so disposal can be retried.
     /// </exception>
     public async ValueTask DisposeAsync()
     {
-        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        RejectProtectedLocalReentry();
+        // Serialize disposal attempts independently of admission. The feed must acquire the
+        // lifecycle gate while draining accepted renames, including after public admission stops.
+        await _disposalGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (LifecycleState is CloudFileSystemLifecycleState.Disposed)
+            await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                return;
+                if (LifecycleState is CloudFileSystemLifecycleState.Disposed)
+                {
+                    return;
+                }
+
+                Volatile.Write(ref _state, (int)CloudFileSystemLifecycleState.Stopping);
+                _contentConfirmationStopping.Cancel();
             }
-
-            Volatile.Write(ref _state, (int)CloudFileSystemLifecycleState.Stopping);
-        }
-        finally
-        {
-            _lifecycleGate.Release();
-        }
-
-        Task operationsDrained = Volatile.Read(ref _activeOperations) == 0
-            ? Task.CompletedTask
-            : Volatile.Read(ref _operationsDrained)?.Task ?? Task.CompletedTask;
-        await operationsDrained.ConfigureAwait(false);
-
-        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            if (LifecycleState is CloudFileSystemLifecycleState.Disposed)
+            finally
             {
-                return;
+                _lifecycleGate.Release();
             }
 
             IReadOnlyList<Exception> failures = await DisposeOwnedResourcesAsync()
                 .ConfigureAwait(false);
-            if (failures.Count == 0)
+            await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+            try
             {
-                Volatile.Write(ref _state, (int)CloudFileSystemLifecycleState.Disposed);
-                GC.SuppressFinalize(this);
+                if (failures.Count == 0)
+                {
+                    _contentConfirmationStopping.Dispose();
+                    Volatile.Write(ref _state, (int)CloudFileSystemLifecycleState.Disposed);
+                    GC.SuppressFinalize(this);
+                }
+            }
+            finally
+            {
+                _lifecycleGate.Release();
             }
 
             if (failures.Count == 1)
@@ -380,7 +442,7 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         }
         finally
         {
-            _lifecycleGate.Release();
+            _disposalGate.Release();
         }
     }
 
@@ -388,6 +450,10 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         CloudItem item,
         CancellationToken cancellationToken)
     {
+        if (s_protectedLocalContext.Value is { } protectedContext)
+        {
+            return await protectedContext.InspectItemAsync(item, cancellationToken).ConfigureAwait(false);
+        }
         using CloudFileSystemOperationLease operation = await AcquireOperationAsync(
             [CloudItemOperationScope.Exact(item.FullPath)],
             cancellationToken).ConfigureAwait(false);
@@ -405,15 +471,24 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
 
     private async ValueTask<CloudFileSystemOperationLease> AcquireOperationCoreAsync(
         IEnumerable<CloudItemOperationScope> scopes,
+        bool allowLocalChangeDrain = false,
+        bool protectNamespace = true,
         CancellationToken cancellationToken = default)
     {
+        RejectProtectedLocalReentry();
         ArgumentNullException.ThrowIfNull(scopes);
         IReadOnlyList<CloudItemOperationScope> requestedScopes = scopes.ToArray();
         ICloudStateStore stateStore;
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            EnsureStarted();
+            // Only the owned feed receives this internal admission path. Public operations
+            // remain rejected in Stopping, while accepted notifications retain path exclusion
+            // and a store-lifetime lease until the feed has completely drained.
+            if (!allowLocalChangeDrain || LifecycleState != CloudFileSystemLifecycleState.Stopping || _stateStore is null)
+            {
+                EnsureStarted();
+            }
             CloudFileSystemOperationLease? currentContext = _operationContext.Value;
             if (currentContext is not null &&
                 currentContext.Owner is not null &&
@@ -428,9 +503,9 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                         this,
                         stateStore,
                         pathLease: null,
-                        pathHandleLease: CloudPathHandleLease.OpenParentChains(
+                        pathHandleLease: protectNamespace ? CloudPathHandleLease.OpenParentChains(
                             SyncRootPath,
-                            requestedScopes.Select(static scope => scope.Path)),
+                            requestedScopes.Select(static scope => scope.Path)) : null,
                         scopes: []);
                 }
                 catch
@@ -461,12 +536,14 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
             CloudItemOperationCoordinator.CloudItemOperationPathLease pathLease =
                 await _operationCoordinator.AcquireAsync(requestedScopes, cancellationToken)
                     .ConfigureAwait(false);
-            CloudPathHandleLease pathHandleLease;
+            CloudPathHandleLease? pathHandleLease;
             try
             {
-                pathHandleLease = CloudPathHandleLease.OpenParentChains(
+                // Advisory attribute observations need facade ordering and store lifetime,
+                // but must not deny external renames while awaiting journal persistence.
+                pathHandleLease = protectNamespace ? CloudPathHandleLease.OpenParentChains(
                     SyncRootPath,
-                    requestedScopes.Select(static scope => scope.Path));
+                    requestedScopes.Select(static scope => scope.Path)) : null;
             }
             catch
             {
@@ -492,7 +569,7 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         ICloudStateStore stateStore,
         CancellationToken cancellationToken)
     {
-        LocalCloudItemInspection local = CloudItemInspector.Inspect(item.FullPath, item.Kind);
+        LocalCloudItemInspection local = CloudItemInspector.Inspect(item.FullPath, item.Kind, item.SyncRootPath);
         await using ICloudStateTransaction transaction = await stateStore
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -507,7 +584,11 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
                 $"{item.Kind.ToString().ToLowerInvariant()}.");
         }
 
-        return new CloudItemSnapshot(
+        return CreateSnapshot(item, local, durableState);
+    }
+
+    internal static CloudItemSnapshot CreateSnapshot(CloudItem item, LocalCloudItemInspection local, CloudItemState? durableState) =>
+        new(
             item.Kind,
             local.Exists,
             local.Attributes,
@@ -527,8 +608,8 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
             local.PropertyDataSize,
             local.PlaceholderIdentity,
             durableState,
-            DateTimeOffset.UtcNow);
-    }
+            DateTimeOffset.UtcNow,
+            local.LocalBinding);
 
     private void EnsureStarted()
     {
@@ -568,35 +649,29 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
 
         if (localChangeFeed is not null)
         {
-            bool disposed = false;
             try
             {
                 await localChangeFeed.DisposeAsync().ConfigureAwait(false);
-                disposed = true;
             }
             catch (Exception exception)
             {
                 (failures ??= []).Add(exception);
-                if (!localChangeFeed.DisposeCompletion.IsCompleted)
-                {
-                    // The feed may still be draining a journal transaction. Its owner must keep
-                    // the state store alive until the deferred completion callback runs.
-                    lock (_localChangeFeedGate)
-                    {
-                        _localChangeFeed ??= localChangeFeed;
-                    }
-                    return failures;
-                }
-            }
-
-            if (!disposed)
-            {
                 lock (_localChangeFeedGate)
                 {
                     _localChangeFeed ??= localChangeFeed;
                 }
+                // Keep the store available for both deferred worker completion and a durable
+                // loss-marker retry, even if the worker completed concurrently with the failure.
+                return failures;
             }
         }
+
+        // The stopped producer cannot admit more feed operations. Drain remaining facade
+        // leases before disconnecting callbacks or disposing the store they still reference.
+        Task operationsDrained = Volatile.Read(ref _activeOperations) == 0
+            ? Task.CompletedTask
+            : Volatile.Read(ref _operationsDrained)?.Task ?? Task.CompletedTask;
+        await operationsDrained.ConfigureAwait(false);
 
         if (_runtimeSession is not null)
         {
@@ -784,6 +859,10 @@ public sealed partial class CloudFileSystem : IDisposable, IAsyncDisposable
         /// </returns>
         /// <exception cref="DirectoryNotFoundException">The local root does not exist.</exception>
         /// <exception cref="InvalidOperationException">No state-store factory was configured.</exception>
+        /// <exception cref="TypeInitializationException">
+        /// A managed runtime dependency could not initialize. The original loader or initialization
+        /// failure is retained as the inner exception.
+        /// </exception>
         public CloudFileSystem Build()
         {
             if (!Directory.Exists(_syncRootPath))

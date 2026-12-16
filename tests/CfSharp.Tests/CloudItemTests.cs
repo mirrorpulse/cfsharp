@@ -5,6 +5,79 @@ namespace CfSharp.Tests;
 [SupportedOSPlatform("windows10.0.16299")]
 public sealed class CloudItemTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PathResolutionToleratesItemsDisappearingDuringLinkInspection(bool directory)
+    {
+        using TestDirectory root = new();
+        string active = Path.Combine(root.Path, "active");
+        string moved = Path.Combine(root.Path, "moved");
+        if (directory)
+        {
+            Directory.CreateDirectory(active);
+            await File.WriteAllTextAsync(Path.Combine(active, "item.txt"), "retained");
+        }
+        else
+        {
+            await File.WriteAllTextAsync(active, "retained");
+        }
+
+        using CancellationTokenSource cancellation = new();
+        using ManualResetEventSlim started = new();
+        Task mutation = Task.Run(() =>
+        {
+            started.Set();
+            while (!cancellation.IsCancellationRequested)
+            {
+                Move(active, moved);
+                Move(moved, active);
+            }
+        });
+        try
+        {
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+            string relative = directory ? "active\\item.txt" : "active";
+            for (int iteration = 0; iteration < 512; iteration++)
+            {
+                CloudItemPath resolved = CloudItemPathResolver.Resolve(root.Path, relative, allowRoot: false);
+                Assert.Equal(Path.Combine(root.Path, relative), resolved.FullPath);
+                Assert.Equal(relative, resolved.RelativePath);
+            }
+        }
+        finally
+        {
+            await cancellation.CancelAsync();
+            await mutation.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal("retained", await File.ReadAllTextAsync(directory ? Path.Combine(active, "item.txt") : active));
+
+        void Move(string source, string destination)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (directory)
+                    {
+                        Directory.Move(source, destination);
+                    }
+                    else
+                    {
+                        File.Move(source, destination);
+                    }
+                    return;
+                }
+                catch (IOException exception) when (attempt < 1000 && (exception.HResult & 0xffff) is 5 or 32)
+                {
+                    // A transient query handle may reject this particular rename. Retry
+                    // that move without hiding exceptions from the resolver under test.
+                    Thread.Sleep(1);
+                }
+            }
+        }
+    }
+
     [Fact]
     public async Task InspectionReturnsFreshImmutableFileAndRootSnapshots()
     {
@@ -24,6 +97,11 @@ public sealed class CloudItemTests
         Assert.Equal(Path.GetFullPath(filePath), file.FullPath);
         Assert.Same(fileSystem.Root.GetType(), file.Parent?.GetType());
         Assert.Equal(3, first.Length);
+        Assert.NotNull(first.LocalBinding);
+        Assert.Equal(first.LocalBinding, second.LocalBinding);
+        Assert.NotNull(rootSnapshot.LocalBinding);
+        Assert.Equal(rootSnapshot.LocalBinding.LocalFileId, rootSnapshot.LocalBinding.SyncRootFileId);
+        Assert.Equal(rootSnapshot.LocalBinding.SyncRootFileId, first.LocalBinding.SyncRootFileId);
         Assert.Equal(12, second.Length);
         Assert.Equal(3, first.Length);
         Assert.True(first.Exists);
@@ -33,6 +111,23 @@ public sealed class CloudItemTests
         Assert.True(rootSnapshot.Exists);
         Assert.Null(rootSnapshot.Length);
         Assert.Null(fileSystem.Root.Parent);
+    }
+
+    [Fact]
+    public async Task DirectoryBindingSurvivesRenameAndDistinguishesReplacement()
+    {
+        using TestDirectory root = new();
+        string sourcePath = Path.Combine(root.Path, "Source");
+        string destinationPath = Path.Combine(root.Path, "Moved");
+        Directory.CreateDirectory(sourcePath);
+        await using CloudFileSystem fileSystem = await StartAsync(root.Path, new InspectionStore());
+        CloudLocalFileBinding before = Assert.IsType<CloudLocalFileBinding>(
+            (await fileSystem.GetDirectory("Source").InspectAsync()).LocalBinding);
+        Directory.Move(sourcePath, destinationPath);
+        Assert.Equal(before, (await fileSystem.GetDirectory("Moved").InspectAsync()).LocalBinding);
+        Assert.Null((await fileSystem.GetDirectory("Source").InspectAsync()).LocalBinding);
+        Directory.CreateDirectory(sourcePath);
+        Assert.NotEqual(before, (await fileSystem.GetDirectory("Source").InspectAsync()).LocalBinding);
     }
 
     [Fact]
@@ -260,6 +355,7 @@ public sealed class CloudItemTests
 
         IReadOnlyList<CloudItem> first = await CollectAsync(
             fileSystem.Root.EnumerateLocalChildrenAsync(recursive));
+        Assert.Null((await fileSystem.GetDirectory("alias").InspectAsync()).LocalBinding);
         await File.WriteAllTextAsync(Path.Combine(root.Path, "added.txt"), "new");
         IReadOnlyList<CloudItem> second = await CollectAsync(
             fileSystem.Root.EnumerateLocalChildrenAsync(recursive));
@@ -441,7 +537,7 @@ public sealed class CloudItemTests
 
         public ICloudItemStateRepository Items => this;
 
-        public ICloudCheckpointRepository Checkpoints => throw new NotSupportedException();
+        public ICloudCheckpointRepository Checkpoints => EmptyCheckpointRepository.Instance;
 
         public ICloudOperationJournal Operations => throw new NotSupportedException();
 

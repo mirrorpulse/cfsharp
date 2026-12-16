@@ -8,10 +8,12 @@ namespace CfSharp;
 internal static class CloudPlaceholderMutationPlatform
 {
     internal static unsafe long Convert(
-        string path,
+        CloudItem item,
         CloudPlaceholderIdentity identity,
-        CloudPlaceholderConversionOptions options)
+        CloudPlaceholderConversionOptions options,
+        out CloudLocalFileBinding? binding)
     {
+        string path = item.FullPath;
         byte[] encodedIdentity = identity.Encode();
         CfOpenFileFlags openFlags = options.Dehydrate
             ? CfOpenFileFlags.Exclusive | CfOpenFileFlags.WriteAccess
@@ -22,11 +24,21 @@ internal static class CloudPlaceholderMutationPlatform
             "CloudItem.ConvertToPlaceholder.Open");
         using SafeCloudFilesProtectedHandle.CloudFilesHandleReference handle =
             protectedHandle.AcquireReference();
+        // A successful conversion can return USN zero. Take the file ID from
+        // the same protected handle that receives the identity.
+        binding = item.Kind == CloudItemKind.File
+            ? CloudLocalFileBindingPlatform.TryRead(handle.Win32Handle, item.SyncRootPath) : null;
+        return Convert(handle.Win32Handle, path, encodedIdentity, options);
+    }
+
+    internal static unsafe long Convert(nint fileHandle, string path, byte[] encodedIdentity,
+        CloudPlaceholderConversionOptions options)
+    {
         fixed (byte* identityPointer = encodedIdentity)
         {
             long operationUsn;
             int result = CfApi.CfConvertToPlaceholder(
-                handle.Win32Handle,
+                fileHandle,
                 identityPointer,
                 checked((uint)encodedIdentity.Length),
                 CreateConvertFlags(options),
@@ -47,7 +59,7 @@ internal static class CloudPlaceholderMutationPlatform
     internal static unsafe long Update(
         string path,
         CloudPlaceholderPatch patch,
-        long currentFileSize)
+        Action<nint>? beforeNativeUpdate)
     {
         byte[] identity = patch.ReplacementIdentity?.Encode() ?? [];
         CfFileRange[] ranges = patch.DehydrateRanges
@@ -57,7 +69,6 @@ internal static class CloudPlaceholderMutationPlatform
                 Length = range.ExtendsToEnd ? CfApi.EndOfFile : range.Length,
             })
             .ToArray();
-        CfFsMetadata metadata = CreateMetadata(patch.Metadata, patch.FileSize ?? currentFileSize);
         bool dehydrates = patch.DehydrateWholeFile || ranges.Length != 0;
         CfOpenFileFlags openFlags = dehydrates
             ? CfOpenFileFlags.Exclusive | CfOpenFileFlags.WriteAccess
@@ -68,10 +79,16 @@ internal static class CloudPlaceholderMutationPlatform
             "CloudItem.UpdatePlaceholder.Open");
         using SafeCloudFilesProtectedHandle.CloudFilesHandleReference handle =
             protectedHandle.AcquireReference();
+        // CF_FS_METADATA carries a length even for an attribute-only file update.
+        // Take the implicit length from the object that will receive the update.
+        long fileSize = patch.FileSize ?? (patch.Metadata?.Kind == CloudItemKind.File
+            ? WindowsFileMetadata.ReadLength(handle.Win32Handle) : 0);
+        CfFsMetadata metadata = CreateMetadata(patch.Metadata, fileSize);
         fixed (byte* identityPointer = identity)
         fixed (CfFileRange* rangesPointer = ranges)
         {
             long operationUsn = patch.ExpectedUsn ?? 0;
+            beforeNativeUpdate?.Invoke(handle.Win32Handle);
             int result = CfApi.CfUpdatePlaceholder(
                 handle.Win32Handle,
                 patch.Metadata is null ? null : &metadata,

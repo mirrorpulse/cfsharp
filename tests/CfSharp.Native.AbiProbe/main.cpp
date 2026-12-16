@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <winioctl.h>
 #include <winternl.h>
 #include <cfapi.h>
 
@@ -13,6 +14,30 @@ int main()
     // Windows SDK. Managed tests will compare these values with the bindings.
     std::cout << "{\n"
               << "  \"pointerSize\": " << sizeof(void*) << ",\n"
+              << "  \"overlappedSize\": " << sizeof(OVERLAPPED) << ",\n"
+              << "  \"overlappedOffsetOffset\": " << offsetof(OVERLAPPED, Offset) << ",\n"
+              << "  \"overlappedEventOffset\": " << offsetof(OVERLAPPED, hEvent) << ",\n"
+              << "  \"fileIdInfoSize\": " << sizeof(FILE_ID_INFO) << ",\n"
+              << "  \"fileIdInfoIdOffset\": " << offsetof(FILE_ID_INFO, FileId) << ",\n"
+              << "  \"fileStandardInfoSize\": " << sizeof(FILE_STANDARD_INFO) << ",\n"
+              << "  \"fileStandardInfoLengthOffset\": " << offsetof(FILE_STANDARD_INFO, EndOfFile) << ",\n"
+              << "  \"fileStandardInfoLinksOffset\": " << offsetof(FILE_STANDARD_INFO, NumberOfLinks) << ",\n"
+              << "  \"fileStandardInfoDeleteOffset\": " << offsetof(FILE_STANDARD_INFO, DeletePending) << ",\n"
+              << "  \"fileStandardInfoDirectoryOffset\": " << offsetof(FILE_STANDARD_INFO, Directory) << ",\n"
+              << "  \"fileAttributeTagInfoSize\": " << sizeof(FILE_ATTRIBUTE_TAG_INFO) << ",\n"
+              << "  \"fileDispositionInfoSize\": " << sizeof(FILE_DISPOSITION_INFO) << ",\n"
+              << "  \"fileDispositionInfoDeleteOffset\": " << offsetof(FILE_DISPOSITION_INFO, DeleteFile) << ",\n"
+              << "  \"fileRenameInfoSize\": " << sizeof(FILE_RENAME_INFO) << ",\n"
+              << "  \"fileRenameInfoRootOffset\": " << offsetof(FILE_RENAME_INFO, RootDirectory) << ",\n"
+              << "  \"fileRenameInfoLengthOffset\": " << offsetof(FILE_RENAME_INFO, FileNameLength) << ",\n"
+              << "  \"fileRenameInfoNameOffset\": " << offsetof(FILE_RENAME_INFO, FileName) << ",\n"
+              << "  \"readFileUsnDataControlCode\": " << FSCTL_READ_FILE_USN_DATA << ",\n"
+              << "  \"readFileUsnDataSize\": " << sizeof(READ_FILE_USN_DATA) << ",\n"
+              << "  \"readFileUsnDataMaxMajorVersionOffset\": " << offsetof(READ_FILE_USN_DATA, MaxMajorVersion) << ",\n"
+              << "  \"usnRecordV2UsnOffset\": " << offsetof(USN_RECORD_V2, Usn) << ",\n"
+              << "  \"usnRecordV3UsnOffset\": " << offsetof(USN_RECORD_V3, Usn) << ",\n"
+              << "  \"usnRecordV2HeaderLength\": " << offsetof(USN_RECORD_V2, FileName) << ",\n"
+              << "  \"usnRecordV3HeaderLength\": " << offsetof(USN_RECORD_V3, FileName) << ",\n"
               << "  \"cfEndOfFile\": " << CF_EOF << ",\n"
               << "  \"cfDefaultRequestKey\": " << CF_REQUEST_KEY_DEFAULT << ",\n"
               << "  \"cfMaxFileIdentityLength\": " << CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH << ",\n"

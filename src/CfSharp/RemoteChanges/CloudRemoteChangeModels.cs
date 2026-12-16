@@ -35,7 +35,7 @@ public enum CloudRemoteConflictReason
     /// <summary>Remote and local namespace moves cannot both be applied.</summary>
     Move = 2,
 
-    /// <summary>A remote deletion conflicts with local unsynchronized state.</summary>
+    /// <summary>A remote deletion requires destructive authorization or conflicts with local unsynchronized state.</summary>
     Delete = 3,
 
     /// <summary>The remote target path is occupied by an unrelated local item.</summary>
@@ -46,6 +46,31 @@ public enum CloudRemoteConflictReason
 
     /// <summary>The remote identity cannot be resolved to a required local item.</summary>
     MissingItem = 6,
+
+    /// <summary>An original remote Delete was explicitly rejected against a matching local tombstone; native completion is unproven.</summary>
+    LocalDeleteReconciliationRequired = 7,
+
+    /// <summary>An uncertain metadata write was explicitly closed after full reconciliation without certifying native success.</summary>
+    RemoteMetadataReconciliationRequired = 8,
+
+    /// <summary>The original directory move exceeds the supported recovery evidence capacity or the filesystem cannot supply the evidence.</summary>
+    /// <remarks>
+    /// The remote directory move performed no native rename. Reconcile the managed namespace
+    /// and dismiss the conflict before issuing a new remote change that can be prepared.
+    /// </remarks>
+    DirectoryMoveRecoveryUnavailable = 9,
+
+    /// <summary>An uncertain native creation was closed without certifying whether the object was created.</summary>
+    /// <remarks>Resolving or dismissing the conflict leaves the original creation identity protected from another native birth.</remarks>
+    RemoteCreationReconciliationRequired = 10,
+
+    /// <summary>An interrupted remote directory move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteDirectoryMoveReconciliationRequired = 11,
+
+    /// <summary>An interrupted remote file move was closed without certifying its native outcome.</summary>
+    /// <remarks>Requires a full local rescan. Resolving this conflict cannot issue a native rename.</remarks>
+    RemoteFileMoveReconciliationRequired = 12,
 }
 
 /// <summary>Chooses how an application resolves a durable remote/local conflict.</summary>
@@ -107,7 +132,12 @@ public sealed class CloudRemoteChange
     /// <param name="remoteRevision">New opaque revision represented by this change.</param>
     /// <param name="itemKind">Whether the remote object is a file or directory.</param>
     /// <param name="relativePath">Canonical destination path relative to the sync root.</param>
-    /// <param name="itemId">Known CfSharp item identifier, when the provider has one.</param>
+    /// <param name="itemId">
+    /// Known or explicitly requested CfSharp item identifier. A distinct upsert at a retired path
+    /// creates this identity while retaining the predecessor tombstone. A conflicting live identity
+    /// is not replaced or silently substituted. Without an ID, a matching remote identity is reused;
+    /// otherwise a new identity is allocated and retained before native creation.
+    /// </param>
     /// <param name="previousRemoteRevision">Revision expected before this change, when known.</param>
     /// <param name="previousRelativePath">Source path for a move, otherwise null.</param>
     /// <param name="length">Logical file length for a file upsert, otherwise null.</param>
@@ -445,10 +475,39 @@ public sealed record CloudRemoteApplyOptions
     public static CloudRemoteApplyOptions Default { get; } = new();
 
     /// <summary>Gets whether locally unsynchronized content is preserved by default.</summary>
+    /// <remarks>
+    /// Defaults to <see langword="true"/>. A Delete under this policy retains even a clean
+    /// file or directory and records a durable Delete conflict: user-mode share exclusion
+    /// cannot prevent concurrent attribute-only writes through native disposition.
+    /// Explicit <see cref="CloudRemoteConflictDecision.KeepRemote"/> resolution, or setting
+    /// this property to <see langword="false"/>, authorizes destructive deletion. Such
+    /// authorization does not exclude concurrent external metadata writes; object identity,
+    /// original evidence and recovery validation still apply. Other remote changes retain
+    /// their existing preservation checks. A previously prepared protected Delete without
+    /// native acceptance remains unresolved; changing this option cannot reauthorize it.
+    /// </remarks>
     public bool PreserveUnsynchronizedLocalContent { get; init; } = true;
 
-    /// <summary>Gets whether provider-generated local echoes must be suppressed.</summary>
+    /// <summary>Gets whether provider echo handling is enabled.</summary>
+    /// <remarks>
+    /// Remote metadata uses <see cref="AttributeEchoPolicy"/>. The default retains uncertain
+    /// observations behind reconciliation. Setting this to <see langword="false"/> exposes ordinary
+    /// observations and supersedes earlier attribute suppression before a metadata update or an
+    /// in-place file or directory upsert. Earlier unresolved observations still require reconciliation.
+    /// </remarks>
     public bool SuppressLocalEcho { get; init; } = true;
+
+    /// <summary>Gets the provenance policy for independent attribute notifications after remote metadata.</summary>
+    /// <remarks>
+    /// Defaults to <see cref="CloudRemoteAttributeEchoPolicy.RequireReconciliation"/>. Select
+    /// <see cref="CloudRemoteAttributeEchoPolicy.CallerCoordinated"/> only when the caller can uphold its
+    /// writer-coordination guarantee for the complete suppression lifetime. This does not acquire native
+    /// exclusion or suppress security, data or name changes. Metadata updates use this policy whenever
+    /// echo handling is enabled. In-place upserts use it when coordinated attribution is selected or
+    /// relevant attribution evidence already exists. With <see cref="SuppressLocalEcho"/> disabled,
+    /// confirmed writes expose ordinary metadata observations.
+    /// </remarks>
+    public CloudRemoteAttributeEchoPolicy AttributeEchoPolicy { get; init; } = CloudRemoteAttributeEchoPolicy.RequireReconciliation;
 
     /// <summary>Gets how long an echo-suppression record remains active.</summary>
     public TimeSpan EchoSuppressionLifetime { get; init; } = TimeSpan.FromMinutes(2);
@@ -456,16 +515,25 @@ public sealed record CloudRemoteApplyOptions
     /// <summary>
     /// Gets the number of matching local watcher observations reserved for one remote mutation.
     /// </summary>
+    /// <remarks>
+    /// Applies to path/kind suppression for other remote operations. Caller-coordinated attribute
+    /// attribution uses the declared lifetime and exact native object binding, not a notification count.
+    /// </remarks>
     public int EchoSuppressionObservationCount { get; init; } = 4;
 
     /// <summary>Gets the maximum entries one call may attempt before returning a partial result.</summary>
     public int MaximumEntries { get; init; } = 256;
 
     /// <summary>Gets the optional application conflict resolver; null means durable defer.</summary>
+    /// <remarks>
+    /// If local preservation stops a prepared creation or file move before native mutation,
+    /// its conflict is persisted for explicit resolution by conflict ID.
+    /// </remarks>
     public ICloudRemoteConflictResolver? ConflictResolver { get; init; }
 
     internal void Validate()
     {
+        if (!Enum.IsDefined(AttributeEchoPolicy)) { throw new ArgumentOutOfRangeException(nameof(AttributeEchoPolicy)); }
         if (EchoSuppressionLifetime <= TimeSpan.Zero || EchoSuppressionLifetime > TimeSpan.FromHours(1))
         {
             throw new ArgumentOutOfRangeException(
@@ -655,7 +723,11 @@ public sealed class CloudRemoteApplyResult
     /// <summary>Gets whether the caller should retry or resume the batch.</summary>
     public bool RequiresRetry { get; }
 
-    /// <summary>Gets the number of entries durably applied or already applied.</summary>
+    /// <summary>
+    /// Gets the committed entry prefix, including durable conflict outcomes. An applied batch
+    /// may contain conflicts; inspect entry outcomes and conflict identifiers before treating
+    /// every remote mutation as successful.
+    /// </summary>
     public int AppliedEntryCount { get; }
 
     /// <summary>Gets durable conflict identifiers created or reused by this call.</summary>

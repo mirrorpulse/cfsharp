@@ -27,7 +27,7 @@
       "additionalProperties": false
     },
     "configuration": { "type": "string", "const": "Release" },
-    "sourceVersion": { "type": "string", "pattern": "^0\\.[0-9]+\\.[0-9]+-preview\\.[0-9]+$" },
+    "sourceVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(?:-preview\\.[0-9]+)?$" },
     "contentRoot": { "type": "string", "const": "cfsharp" },
     "files": {
       "type": "array",

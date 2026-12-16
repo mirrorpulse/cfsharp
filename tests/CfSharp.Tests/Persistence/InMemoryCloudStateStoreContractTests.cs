@@ -55,8 +55,10 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
         ICloudStateTransaction,
         ICloudItemStateRepository,
         ICloudCheckpointRepository,
-        ICloudOperationJournal,
+        ICloudOperationJournalItemAssociationUpdates,
+        ICloudOperationJournalPaging,
         ICloudConflictRepository,
+        ICloudConflictCount,
         ICloudRemoteBatchRepository,
         ICloudEchoSuppressionRepository
     {
@@ -106,8 +108,12 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
             CancellationToken cancellationToken = default)
         {
             CheckActive(cancellationToken);
-            CloudItemState? item = _state.Items.Values.SingleOrDefault(candidate =>
-                string.Equals(candidate.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase));
+            CloudItemState? item = _state.Items.Values.Where(candidate =>
+                    string.Equals(candidate.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(candidate => candidate.IsTombstone)
+                .ThenByDescending(candidate => candidate.UpdatedAt)
+                .ThenBy(candidate => candidate.ItemId.ToString("D"), StringComparer.Ordinal)
+                .FirstOrDefault();
             return ValueTask.FromResult(item);
         }
 
@@ -148,6 +154,12 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
         {
             CheckActive(cancellationToken);
             ArgumentNullException.ThrowIfNull(item);
+            if (_state.Items.Values.Any(existing => existing.ItemId != item.ItemId &&
+                (existing.RemoteId == item.RemoteId || (!existing.IsTombstone && !item.IsTombstone &&
+                    string.Equals(existing.RelativePath, item.RelativePath, StringComparison.OrdinalIgnoreCase)))))
+            {
+                throw new InvalidOperationException("Another item owns the remote identity or live path.");
+            }
             _state.Items[item.ItemId] = item;
             return ValueTask.CompletedTask;
         }
@@ -248,6 +260,33 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
             return ValueTask.FromResult(operations);
         }
 
+        public ValueTask<long> GetHighWaterSequenceAsync(CancellationToken cancellationToken = default)
+        {
+            CheckActive(cancellationToken);
+            return ValueTask.FromResult(_state.Operations.Values.Select(row => row.Sequence).DefaultIfEmpty().Max());
+        }
+
+        public ValueTask<CloudOperationJournalPage> ReadPageAsync(
+            long afterSequence, long throughSequence, int limit, CancellationToken cancellationToken = default)
+        {
+            CheckActive(cancellationToken);
+            ArgumentOutOfRangeException.ThrowIfNegative(afterSequence);
+            ArgumentOutOfRangeException.ThrowIfLessThan(throughSequence, afterSequence);
+            ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 4096);
+            CloudOperationJournalEntry[] rows = _state.Operations.Values
+                .Where(row => row.Sequence > afterSequence && row.Sequence <= throughSequence)
+                .OrderBy(row => row.Sequence).Take(limit + 1).ToArray();
+            bool more = rows.Length > limit;
+            if (more)
+            {
+                rows = rows[..limit];
+            }
+
+            return ValueTask.FromResult(new CloudOperationJournalPage(rows,
+                rows.Length == 0 ? throughSequence : rows[^1].Sequence, more));
+        }
+
         public ValueTask<IReadOnlyList<CloudOperationJournalEntry>> ListByItemIdAsync(
             Guid itemId,
             int maximumCount,
@@ -298,6 +337,12 @@ public sealed class InMemoryCloudStateStoreContractTests : CloudStateStoreContra
             CheckActive(cancellationToken);
             _state.Conflicts.TryGetValue(conflictId, out CloudConflictState? conflict);
             return ValueTask.FromResult(conflict);
+        }
+
+        ValueTask<long> ICloudConflictCount.CountAsync(CancellationToken cancellationToken)
+        {
+            CheckActive(cancellationToken);
+            return ValueTask.FromResult((long)_state.Conflicts.Count);
         }
 
         ValueTask<IReadOnlyList<CloudConflictState>> ICloudConflictRepository.ListAsync(

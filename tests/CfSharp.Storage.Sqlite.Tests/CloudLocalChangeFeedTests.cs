@@ -1,6 +1,6 @@
 namespace CfSharp.Storage.Sqlite.Tests;
 
-public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
+public sealed partial class CloudLocalChangeFeedTests : IAsyncLifetime
 {
     private string _temporaryDirectory = null!;
     private string _syncRootPath = null!;
@@ -9,7 +9,7 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
     public Task InitializeAsync()
     {
         _temporaryDirectory = Path.Combine(
-            Path.GetTempPath(),
+            Environment.GetEnvironmentVariable("CFSHARP_TEST_TEMP_ROOT") ?? Path.GetTempPath(),
             "CfSharp-local-feed-tests",
             Guid.NewGuid().ToString("N"));
         _syncRootPath = Path.Combine(_temporaryDirectory, "sync-root");
@@ -34,6 +34,52 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
         byte[] payload = [0xff, 0xff, 0xff, 0xff, 0x7f];
 
         Assert.Throws<InvalidOperationException>(() => LocalChangePayload.Decode(payload));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConversionRefreshDoesNotConsumeTheLastNotificationSlot(bool overflow)
+    {
+        await using ICloudStateStore store = await OpenStoreAsync();
+        RaceStore paused = new(store);
+        FakeSource source = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (CloudLocalChangeFeed feed = CloudLocalChangeFeed.CreateForTesting(
+            _syncRootPath, paused, new() { BufferCapacity = 1 }, source))
+        {
+            await feed.StartAsync(deadline.Token);
+            paused.BeforeCommit = () =>
+            {
+                entered.TrySetResult();
+                return new ValueTask(resume.Task);
+            };
+            try
+            {
+                await source.EmitAsync(new(LocalChangeSourceAction.Created, "first.txt"));
+                await entered.Task.WaitAsync(deadline.Token);
+                // Let the refresh exhaust its wait budget with the first event
+                // still in flight. The only buffer slot must remain available.
+                await feed.AdvanceReadWindowsAsync(deadline.Token).AsTask().WaitAsync(deadline.Token);
+                await source.EmitAsync(new(LocalChangeSourceAction.Created, "second.txt"));
+                if (overflow) { await source.EmitAsync(new(LocalChangeSourceAction.Created, "third.txt")); }
+            }
+            finally { resume.TrySetResult(); }
+        }
+
+        await using CloudLocalChangeFeed restarted = CreateFeed(store, new FakeSource());
+        await restarted.StartAsync(deadline.Token);
+        CloudLocalChangeBatch batch = await restarted.ReadBatchAsync(deadline.Token);
+        if (overflow)
+        {
+            Assert.True(batch.RequiresFullRescan);
+            await AcknowledgePersistedRescanAsync(restarted);
+            batch = await restarted.ReadBatchAsync(deadline.Token);
+        }
+        Assert.False(batch.RequiresFullRescan);
+        Assert.Equal(["first.txt", "second.txt"], batch.Changes.Select(change => change.RelativePath));
     }
 
     [Fact]
@@ -89,7 +135,7 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
         CloudLocalChangeBatch rescan = await feed.ReadBatchAsync();
         Assert.True(rescan.RequiresFullRescan);
         Assert.Empty(rescan.Changes);
-        await feed.AcknowledgeFullRescanAsync();
+        await AcknowledgePersistedRescanAsync(feed);
 
         await source.EmitAsync(new(LocalChangeSourceAction.Created, "after-rescan.txt"));
         CloudLocalChangeBatch afterRescan = await feed.ReadBatchAsync();
@@ -109,6 +155,7 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
                 CloudStateOperationKind.ContentUpdate,
                 "provider.txt",
                 DateTimeOffset.UtcNow.AddMinutes(1));
+            await File.WriteAllTextAsync(Path.Combine(_syncRootPath, "provider.txt"), "provider update");
             await source.EmitAsync(new(LocalChangeSourceAction.Modified, "provider.txt"));
             await Task.Delay(50);
             await using ICloudStateTransaction transaction = await store.BeginTransactionAsync();
@@ -133,44 +180,56 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
         await using CloudLocalChangeFeed feed = CreateFeed(store, source);
         await feed.StartAsync();
 
+        await File.WriteAllTextAsync(Path.Combine(_syncRootPath, "replayed.txt"), "provider update");
+        await source.EmitAsync(new(LocalChangeSourceAction.Created, "replayed.txt"));
+        CloudLocalChange created = Assert.Single((await feed.ReadBatchAsync()).Changes);
+        Guid itemId = Assert.IsType<Guid>(created.ItemId);
+        await feed.AcknowledgeAsync([created.OperationId]);
         await feed.SuppressProviderEchoAsync(
             CloudStateOperationKind.ContentUpdate,
             "replayed.txt",
             DateTimeOffset.UtcNow.AddMinutes(1),
-            itemId: null,
+            itemId,
             previousRelativePath: null,
             expectedObservationCount: 2);
         await source.EmitAsync(new(LocalChangeSourceAction.Modified, "replayed.txt"));
         await source.EmitAsync(new(LocalChangeSourceAction.Modified, "replayed.txt"));
-        await WaitForJournalStateAsync(store, expectedOperations: 0, expectedSuppressions: 0);
+        // Suppressed observations produce no journal row to await. The public drain boundary
+        // establishes completion without racing a polling deadline against worker scheduling.
+        await feed.DisposeAsync();
 
         await using (ICloudStateTransaction transaction = await store.BeginTransactionAsync())
         {
             Assert.Empty(await transaction.Operations.ListAsync(10));
             Assert.Empty(await transaction.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow));
+            LocalChangeCheckpoint checkpoint = LocalChangeCheckpoint.Decode(
+                (await transaction.Checkpoints.GetAsync(CloudLocalChangeFeed.CheckpointName))!.Value);
+            Assert.Equal(3, checkpoint.Observation);
+            Assert.False(checkpoint.RequiresFullRescan);
             await transaction.RollbackAsync();
         }
 
-        await source.EmitAsync(new(LocalChangeSourceAction.Modified, "replayed.txt"));
-        await WaitForJournalStateAsync(store, expectedOperations: 1, expectedSuppressions: 0);
-        await using (ICloudStateTransaction afterBudget = await store.BeginTransactionAsync())
-        {
-            Assert.Single(await afterBudget.Operations.ListAsync(10));
-            await afterBudget.RollbackAsync();
-        }
+        FakeSource restartedSource = new();
+        await using CloudLocalChangeFeed restarted = CreateFeed(store, restartedSource);
+        await restarted.StartAsync();
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+        await restartedSource.EmitAsync(new(LocalChangeSourceAction.Modified, "replayed.txt"));
+        CloudLocalChangeBatch afterBudget = await restarted.ReadBatchAsync(timeout.Token);
+        Assert.Equal(CloudLocalChangeKind.ContentUpdate, Assert.Single(afterBudget.Changes).Kind);
+        Assert.False(afterBudget.RequiresFullRescan);
 
-        await feed.AcknowledgeAsync(
-            (await feed.ReadBatchAsync()).Changes.Select(change => change.OperationId));
-        await feed.SuppressProviderEchoAsync(
+        await restarted.AcknowledgeAsync(afterBudget.Changes.Select(change => change.OperationId), timeout.Token);
+        await restarted.SuppressProviderEchoAsync(
             CloudStateOperationKind.ContentUpdate,
             "kind-sensitive.txt",
             DateTimeOffset.UtcNow.AddMinutes(1));
-        await source.EmitAsync(new(LocalChangeSourceAction.Created, "kind-sensitive.txt"));
-        await WaitForJournalStateAsync(store, expectedOperations: 1, expectedSuppressions: 1);
+        await restartedSource.EmitAsync(new(LocalChangeSourceAction.Created, "kind-sensitive.txt"));
+        Assert.Equal(CloudLocalChangeKind.Create, Assert.Single((await restarted.ReadBatchAsync(timeout.Token)).Changes).Kind);
         await using ICloudStateTransaction kindMismatch = await store.BeginTransactionAsync();
         CloudOperationJournalEntry kindSensitiveOperation = Assert.Single(
             await kindMismatch.Operations.ListAsync(10));
         Assert.Equal(CloudStateOperationKind.Create, kindSensitiveOperation.Kind);
+        Assert.Equal(1, Assert.Single(await kindMismatch.EchoSuppressions.ListActiveAsync(DateTimeOffset.UtcNow)).RemainingObservations);
         await kindMismatch.RollbackAsync();
     }
 
@@ -214,25 +273,43 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
         await source.EmitAsync(new(LocalChangeSourceAction.Created, "..\\outside.txt"));
         CloudLocalChangeBatch invalidPath = await feed.ReadBatchAsync();
         Assert.True(invalidPath.RequiresFullRescan);
-        await feed.AcknowledgeFullRescanAsync();
+        await AcknowledgePersistedRescanAsync(feed);
 
         await source.EmitAsync(new(LocalChangeSourceAction.Overflow, string.Empty));
         CloudLocalChangeBatch overflow = await feed.ReadBatchAsync();
         Assert.True(overflow.RequiresFullRescan);
     }
 
-    [Fact]
-    public async Task DuplicateNotificationsAreCoalescedUntilAcknowledgement()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AcknowledgingDeliveredSnapshotPreservesLaterObservations(
+        bool initiallyCreated)
     {
         await using ICloudStateStore store = await OpenStoreAsync();
         FakeSource source = new();
-        await using CloudLocalChangeFeed feed = CreateFeed(store, source);
-        await feed.StartAsync();
+        Guid laterOperation;
+        await using (CloudLocalChangeFeed feed = CreateFeed(store, source))
+        {
+            await feed.StartAsync();
+            await source.EmitAsync(new(initiallyCreated ? LocalChangeSourceAction.Created : LocalChangeSourceAction.Modified, "same.txt"));
+            CloudLocalChange delivered = Assert.Single((await feed.ReadBatchAsync()).Changes);
 
-        await source.EmitAsync(new(LocalChangeSourceAction.Modified, "same.txt"));
-        await source.EmitAsync(new(LocalChangeSourceAction.Modified, "same.txt"));
-        CloudLocalChangeBatch batch = await feed.ReadBatchAsync();
-        Assert.Single(batch.Changes);
+            await source.EmitAsync(new(LocalChangeSourceAction.Modified, "same.txt"));
+            await WaitForJournalStateAsync(store, expectedOperations: 2, expectedSuppressions: 0);
+            await feed.AcknowledgeAsync([delivered.OperationId]);
+            CloudLocalChange later = Assert.Single((await feed.ReadBatchAsync()).Changes);
+            Assert.NotEqual(delivered.OperationId, later.OperationId);
+            Assert.Equal(CloudLocalChangeKind.ContentUpdate, later.Kind);
+            laterOperation = later.OperationId;
+            await feed.AcknowledgeAsync([delivered.OperationId]);
+        }
+
+        await using CloudLocalChangeFeed restarted = CreateFeed(store, new FakeSource());
+        await restarted.StartAsync();
+        Assert.Equal(laterOperation, Assert.Single((await restarted.ReadBatchAsync()).Changes).OperationId);
+        await restarted.AcknowledgeAsync([laterOperation]);
+        await WaitForJournalStateAsync(store, expectedOperations: 0, expectedSuppressions: 0);
     }
 
     [Fact]
@@ -255,6 +332,7 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
 
         await using ICloudStateStore store = await OpenStoreAsync();
         int acknowledged = 0;
+        CloudLocalChange[] retainedBeforeRestart;
         FakeSource source = new();
         await using (CloudLocalChangeFeed feed = CloudLocalChangeFeed.CreateForTesting(
             _syncRootPath,
@@ -273,6 +351,28 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
             Assert.NotEmpty(batch.Changes);
             acknowledged = batch.Changes.Count;
             await feed.AcknowledgeAsync(batch.Changes.Select(change => change.OperationId), timeout.Token);
+
+            // This test verifies bounded durable replay, not a five-second flush of a queued
+            // burst. Observe the finite committed boundary before closing the first runtime.
+            using CancellationTokenSource persistenceTimeout = new(TimeSpan.FromSeconds(30));
+            CloudLocalChangeScan scan;
+            do
+            {
+                scan = await feed.BeginScanAsync(persistenceTimeout.Token);
+                Assert.False(scan.RequiresFullRescan);
+                if (scan.ThroughSequence < eventsBeforeRestart)
+                {
+                    await Task.Delay(10, persistenceTimeout.Token);
+                }
+            }
+            while (scan.ThroughSequence < eventsBeforeRestart);
+
+            Assert.Equal(eventsBeforeRestart, scan.ThroughSequence);
+            CloudLocalChangePage retained = await feed.ReadPageAsync(scan, 0, eventCount, persistenceTimeout.Token);
+            Assert.False(retained.RequiresFullRescan);
+            Assert.False(retained.HasMore);
+            retainedBeforeRestart = retained.Changes.ToArray();
+            Assert.Equal(eventsBeforeRestart - acknowledged, retainedBeforeRestart.Length);
         }
 
         FakeSource restartedSource = new();
@@ -282,6 +382,12 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
             options,
             restartedSource);
         await restarted.StartAsync();
+        CloudLocalChangePage replayed = await restarted.ReadPageAsync(await restarted.BeginScanAsync(), 0, eventCount);
+        Assert.False(replayed.RequiresFullRescan);
+        Assert.Equal(retainedBeforeRestart.Select(change => (change.OperationId, change.Sequence, change.Kind,
+            change.ItemId, change.RelativePath, change.PreviousRelativePath, change.IsDirectory, change.ObservedAt)),
+            replayed.Changes.Select(change => (change.OperationId, change.Sequence, change.Kind,
+                change.ItemId, change.RelativePath, change.PreviousRelativePath, change.IsDirectory, change.ObservedAt)));
         for (int index = eventsBeforeRestart; index < eventCount; index++)
         {
             await restartedSource.EmitAsync(new(LocalChangeSourceAction.Created, paths[index]));
@@ -318,6 +424,8 @@ public sealed class CloudLocalChangeFeedTests : IAsyncLifetime
     private sealed class FakeSource : ILocalChangeSource
     {
         private Func<LocalChangeSourceEvent, ValueTask>? _handler;
+
+        public ValueTask<bool> AdvanceReadWindowsAsync() => ValueTask.FromResult(true);
 
         public Task StartAsync(
             Func<LocalChangeSourceEvent, ValueTask> eventHandler,

@@ -1,25 +1,32 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Text;
 using Microsoft.Data.Sqlite;
+using SQLitePCL;
 
 namespace CfSharp.Storage.Sqlite;
 
 internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
 {
+    internal const string CheckpointPrefixRangeSql = """
+        SELECT name, value, updated_at_ticks
+        FROM checkpoints
+        WHERE name >= $prefix AND name < $upper
+        ORDER BY name COLLATE BINARY;
+        """;
+
     private readonly SqliteConnection _connection;
-    private readonly SqliteTransaction _transaction;
     private readonly string _databasePath;
-    private readonly Action _completed;
+    private readonly Action<Exception?>? _completed;
     private int _terminal;
 
-    internal SqliteCloudStateTransaction(
+    private SqliteCloudStateTransaction(
         SqliteConnection connection,
-        SqliteTransaction transaction,
         string databasePath,
-        Action completed)
+        Action<Exception?>? completed)
     {
         _connection = connection;
-        _transaction = transaction;
         _databasePath = databasePath;
         _completed = completed;
         Items = new ItemRepository(this);
@@ -42,6 +49,22 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
 
     public ICloudEchoSuppressionRepository EchoSuppressions { get; }
 
+    internal static async ValueTask<SqliteCloudStateTransaction> BeginAsync(
+        SqliteConnection connection,
+        string databasePath,
+        Action<Exception?>? completed,
+        CancellationToken cancellationToken)
+    {
+        // This connection runs one immediate transaction at a time. Use SQLite's native
+        // transaction state so a failed COMMIT that SQLite already rolled back cannot leave a
+        // stale Microsoft.Data.Sqlite transaction object attached to the reusable connection.
+        await ExecuteBoundaryAsync(connection, "BEGIN IMMEDIATE;", cancellationToken).ConfigureAwait(false);
+        return new SqliteCloudStateTransaction(connection, databasePath, completed);
+    }
+
+    internal static bool IsNativeTransactionActive(SqliteConnection connection) =>
+        connection.Handle is { } handle && raw.sqlite3_get_autocommit(handle) == 0;
+
     public async ValueTask CommitAsync(CancellationToken cancellationToken = default)
     {
         CheckActive(cancellationToken);
@@ -50,11 +73,11 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
             // Once the pre-commit cancellation check passed, COMMIT must run to an
             // unambiguous terminal point. A caller token racing this statement could otherwise
             // report cancellation after SQLite had already committed.
-            await _transaction.CommitAsync(CancellationToken.None).ConfigureAwait(false);
+            await ExecuteBoundaryAsync(_connection, "COMMIT;", CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception exception)
         {
-            await RollBackAfterFailureAsync().ConfigureAwait(false);
+            // Preserve the original COMMIT error. Any unfinished rollback also fences the store.
             _ = await CompleteAsync().ConfigureAwait(false);
             if (exception is OperationCanceledException)
             {
@@ -70,9 +93,7 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
         Exception? cleanupFailure = await CompleteAsync().ConfigureAwait(false);
         if (cleanupFailure is not null)
         {
-            Trace.TraceError(
-                "CfSharp SQLite transaction committed, but cleanup failed: {0}",
-                cleanupFailure);
+            ReportCleanupFailure(cleanupFailure, committed: true);
         }
     }
 
@@ -80,30 +101,7 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
     {
         CheckActive(cancellationToken);
 
-        Exception? rollbackFailure = null;
-        try
-        {
-            await _transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            rollbackFailure = exception;
-        }
-
-        Exception? cleanupFailure = await CompleteAsync().ConfigureAwait(false);
-        if (cleanupFailure is not null)
-        {
-            rollbackFailure = rollbackFailure is null
-                ? cleanupFailure
-                : new AggregateException(rollbackFailure, cleanupFailure);
-        }
-
-        if (rollbackFailure is OperationCanceledException)
-        {
-            throw rollbackFailure;
-        }
-
-        if (rollbackFailure is not null)
+        if (await CompleteAsync().ConfigureAwait(false) is { } rollbackFailure)
         {
             throw SqliteSchema.TranslateFailure(
                 _databasePath,
@@ -114,47 +112,44 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
 
     public async ValueTask DisposeAsync()
     {
-        if (Volatile.Read(ref _terminal) != 0)
-        {
-            return;
-        }
-
-        Exception? rollbackFailure = null;
-        try
-        {
-            await _transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            rollbackFailure = exception;
-        }
-
-        Exception? cleanupFailure = await CompleteAsync().ConfigureAwait(false);
-        if (cleanupFailure is not null)
-        {
-            rollbackFailure = rollbackFailure is null
-                ? cleanupFailure
-                : new AggregateException(rollbackFailure, cleanupFailure);
-        }
-
-        if (rollbackFailure is not null)
+        if (await CompleteAsync().ConfigureAwait(false) is { } rollbackFailure)
         {
             // DisposeAsync is commonly running while another exception is already unwinding
             // an await-using scope. Do not mask that business failure with best-effort rollback
             // or connection cleanup diagnostics; explicit RollbackAsync remains available when
             // callers need a surfaced rollback result.
-            Trace.TraceError(
-                "CfSharp SQLite transaction disposal cleanup failed for '{0}': {1}",
-                _databasePath,
-                rollbackFailure);
+            ReportCleanupFailure(rollbackFailure, committed: false);
         }
+    }
+
+    private void ReportCleanupFailure(Exception failure, bool committed)
+    {
+        try { WriteCleanupDiagnostic(_databasePath, failure, committed); }
+        catch (Exception diagnosticFailure) when (diagnosticFailure is not OutOfMemoryException)
+        {
+            // Completion already fenced any unfinished native transaction. Optional tracing
+            // must neither turn a committed transaction into failure nor mask an unwinding error.
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WriteCleanupDiagnostic(string databasePath, Exception failure, bool committed)
+    {
+        // Keep the Trace reference out of normal transaction JIT compilation. Its assembly
+        // may be inaccessible under an impersonated MSIX identity, even if no error occurs.
+        Trace.TraceError(committed ? "CfSharp SQLite transaction committed, but cleanup failed: {1}" :
+            "CfSharp SQLite transaction disposal cleanup failed for '{0}': {1}", databasePath, failure);
     }
 
     internal SqliteCommand CreateCommand(string commandText, CancellationToken cancellationToken)
     {
         CheckActive(cancellationToken);
+        if (!IsNativeTransactionActive(_connection))
+        {
+            throw new InvalidOperationException("SQLite already rolled back this transaction.");
+        }
+
         SqliteCommand command = _connection.CreateCommand();
-        command.Transaction = _transaction;
         command.CommandText = commandText;
         return command;
     }
@@ -193,16 +188,11 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
         }
     }
 
-    private async ValueTask RollBackAfterFailureAsync()
+    private static async Task ExecuteBoundaryAsync(SqliteConnection connection, string sql, CancellationToken cancellationToken)
     {
-        try
-        {
-            await _transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // The original commit failure is more actionable and retains the SQLite result code.
-        }
+        await using SqliteCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private async ValueTask<Exception?> CompleteAsync()
@@ -212,40 +202,33 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
             return null;
         }
 
-        List<Exception>? failures = null;
+        Exception? cleanupFailure = null;
         try
         {
-            try
+            if (IsNativeTransactionActive(_connection))
             {
-                await _transaction.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                (failures ??= []).Add(exception);
-            }
-
-            try
-            {
-                await _connection.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                (failures ??= []).Add(exception);
+                await ExecuteBoundaryAsync(_connection, "ROLLBACK;", CancellationToken.None).ConfigureAwait(false);
             }
         }
-        finally
+        catch (Exception exception)
         {
-            try
-            {
-                _completed();
-            }
-            catch (Exception exception)
-            {
-                (failures ??= []).Add(exception);
-            }
+            cleanupFailure = exception;
         }
 
-        return failures is null ? null : new AggregateException(failures);
+        Exception? unfinished = IsNativeTransactionActive(_connection)
+            ? cleanupFailure ?? new InvalidOperationException("SQLite still has an active transaction after rollback.")
+            : null;
+        cleanupFailure ??= unfinished;
+        try
+        {
+            _completed?.Invoke(unfinished);
+        }
+        catch (Exception exception)
+        {
+            cleanupFailure = cleanupFailure is null ? exception : new AggregateException(cleanupFailure, exception);
+        }
+
+        return cleanupFailure;
     }
 
     private sealed class ItemRepository : ICloudItemStateRepository
@@ -285,7 +268,8 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
         {
             ArgumentNullException.ThrowIfNull(relativePath);
             return GetSingleAsync(
-                SelectColumns + " WHERE relative_path = $value COLLATE CFSHARP_UNICODE_NOCASE;",
+                SelectColumns + " WHERE relative_path = $value COLLATE CFSHARP_UNICODE_NOCASE " +
+                "ORDER BY is_tombstone, updated_at_ticks DESC, item_id LIMIT 1;",
                 relativePath,
                 cancellationToken);
         }
@@ -462,18 +446,24 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(namePrefix);
+            // The BINARY key is ordered by UTF-8 bytes. ASCII protocol prefixes
+            // have a simple exclusive upper bound and can seek directly to their range.
+            string? upper = namePrefix.Length != 0 && Ascii.IsValid(namePrefix) && !namePrefix.Contains('\0')
+                ? string.Concat(namePrefix.AsSpan(0, namePrefix.Length - 1), ((char)(namePrefix[^1] + 1)).ToString())
+                : null;
             return await _owner.ExecuteAsync(
                 async token =>
                 {
                     await using SqliteCommand command = _owner.CreateCommand(
-                        """
+                        upper is null ? """
                         SELECT name, value, updated_at_ticks
                         FROM checkpoints
                         WHERE substr(name, 1, length($prefix)) = $prefix
                         ORDER BY name COLLATE BINARY;
-                        """,
+                        """ : CheckpointPrefixRangeSql,
                         token);
                     command.Parameters.AddWithValue("$prefix", namePrefix);
+                    if (upper is not null) { command.Parameters.AddWithValue("$upper", upper); }
                     await using SqliteDataReader reader = await command
                         .ExecuteReaderAsync(token)
                         .ConfigureAwait(false);
@@ -532,7 +522,7 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
         }
     }
 
-    private sealed class OperationRepository : ICloudOperationJournal
+    private sealed class OperationRepository : ICloudOperationJournalItemAssociationUpdates, ICloudOperationJournalPaging
     {
         private const string SelectColumns = """
             SELECT operation_id, kind, item_id, payload, created_at_ticks,
@@ -633,6 +623,56 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
                     return (IReadOnlyList<CloudOperationJournalEntry>)operations;
                 },
                 "The SQLite operation journal could not be listed.",
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask<long> GetHighWaterSequenceAsync(CancellationToken cancellationToken = default) =>
+            await _owner.ExecuteAsync(
+                async token =>
+                {
+                    await using SqliteCommand command = _owner.CreateCommand(
+                        "SELECT COALESCE(MAX(sequence), 0) FROM operations;", token);
+                    return Convert.ToInt64(await command.ExecuteScalarAsync(token).ConfigureAwait(false), CultureInfo.InvariantCulture);
+                },
+                "The SQLite journal boundary could not be read.",
+                cancellationToken).ConfigureAwait(false);
+
+        public async ValueTask<CloudOperationJournalPage> ReadPageAsync(
+            long afterSequence,
+            long throughSequence,
+            int limit,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(afterSequence);
+            ArgumentOutOfRangeException.ThrowIfLessThan(throughSequence, afterSequence);
+            ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, 4096);
+            return await _owner.ExecuteAsync(
+                async token =>
+                {
+                    // The extra row is only a continuation probe. Do not deliver it or advance
+                    // the cursor past it: callers must be able to reach it after an ACK hole.
+                    await using SqliteCommand command = _owner.CreateCommand(
+                        SelectColumns + " WHERE sequence > $after AND sequence <= $through ORDER BY sequence LIMIT $count;", token);
+                    command.Parameters.AddWithValue("$after", afterSequence);
+                    command.Parameters.AddWithValue("$through", throughSequence);
+                    command.Parameters.AddWithValue("$count", limit + 1);
+                    await using SqliteDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                    List<CloudOperationJournalEntry> rows = [];
+                    while (await reader.ReadAsync(token).ConfigureAwait(false))
+                    {
+                        rows.Add(ReadOperation(reader));
+                    }
+
+                    bool hasMore = rows.Count > limit;
+                    if (hasMore)
+                    {
+                        rows.RemoveAt(rows.Count - 1);
+                    }
+
+                    return new CloudOperationJournalPage(rows, rows.Count == 0 ? throughSequence : rows[^1].Sequence, hasMore);
+                },
+                "The SQLite journal page could not be read.",
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -746,7 +786,7 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
                 reader.GetInt64(7));
     }
 
-    private sealed class ConflictRepository : ICloudConflictRepository
+    private sealed class ConflictRepository : ICloudConflictRepository, ICloudConflictCount
     {
         private const string SelectColumns = """
             SELECT conflict_id, item_id, kind, payload, created_at_ticks
@@ -779,6 +819,18 @@ internal sealed class SqliteCloudStateTransaction : ICloudStateTransaction
                 },
                 "The SQLite conflict could not be read.",
                 cancellationToken).ConfigureAwait(false);
+
+        public ValueTask<long> CountAsync(CancellationToken cancellationToken = default) =>
+            _owner.ExecuteAsync(
+                async token =>
+                {
+                    await using SqliteCommand command = _owner.CreateCommand("SELECT COUNT(*) FROM conflicts;", token);
+                    object? result = await command.ExecuteScalarAsync(token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    return Convert.ToInt64(result, CultureInfo.InvariantCulture);
+                },
+                "The SQLite conflicts could not be counted.",
+                cancellationToken);
 
         public async ValueTask<IReadOnlyList<CloudConflictState>> ListAsync(
             CancellationToken cancellationToken = default) =>

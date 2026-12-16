@@ -79,6 +79,7 @@ public interface ICloudStateTransaction : IAsyncDisposable
     ICloudOperationJournal Operations { get; }
 
     /// <summary>Gets durable unresolved-conflict records.</summary>
+    /// <remarks>Test the returned repository for <see cref="ICloudConflictCount"/> to obtain an exact total.</remarks>
     ICloudConflictRepository Conflicts { get; }
 
     /// <summary>Gets resumable remote-batch progress.</summary>
@@ -116,6 +117,14 @@ public interface ICloudItemStateRepository
         CancellationToken cancellationToken = default);
 
     /// <summary>Finds an item by its normalized path relative to the sync root.</summary>
+    /// <remarks>
+    /// Returns the live owner when present. Otherwise returns the most recently updated tombstone,
+    /// breaking timestamp ties by ordinal ascending item ID in its canonical D format, or null
+    /// when no generation is known. Path comparison is ordinal case-insensitive. Implementations
+    /// must support indexed, bounded lookup and at most one live owner per normalized path while
+    /// retaining historical generations at their original paths. Identity lookups include history.
+    /// A returned tombstone is historical evidence, not authority over a later native occupant.
+    /// </remarks>
     ValueTask<CloudItemState?> GetByRelativePathAsync(
         string relativePath,
         CancellationToken cancellationToken = default);
@@ -127,13 +136,20 @@ public interface ICloudItemStateRepository
     /// <param name="cancellationToken">Token that cancels the transactional read.</param>
     /// <returns>
     /// A caller-owned snapshot ordered by path depth and then ordinal case-insensitive path.
-    /// Matching is ordinal case-insensitive and observes directory-segment boundaries.
+    /// Matching is ordinal case-insensitive and observes directory-segment boundaries. The snapshot
+    /// includes retired generations; paths need not be unique. Identity queries retain each row,
+    /// while namespace views must distinguish the live owner from historical tombstones.
     /// </returns>
     ValueTask<IReadOnlyList<CloudItemState>> ListSubtreeAsync(
         string relativePath,
         CancellationToken cancellationToken = default);
 
     /// <summary>Inserts a new item or replaces the record with the same item identifier.</summary>
+    /// <remarks>
+    /// Item and remote identifiers remain unique across live and retired records. Only live items
+    /// require unique normalized paths; tombstones retain their paths and may share them with
+    /// other generations. Incompatible live ownership must fail within the caller's transaction.
+    /// </remarks>
     ValueTask UpsertAsync(
         CloudItemState item,
         CancellationToken cancellationToken = default);
@@ -197,6 +213,10 @@ public interface ICloudOperationJournal
         CancellationToken cancellationToken = default);
 
     /// <summary>Replaces retry metadata and payload for an existing operation.</summary>
+    /// <remarks>
+    /// Item-association changes additionally require <see cref="ICloudOperationJournalItemAssociationUpdates"/>.
+    /// The supplied operation must retain its assigned sequence.
+    /// </remarks>
     ValueTask UpdateAsync(
         CloudOperationJournalEntry operation,
         CancellationToken cancellationToken = default);
@@ -224,6 +244,29 @@ public interface ICloudConflictRepository
 
     /// <summary>Removes a resolved conflict.</summary>
     ValueTask RemoveAsync(Guid conflictId, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Provides an optional exact count on <see cref="ICloudStateTransaction.Conflicts"/>.</summary>
+/// <remarks>
+/// The repository shares its owning transaction's single-consumer lifetime. Implementations must
+/// count within that transaction without materializing individual identifiers or payloads.
+/// A wrapper can expose the inner repository directly or forward this capability when supported.
+/// </remarks>
+public interface ICloudConflictCount
+{
+    /// <summary>Counts all conflicts visible to the current transaction.</summary>
+    /// <param name="cancellationToken">Token that cancels the read without changing any conflict.</param>
+    /// <returns>
+    /// The number of rows <see cref="ICloudConflictRepository.ListAsync"/> would return at this point,
+    /// including records without an associated item. An empty repository returns zero.
+    /// </returns>
+    /// <remarks>
+    /// The count and <see cref="ICloudConflictRepository.GetAsync"/> share the same view, including
+    /// the transaction's own inserts, replacements and removals. Counting does not end the transaction.
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">The owning transaction has terminated.</exception>
+    /// <exception cref="OperationCanceledException">The read was canceled.</exception>
+    ValueTask<long> CountAsync(CancellationToken cancellationToken = default);
 }
 
 /// <summary>Maintains resumable application of remote change batches.</summary>

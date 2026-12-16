@@ -20,7 +20,31 @@ permissions:
   contents: read
 
 jobs:
+  # Keep the protected check names as terminal gates. Native tests execute in separate
+  # jobs, but no failed, skipped or cancelled partition may make either gate succeed.
   build-test-pack:
+    if: always()
+    needs: [validate-x64, test-integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all x64 and native checks
+        env:
+          VALIDATION_RESULT: ${{ needs.validate-x64.result }}
+          INTEGRATION_RESULT: ${{ needs.test-integration.result }}
+        run: test "$VALIDATION_RESULT" = success && test "$INTEGRATION_RESULT" = success
+
+  test-arm64:
+    if: always()
+    needs: [validate-arm64, test-integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all ARM64 and native checks
+        env:
+          VALIDATION_RESULT: ${{ needs.validate-arm64.result }}
+          INTEGRATION_RESULT: ${{ needs.test-integration.result }}
+        run: test "$VALIDATION_RESULT" = success && test "$INTEGRATION_RESULT" = success
+
+  validate-x64:
     runs-on: windows-2022
     timeout-minutes: 45
 
@@ -49,7 +73,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dependency-audit
-          path: artifacts/dependency-audit/**
+          path: artifacts/dependency-audit/*.json
           if-no-files-found: error
 
       - name: Verify formatting
@@ -64,18 +88,18 @@ jobs:
 
       - name: Verify trim and Native AOT boundaries
         shell: pwsh
-        run: ./eng/verify-runtime-boundaries.ps1
+        run: ./eng/verify-runtime-boundaries.ps1 -RuntimeIdentifiers win-x64
 
       - name: Upload runtime boundary evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: runtime-boundaries
-          path: artifacts/runtime-boundaries/**
+          path: artifacts/runtime-boundaries/*/publish.log
           if-no-files-found: error
 
       - name: Test
-        run: dotnet test CfSharp.sln --configuration Release --no-build --filter "Category!=AbiProbe&Category!=ApiBaseline&Category!=LongSoak" --logger "trx;LogFileName=test-results.trx" --collect "XPlat Code Coverage"
+        run: dotnet test CfSharp.sln --configuration Release --no-build --filter "Category!=AbiProbe&Category!=ApiBaseline&Category!=LongSoak&FullyQualifiedName!~CfSharp.IntegrationTests." --logger "trx;LogFileName=test-results.trx" --collect "XPlat Code Coverage"
 
       - name: Pack native bindings
         run: dotnet pack src/CfSharp.Native/CfSharp.Native.csproj --configuration Release --no-build --output artifacts/packages -p:Version=0.0.0-ci.${{ github.run_number }} -p:PackageVersion=0.0.0-ci.${{ github.run_number }}
@@ -86,21 +110,48 @@ jobs:
       - name: Pack SQLite state provider
         run: dotnet pack src/CfSharp.Storage.Sqlite/CfSharp.Storage.Sqlite.csproj --configuration Release --no-build --output artifacts/packages -p:Version=0.0.0-ci.${{ github.run_number }} -p:PackageVersion=0.0.0-ci.${{ github.run_number }}
 
+      - name: Verify isolated package capabilities on x64
+        shell: pwsh
+        run: ./eng/prepare-preview.ps1 -Version '0.0.0-preview.${{ github.run_number }}' -Channel Preview -OutputDirectory artifacts/package-capabilities -MeasureSqliteLifetime
+
+      - name: Upload x64 package capability evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-capabilities-x64
+          path: |
+            artifacts/package-capabilities/*/manifest.json
+            artifacts/package-capabilities/*/sbom.spdx.json
+            artifacts/package-capabilities/*/release-notes.md
+            artifacts/package-capabilities/*/support-matrix.md
+            artifacts/package-capabilities/*/sqlite-lifetime.tsv
+            artifacts/package-capabilities/*/consumer-smoke/PreviewConsumer.csproj
+            artifacts/package-capabilities/*/consumer-smoke/Program.cs
+            artifacts/package-capabilities/*/consumer-smoke/SqliteLifetimeProbe.cs
+            artifacts/package-capabilities/*/consumer-smoke/packages.lock.json
+            artifacts/package-capabilities/*/packages/*.nupkg
+            artifacts/package-capabilities/*/packages/*.snupkg
+          if-no-files-found: ignore
+
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: test-results
-          path: "**/TestResults/**"
+          path: |
+            **/TestResults/**/*.trx
+            **/TestResults/**/*.xml
           if-no-files-found: ignore
 
       - name: Upload packages
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: packages
-          path: artifacts/packages/*
+          path: |
+            artifacts/packages/*.nupkg
+            artifacts/packages/*.snupkg
 
-  test-arm64:
+  validate-arm64:
     runs-on: windows-11-arm
     timeout-minutes: 90
 
@@ -133,18 +184,19 @@ jobs:
       - name: Restore
         run: dotnet restore CfSharp.sln
 
-      - name: Verify formatting
-        run: dotnet format CfSharp.sln --verify-no-changes --no-restore
-
       - name: Build ARM64 solution
         run: dotnet build CfSharp.sln --configuration Release --no-restore --disable-build-servers -m:1
 
       - name: Verify trim and Native AOT boundaries
         shell: pwsh
-        run: ./eng/verify-runtime-boundaries.ps1 -Configuration Release
+        run: ./eng/verify-runtime-boundaries.ps1 -Configuration Release -RuntimeIdentifiers win-arm64
 
       - name: Test ARM64 solution
-        run: dotnet test CfSharp.sln --configuration Release --no-build --no-restore --disable-build-servers -m:1 --filter "Category!=AbiProbe&Category!=ApiBaseline&Category!=LongSoak" --logger "trx;LogFileName=arm64-test-results.trx" --blame-hang-timeout 2m
+        run: dotnet test CfSharp.sln --configuration Release --no-build --no-restore --disable-build-servers -m:1 --filter "Category!=AbiProbe&Category!=ApiBaseline&Category!=LongSoak&FullyQualifiedName!~CfSharp.IntegrationTests." --logger "trx;LogFileName=arm64-test-results.trx" --blame-hang-timeout 2m
+
+      - name: Verify isolated package capabilities on ARM64
+        shell: pwsh
+        run: ./eng/prepare-preview.ps1 -Version '0.0.0-preview.${{ github.run_number }}' -Channel Preview -OutputDirectory artifacts/package-capabilities -MeasureSqliteLifetime
 
       - name: Upload ARM64 test results
         if: always()
@@ -152,8 +204,104 @@ jobs:
         with:
           name: test-results-arm64
           path: |
-            **/TestResults/**
-            artifacts/runtime-boundaries/**
+            **/TestResults/**/*.trx
+            artifacts/runtime-boundaries/*/publish.log
+            artifacts/package-capabilities/*/manifest.json
+            artifacts/package-capabilities/*/sbom.spdx.json
+            artifacts/package-capabilities/*/release-notes.md
+            artifacts/package-capabilities/*/support-matrix.md
+            artifacts/package-capabilities/*/sqlite-lifetime.tsv
+            artifacts/package-capabilities/*/consumer-smoke/PreviewConsumer.csproj
+            artifacts/package-capabilities/*/consumer-smoke/Program.cs
+            artifacts/package-capabilities/*/consumer-smoke/SqliteLifetimeProbe.cs
+            artifacts/package-capabilities/*/consumer-smoke/packages.lock.json
+            artifacts/package-capabilities/*/packages/*.nupkg
+            artifacts/package-capabilities/*/packages/*.snupkg
+          if-no-files-found: error
+
+  test-integration:
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [x64, arm64]
+        partition: [Recovery, Namespace, Content]
+        include:
+          - architecture: x64
+            runner: windows-2022
+          - architecture: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      CFSHARP_EXPECTED_TEST_ARCHITECTURE: ${{ matrix.architecture }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Verify native runner architecture
+        shell: pwsh
+        run: |
+          $expected = '${{ matrix.architecture }}'
+          if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ine $expected -or
+              [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ine $expected) {
+            throw 'The integration partition requires the selected native architecture.'
+          }
+          dotnet --info
+
+      - name: Restore integration tests
+        run: dotnet restore tests/CfSharp.IntegrationTests/CfSharp.IntegrationTests.csproj --locked-mode
+
+      - name: Build integration tests
+        run: dotnet build tests/CfSharp.IntegrationTests/CfSharp.IntegrationTests.csproj --configuration Release --no-restore --disable-build-servers -m:1
+
+      - name: Test complete native partition
+        shell: pwsh
+        run: ./eng/test-integration-partition.ps1 -Partition '${{ matrix.partition }}' -CollectCoverage:('${{ matrix.architecture }}' -eq 'x64')
+
+      - name: Verify recovery as a fresh ordinary user
+        shell: pwsh
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          $suite = switch ($env:PARTITION) {
+            'Recovery' { 'Delete' }
+            'Namespace' { 'Recreation' }
+            'Content' { 'AccessJournal' }
+            default { throw 'Unexpected integration partition.' }
+          }
+          ./eng/test-ordinary-user-delete.ps1 -Configuration Release -Suite $suite
+
+      - name: Verify offline placeholder references as a fresh ordinary user
+        if: matrix.partition == 'Content'
+        shell: pwsh
+        run: ./eng/test-ordinary-user-delete.ps1 -Configuration Release -Suite OfflineReference
+
+      - name: Verify local Delete reconciliation as a fresh ordinary user
+        if: matrix.partition == 'Recovery'
+        shell: pwsh
+        run: ./eng/test-ordinary-user-delete.ps1 -Configuration Release -Suite DeleteReconciliation
+
+      - name: Verify original creation bindings as a fresh ordinary user
+        if: matrix.partition == 'Recovery'
+        shell: pwsh
+        run: ./eng/test-ordinary-user-delete.ps1 -Configuration Release -Suite CreationBinding
+
+      - name: Upload native partition evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: integration-${{ matrix.partition }}-${{ matrix.architecture }}
+          path: |
+            tests/CfSharp.IntegrationTests/TestResults/**/*.trx
+            tests/CfSharp.IntegrationTests/TestResults/**/*.xml
+            artifacts/integration-plan.json
+            artifacts/ordinary-user-*/**
           if-no-files-found: error
 
   native-abi-x64:
@@ -198,7 +346,7 @@ jobs:
           }
 
       - name: Compare managed and native ABI
-        run: dotnet test tests/CfSharp.Native.Tests/CfSharp.Native.Tests.csproj --configuration Release --no-restore --logger "trx;LogFileName=abi-test-results.trx"
+        run: dotnet test tests/CfSharp.Native.Tests/CfSharp.Native.Tests.csproj --configuration Release --no-restore --filter "Category=AbiProbe" --logger "trx;LogFileName=abi-test-results.trx"
         env:
           CFSHARP_ABI_PROBE_JSON: ${{ github.workspace }}\artifacts\abi-probe\x64.json
 
@@ -209,7 +357,7 @@ jobs:
           name: native-abi-x64
           path: |
             artifacts/abi-probe/x64.json
-            tests/CfSharp.Native.Tests/TestResults/**
+            tests/CfSharp.Native.Tests/TestResults/**/*.trx
           if-no-files-found: error
 
   long-soak:
@@ -247,5 +395,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: long-soak-evidence-${{ matrix.architecture }}
-          path: artifacts/soak/**
+          path: |
+            artifacts/soak/*.json
+            artifacts/soak/*.trx
+            artifacts/soak/*.log
           if-no-files-found: error
