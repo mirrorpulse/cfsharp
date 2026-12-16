@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Check out CfSharp
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.0
         with:
           path: library
           persist-credentials: false
@@ -33,7 +33,7 @@ jobs:
       # Keep the product startup, installation and Shell acceptance source fixed across
       # the reference and candidate runs. Only candidate package inputs are overlaid.
       - name: Check out the reference consumer
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4.3.0
         with:
           repository: mirrorpulse/MirrorPulse
           ref: 12fadb56299e8c10ce3b141e2149ef7601c86807
