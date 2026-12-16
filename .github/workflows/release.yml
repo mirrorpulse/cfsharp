@@ -1,18 +1,82 @@
 name: Stable release
 
 on:
-  pull_request:
-    types: [closed]
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pull_request:
+        description: "Number of the merged develop-to-main release pull request"
+        required: true
+        type: string
+      expected_version:
+        description: "Stable package version to publish (for example, 1.0.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: cfsharp-stable
+  cancel-in-progress: false
+
+permissions: {}
 
 jobs:
-  publish-stable:
+  verify-promotion:
     if: >-
-      github.event.pull_request.merged == true &&
       github.ref == 'refs/heads/main' &&
-      github.event.pull_request.base.ref == 'main' &&
-      github.event.pull_request.head.ref == 'develop' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.ref_protected
+    runs-on: windows-2022
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      commit: ${{ steps.promotion.outputs.commit }}
+      bump: ${{ steps.promotion.outputs.bump }}
+    steps:
+      - name: Check out the dispatch commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the release pull request
+        id: promotion
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_PR: ${{ inputs.pull_request }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:RELEASE_PR -cnotmatch '\A[1-9][0-9]*\z' -or
+              $env:EXPECTED_VERSION -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+              throw 'Supply a positive pull request number and an explicit stable version.'
+          }
+
+          $pullJson = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:RELEASE_PR"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not load the release pull request.' }
+          $pull = $pullJson | ConvertFrom-Json
+          if ($pull.merged -ne $true -or $pull.base.ref -cne 'main' -or $pull.head.ref -cne 'develop' -or
+              $pull.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or $pull.base.repo.full_name -ne $env:GITHUB_REPOSITORY) {
+              throw 'The release requires a merged develop-to-main pull request from this repository.'
+          }
+
+          $commit = $pull.merge_commit_sha
+          if ($commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The pull request lacks a valid merge commit.' }
+          git merge-base --is-ancestor $commit $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'The release commit is outside the dispatched main history.' }
+
+          $releaseLabels = @($pull.labels.name | Where-Object { $_ -cin @('breaking', 'feature', 'fix') })
+          if ($releaseLabels.Count -ne 1) {
+              throw 'The release pull request must have exactly one of: breaking, feature, fix.'
+          }
+
+          $label = $releaseLabels[0]
+          $bump = $label.Substring(0, 1).ToUpperInvariant() + $label.Substring(1)
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          "bump=$bump" >> $env:GITHUB_OUTPUT
+          "Stable release $env:EXPECTED_VERSION from PR #$env:RELEASE_PR at commit $commit ($bump)." >> $env:GITHUB_STEP_SUMMARY
+
+  publish-stable:
+    needs: verify-promotion
     name: publish-stable
     runs-on: windows-2022
     timeout-minutes: 120
@@ -20,26 +84,11 @@ jobs:
     permissions:
       contents: write
       id-token: write
-      pull-requests: read
     steps:
       - name: Check out the merge commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-
-      - name: Resolve release label
-        id: label
-        shell: pwsh
-        env:
-          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
-        run: |
-          $allowed = @('breaking', 'feature', 'fix')
-          $labels = @($env:LABELS -split ',' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-          $releaseLabels = @($labels | Where-Object { $allowed -contains $_ })
-          if ($releaseLabels.Count -ne 1) {
-              throw "Merged main pull request must have exactly one of: $($allowed -join ', ')."
-          }
-          "bump=$($releaseLabels[0].Substring(0,1).ToUpperInvariant() + $releaseLabels[0].Substring(1))" >> $env:GITHUB_OUTPUT
+          ref: ${{ needs.verify-promotion.outputs.commit }}
 
       - name: Install .NET SDK
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
@@ -90,11 +139,15 @@ jobs:
         id: version
         shell: pwsh
         env:
-          RELEASE_BUMP: ${{ steps.label.outputs.bump }}
+          RELEASE_BUMP: ${{ needs.verify-promotion.outputs.bump }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           & ./eng/resolve-nuget-version.ps1 -Channel Stable -Bump $env:RELEASE_BUMP -OutputPath artifacts/stable-version.json
           $metadata = Get-Content -LiteralPath artifacts/stable-version.json -Raw | ConvertFrom-Json
+          if ($metadata.version -cne $env:EXPECTED_VERSION) {
+              throw "NuGet calculated $($metadata.version). Expected $env:EXPECTED_VERSION."
+          }
           "version=$($metadata.version)" >> $env:GITHUB_OUTPUT
           "Stable version: $($metadata.version) ($env:RELEASE_BUMP)" >> $env:GITHUB_STEP_SUMMARY
 
@@ -162,7 +215,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
         run: |
           $tag = "v$env:RELEASE_VERSION"
           $existing = gh api "repos/${{ github.repository }}/git/ref/tags/$tag" 2>$null

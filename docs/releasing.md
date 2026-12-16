@@ -48,12 +48,15 @@ repository.
    has no stable version of any of the three packages.
 2. Wait for the x64, ARM64, native ABI, and branch-policy checks and the required pull request
    review. GitHub then permits the promotion to `main`.
-3. After the merge, open **Stable release** for the merge commit and find the job awaiting
-   approval in the `stable` environment. An eligible reviewer approves the deployment in
-   GitHub Actions. When the environment prevents self-review, the person triggering the
-   release must be different from the deployment reviewer.
-4. After approval, the job verifies the merge commit, calculates the next version from NuGet,
-   publishes all three packages, and creates the matching tag and GitHub release.
+3. After the merge, open **Stable release**, select `main`, and supply the merged pull request
+   number and expected stable package version. The workflow verifies that the promoted commit
+   belongs to `main` and displays the pull request, commit, and version before requesting approval.
+   When the environment prevents self-review, the person dispatching the release must be
+   different from the deployment reviewer.
+4. An eligible reviewer approves the `stable` deployment in GitHub Actions. The publish job
+   checks out the verified merge commit, runs the release gates, and confirms that NuGet's
+   calculated version matches the requested version before packaging. It publishes all three
+   packages and creates the matching tag and GitHub release.
 
 Configure a second NuGet trusted-publishing policy with workflow file `release.yml` and environment
 `stable`, using the same `NUGET_USER` secret. The first `breaking` release calculates `1.0.0`
