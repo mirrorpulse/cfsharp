@@ -28,7 +28,7 @@ public sealed partial class CloudDirectoryMoveTests
             discovered = (await read.Items.GetByRelativePathAsync(scenario.Path))!;
             Assert.NotNull(discovered);
             Assert.Equal(directory ? CloudItemKind.Directory : CloudItemKind.File, discovered.Kind);
-            observation = Assert.Single((await read.Operations.ListAsync(100)).Where(row => row.ItemId == discovered.ItemId));
+            observation = Assert.Single((await read.Operations.ListAsync(100)), row => row.ItemId == discovered.ItemId);
             await AssertCheckpointImageAsync(read, [scenario.Live[0], .. scenario.History]);
             await AssertFileMoveJournalImageAsync(read, scenario.Pending);
             Assert.Null(await read.Checkpoints.GetAsync(CloudDirectoryProvenance.BindingName(discovered.ItemId)));
@@ -94,7 +94,7 @@ public sealed partial class CloudDirectoryMoveTests
             discovered = (await verify.Items.GetByRelativePathAsync(scenario.Path))!;
             await AssertDiscoveryMembersAsync(verify, scenario, discovered);
             await AssertCheckpointImageAsync(verify, [scenario.Live[0], .. scenario.History]);
-            observation = Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.ItemId == discovered.ItemId));
+            observation = Assert.Single((await verify.Operations.ListAsync(100)), row => row.ItemId == discovered.ItemId);
         }
 
         // Successful retry cannot clear the durable fence from the actual storage failure.
@@ -169,7 +169,7 @@ public sealed partial class CloudDirectoryMoveTests
         Assert.False(current.IsTombstone);
         await AssertCheckpointImageAsync(verify, scenario.History);
         await AssertFileMoveJournalImageAsync(verify, observation);
-        CloudOperationJournalEntry move = Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move));
+        CloudOperationJournalEntry move = Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move);
         Assert.Equal(root.DirectoryIdentity.ItemId, move.ItemId);
         // Ordinary native children still require reconciliation even after all known rows
         // project successfully. Updating membership must not weaken that separate fence.

@@ -63,10 +63,8 @@ public sealed class CloudDiagnosticsTests
             path: @"\nested\file.txt");
 
         Activity activity = Assert.Single(
-            stopped
-                .ToArray()
-                .Where(candidate => candidate.GetTagItem("cfsharp.operation") as string ==
-                    "CloudProviderSession.FetchData"));
+            stopped.ToArray(),
+            candidate => candidate.GetTagItem("cfsharp.operation") as string == "CloudProviderSession.FetchData");
         Assert.Equal("CloudProviderSession.FetchData", activity.GetTagItem("cfsharp.operation"));
         Assert.Equal(1L, activity.GetTagItem("cfsharp.provider.connection_key"));
         Assert.Equal(2L, activity.GetTagItem("cfsharp.provider.transfer_key"));

@@ -114,7 +114,7 @@ public sealed partial class CloudDirectoryMoveTests
         IReadOnlyList<CloudOperationJournalEntry> journal = await verify.Operations.ListAsync(100);
         if (ownedFeed)
         {
-            CloudOperationJournalEntry move = Assert.Single(journal.Where(row => row.Kind == CloudStateOperationKind.Move));
+            CloudOperationJournalEntry move = Assert.Single(journal, row => row.Kind == CloudStateOperationKind.Move);
             Assert.Equal(root.DirectoryIdentity.ItemId, move.ItemId);
             LocalChangePayload payload = LocalChangePayload.Decode(move.Payload);
             Assert.Equal("Docs", payload.PreviousRelativePath);

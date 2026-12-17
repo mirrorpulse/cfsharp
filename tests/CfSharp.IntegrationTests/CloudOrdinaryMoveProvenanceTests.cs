@@ -198,7 +198,7 @@ public sealed partial class CloudDirectoryMoveTests
         if (!facadeRecovery)
         {
             Assert.Equal(root.DirectoryIdentity.ItemId,
-                Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move)).ItemId);
+                Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move).ItemId);
         }
     }
 

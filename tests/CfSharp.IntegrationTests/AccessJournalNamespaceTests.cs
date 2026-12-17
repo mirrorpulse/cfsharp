@@ -103,7 +103,7 @@ public sealed partial class CloudContentConfirmationTests
             Assert.Equal(replacementId, (await verify.Items.GetByRelativePathAsync("before"))?.ItemId);
             IReadOnlyList<CloudOperationJournalEntry> rows = await verify.Operations.ListAsync(100);
             AssertOriginalAccessRows(originals, rows);
-            CloudOperationJournalEntry delayed = Assert.Single(rows.Where(row => row.Kind == CloudStateOperationKind.MetadataUpdate && row.OperationId != retainedId));
+            CloudOperationJournalEntry delayed = Assert.Single(rows, row => row.Kind == CloudStateOperationKind.MetadataUpdate && row.OperationId != retainedId);
             Assert.Null(delayed.ItemId);
             delayedId = delayed.OperationId;
             Assert.Equal(directory, LocalChangePayload.Decode(delayed.Payload).IsDirectory);
@@ -119,7 +119,7 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Empty((await reopened.ReadPageAsync(scan, 0, 100)).Changes);
         await reopened.AcknowledgeFullRescanAsync();
         CloudLocalChangePage page = await reopened.ReadPageAsync(await reopened.BeginScanAsync(), 0, 100);
-        CloudLocalChange observation = Assert.Single(page.Changes.Where(row => row.OperationId == delayedId));
+        CloudLocalChange observation = Assert.Single(page.Changes, row => row.OperationId == delayedId);
         Assert.Null(observation.ItemId);
         Assert.Equal(CloudLocalChangeKind.MetadataUpdate, observation.Kind);
         await reopened.AcknowledgeAsync([delayedId]);
