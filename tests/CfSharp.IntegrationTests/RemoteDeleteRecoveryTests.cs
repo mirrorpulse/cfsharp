@@ -340,7 +340,7 @@ public sealed partial class RemoteDeleteRecoveryTests
             await using (ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync())
             {
                 RemoteDeleteIntent intent = RemoteDeleteIntent.Decode(Assert.Single(await verify.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix)).Value);
-                RemoteDeleteMember member = Assert.Single(intent.Members.Where(member => member.Original?.ItemId == child.ItemId));
+                RemoteDeleteMember member = Assert.Single(intent.Members, member => member.Original?.ItemId == child.ItemId);
                 Assert.Empty(member.Object.Identity);
                 Assert.Equal(child.RelativePath, member.Original!.RelativePath);
                 Assert.Equal(RemoteNamespaceEvidence.FingerprintOperations(operations), member.OperationsFingerprint);

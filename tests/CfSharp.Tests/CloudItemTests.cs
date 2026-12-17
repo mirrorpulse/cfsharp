@@ -360,7 +360,7 @@ public sealed class CloudItemTests
         IReadOnlyList<CloudItem> second = await CollectAsync(
             fileSystem.Root.EnumerateLocalChildrenAsync(recursive));
 
-        Assert.Single(first.Where(item => item.Name == "only-once.txt"));
+        Assert.Single(first, item => item.Name == "only-once.txt");
         Assert.DoesNotContain(first, item => item.Name == "added.txt");
         Assert.Contains(second, item => item.Name == "added.txt");
     }

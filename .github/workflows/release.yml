@@ -64,6 +64,12 @@ jobs:
           git merge-base --is-ancestor $commit $env:GITHUB_SHA
           if ($LASTEXITCODE -ne 0) { throw 'The release commit is outside the dispatched main history.' }
 
+          $tag = "v$env:EXPECTED_VERSION"
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $commit) {
+              throw "Create the stable tag '$tag' at release commit $commit before dispatching."
+          }
+
           $releaseLabels = @($pull.labels.name | Where-Object { $_ -cin @('breaking', 'feature', 'fix') })
           if ($releaseLabels.Count -ne 1) {
               throw 'The release pull request must have exactly one of: breaking, feature, fix.'
@@ -73,7 +79,7 @@ jobs:
           $bump = $label.Substring(0, 1).ToUpperInvariant() + $label.Substring(1)
           "commit=$commit" >> $env:GITHUB_OUTPUT
           "bump=$bump" >> $env:GITHUB_OUTPUT
-          "Stable release $env:EXPECTED_VERSION from PR #$env:RELEASE_PR at commit $commit ($bump)." >> $env:GITHUB_STEP_SUMMARY
+          "Stable release $tag from PR #$env:RELEASE_PR at commit $commit ($bump)." >> $env:GITHUB_STEP_SUMMARY
 
   publish-stable:
     needs: verify-promotion
@@ -84,11 +90,14 @@ jobs:
     permissions:
       contents: write
       id-token: write
+    outputs:
+      asset_digests: ${{ steps.draft.outputs.asset_digests }}
     steps:
       - name: Check out the merge commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
         with:
           ref: ${{ needs.verify-promotion.outputs.commit }}
+          persist-credentials: false
 
       - name: Install .NET SDK
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
@@ -160,7 +169,7 @@ jobs:
       - name: Upload stable evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: stable-${{ steps.version.outputs.version }}
+          name: stable-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/preview/${{ steps.version.outputs.version }}/packages/*.nupkg
             artifacts/preview/${{ steps.version.outputs.version }}/packages/*.snupkg
@@ -184,6 +193,40 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:NUGET_USER)) {
               throw 'The NUGET_USER secret is required for NuGet trusted publishing.'
           }
+
+      - name: Stage GitHub release assets
+        id: draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
+        run: |
+          $tag = "v$env:RELEASE_VERSION"
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
+              throw "The stable tag '$tag' no longer points to $env:COMMIT_SHA."
+          }
+
+          $assetRoot = Join-Path 'artifacts/preview' $env:RELEASE_VERSION
+          $assets = @('manifest.json', 'support-matrix.md', 'sbom.spdx.json' | ForEach-Object { Join-Path $assetRoot $_ })
+          foreach ($package in @('CfSharp', 'CfSharp.Native', 'CfSharp.Storage.Sqlite')) {
+              $assets += Join-Path $assetRoot "packages/$package.$env:RELEASE_VERSION.nupkg"
+              $assets += Join-Path $assetRoot "packages/$package.$env:RELEASE_VERSION.snupkg"
+          }
+          $digests = @{}
+          foreach ($asset in $assets) {
+              $fileHash = Get-FileHash -LiteralPath $asset -Algorithm SHA256
+              $digests[(Split-Path -Leaf $asset)] = 'sha256:' + $fileHash.Hash.ToLowerInvariant()
+          }
+
+          $notes = "This stable package set was built from merge commit $env:COMMIT_SHA. " +
+              "[Release verification]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)."
+          gh release create $tag @assets --draft --verify-tag --repo $env:GITHUB_REPOSITORY `
+              --title "CfSharp $env:RELEASE_VERSION" --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw "Could not stage the GitHub release for '$tag'." }
+
+          'asset_digests=' + ($digests | ConvertTo-Json -Compress) >> $env:GITHUB_OUTPUT
 
       - name: Exchange GitHub OIDC token for a NuGet key
         id: nuget-login
@@ -210,37 +253,41 @@ jobs:
               }
           }
 
-      - name: Create stable tag and GitHub release
+  publish-github-release:
+    needs: [verify-promotion, publish-stable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the verified GitHub draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ inputs.expected_version }}
           COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
+          ASSET_DIGESTS: ${{ needs.publish-stable.outputs.asset_digests }}
         run: |
           $tag = "v$env:RELEASE_VERSION"
-          $existing = gh api "repos/${{ github.repository }}/git/ref/tags/$tag" 2>$null
-          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existing)) {
-              throw "The release tag '$tag' already exists."
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
+              throw "The stable tag '$tag' no longer points to $env:COMMIT_SHA."
           }
-          $releaseNotes = Join-Path 'artifacts/preview' "$env:RELEASE_VERSION/published-release-notes.md"
-          @"
-          # CfSharp $env:RELEASE_VERSION
 
-          This stable package set was built from merge commit $env:COMMIT_SHA.
-          The release label selected the semantic-version increment.
-          "@ | Set-Content -LiteralPath $releaseNotes -Encoding utf8
-          git config user.name 'MirrorPulse Release Bot'
-          git config user.email 'release-bot@mirrorpulse.github.io'
-          git tag -a $tag $env:COMMIT_SHA -m "CfSharp $env:RELEASE_VERSION"
-          git push origin $tag
-          $assetRoot = Join-Path 'artifacts/preview' $env:RELEASE_VERSION
-          $assets = @(
-              (Join-Path $assetRoot 'manifest.json'),
-              (Join-Path $assetRoot 'support-matrix.md'),
-              (Join-Path $assetRoot 'sbom.spdx.json')
-          )
-          $assets += @(Get-ChildItem -LiteralPath (Join-Path $assetRoot 'packages') -File |
-              Where-Object { $_.Extension -in @('.nupkg', '.snupkg') } |
-              Select-Object -ExpandProperty FullName)
-          gh release create $tag --title "CfSharp $env:RELEASE_VERSION" --notes-file $releaseNotes --target $env:COMMIT_SHA `
-              @assets
+          $releaseJson = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets,isDraft,isPrerelease,url
+          if ($LASTEXITCODE -ne 0) { throw "Could not read the staged release for '$tag'." }
+          $release = $releaseJson | ConvertFrom-Json
+          $digests = $env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable
+          if ($release.isPrerelease -or $digests.Count -ne 9 -or $release.assets.Count -ne $digests.Count) {
+              throw "The GitHub release for '$tag' does not contain the expected stable package set."
+          }
+          foreach ($asset in $release.assets) {
+              if ($asset.state -cne 'uploaded' -or -not $digests.Contains($asset.name) -or
+                  $digests[$asset.name] -cne $asset.digest) {
+                  throw "The GitHub release asset '$($asset.name)' does not match the prepared file."
+              }
+          }
+          if ($release.isDraft) {
+              gh release edit $tag --repo $env:GITHUB_REPOSITORY --verify-tag --draft=false --latest
+              if ($LASTEXITCODE -ne 0) { throw "Could not publish the staged release for '$tag'." }
+          }
+          "Stable GitHub release: $($release.url)" >> $env:GITHUB_STEP_SUMMARY

@@ -262,19 +262,16 @@ public sealed partial class SqliteCloudStateStoreTests(ITestOutputHelper output)
                 Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(connection.Handle, DenyTransactionCommand("COMMIT"), null));
             }
 
-            try
-            {
-                SqliteCloudStateStoreException exception = await Assert.ThrowsAsync<SqliteCloudStateStoreException>(async () => await failed.CommitAsync());
-                Assert.Equal(sqliteRollsBack ? raw.SQLITE_CONSTRAINT : raw.SQLITE_AUTH, exception.SqliteErrorCode);
-                Assert.Equal(sqliteRollsBack ? raw.SQLITE_CONSTRAINT_COMMITHOOK : raw.SQLITE_AUTH, exception.SqliteExtendedErrorCode);
-            }
-            finally
-            {
-                raw.sqlite3_commit_hook(connection.Handle, null, null);
-                Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(connection.Handle, (strdelegate_authorizer?)null, null));
-            }
-
+            Exception? observed = await Record.ExceptionAsync(async () => await failed.CommitAsync());
+            // COMMIT releases the gate even on failure. Let the waiting BEGIN finish before
+            // changing native hooks on the same connection. Neither hook rejects BEGIN.
             await using ICloudStateTransaction next = await waiting;
+            raw.sqlite3_commit_hook(connection.Handle, null, null);
+            Assert.Equal(raw.SQLITE_OK, raw.sqlite3_set_authorizer(connection.Handle, (strdelegate_authorizer?)null, null));
+
+            SqliteCloudStateStoreException exception = Assert.IsType<SqliteCloudStateStoreException>(observed);
+            Assert.Equal(sqliteRollsBack ? raw.SQLITE_CONSTRAINT : raw.SQLITE_AUTH, exception.SqliteErrorCode);
+            Assert.Equal(sqliteRollsBack ? raw.SQLITE_CONSTRAINT_COMMITHOOK : raw.SQLITE_AUTH, exception.SqliteExtendedErrorCode);
             Assert.Null(await next.Checkpoints.GetAsync("rejected"));
             await next.Checkpoints.UpsertAsync(new("successor", new byte[] { 52 }, DateTimeOffset.UtcNow));
             await next.CommitAsync();

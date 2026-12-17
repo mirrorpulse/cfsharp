@@ -120,7 +120,7 @@ public sealed partial class CloudContentConfirmationTests
             await Task.Delay(20, deadline.Token);
         } while (true);
         await feed.DisposeAsync();
-        CloudOperationJournalEntry observation = Assert.Single(rows.Where(row => row.OperationId == observationId));
+        CloudOperationJournalEntry observation = Assert.Single(rows, row => row.OperationId == observationId);
         Assert.Equal(CloudStateOperationKind.MetadataUpdate, observation.Kind);
         Assert.Equal(relative, LocalChangePayload.Decode(observation.Payload).RelativePath);
         if (move is "case" or "unchanged") { Assert.Equal(identity.ItemId, observation.ItemId); }
@@ -142,7 +142,7 @@ public sealed partial class CloudContentConfirmationTests
         if (move == "unchanged") { Assert.False(scan.RequiresFullRescan); }
         if (scan.RequiresFullRescan) { await reopened.AcknowledgeFullRescanAsync(); }
         CloudLocalChangePage page = await reopened.ReadPageAsync(await reopened.BeginScanAsync(), 0, 1000);
-        CloudLocalChange retained = Assert.Single(page.Changes.Where(change => change.OperationId == observationId));
+        CloudLocalChange retained = Assert.Single(page.Changes, change => change.OperationId == observationId);
         Assert.Equal(observation.Sequence, retained.Sequence);
         Assert.Equal(observation.ItemId, retained.ItemId);
         await reopened.AcknowledgeAsync([observationId]);

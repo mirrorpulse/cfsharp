@@ -203,7 +203,7 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(CloudRemoteApplyEntryStatus.Applied, Assert.Single(replay.Entries).Status);
         await reopened.AcknowledgeFullRescanAsync(deadline.Token);
         CloudLocalChangePage page = await reopened.ReadPageAsync(await reopened.BeginScanAsync(deadline.Token), 0, 10, deadline.Token);
-        CloudLocalChange security = Assert.Single(page.Changes.Where(entry => entry.OperationId == operationId));
+        CloudLocalChange security = Assert.Single(page.Changes, entry => entry.OperationId == operationId);
         Assert.Equal(sequence, security.Sequence);
         Assert.Equal(CloudLocalChangeKind.MetadataUpdate, security.Kind);
         Assert.Equal("before", security.RelativePath);

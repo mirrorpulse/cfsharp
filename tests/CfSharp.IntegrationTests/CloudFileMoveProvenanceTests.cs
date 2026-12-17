@@ -117,7 +117,7 @@ public sealed partial class CloudDirectoryMoveTests
             await AssertFileMoveJournalImageAsync(verify, scenario.Pending);
             if (viaFeed)
             {
-                unresolved = Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move));
+                unresolved = Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move);
                 Assert.Null(unresolved.ItemId);
                 Assert.True(LocalChangeCheckpoint.Decode((await verify.Checkpoints.GetAsync(CloudLocalChangeFeed.CheckpointName))!.Value).RequiresFullRescan);
             }

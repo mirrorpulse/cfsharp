@@ -282,7 +282,7 @@ public sealed partial class CloudContentConfirmationTests
                 await using ICloudStateTransaction verify = await factory.Store!.BeginTransactionAsync();
                 IReadOnlyList<CloudOperationJournalEntry> rows = await verify.Operations.ListAsync(100);
                 AssertOriginalAccessRows(originals, rows);
-                CloudOperationJournalEntry observation = Assert.Single(rows.Where(row => row.Kind == CloudStateOperationKind.MetadataUpdate && row.OperationId != retainedId));
+                CloudOperationJournalEntry observation = Assert.Single(rows, row => row.Kind == CloudStateOperationKind.MetadataUpdate && row.OperationId != retainedId);
                 Assert.Null(observation.ItemId);
                 LocalChangePayload payload = LocalChangePayload.Decode(observation.Payload);
                 Assert.Equal(relativePath, payload.RelativePath);
@@ -312,8 +312,8 @@ public sealed partial class CloudContentConfirmationTests
             Assert.True(scan.RequiresFullRescan);
             Assert.Empty((await reopened.ReadPageAsync(scan, 0, 100)).Changes);
             await reopened.AcknowledgeFullRescanAsync();
-            CloudLocalChange observationAfterRestart = Assert.Single((await reopened.ReadPageAsync(await reopened.BeginScanAsync(), 0, 100)).Changes
-                .Where(row => row.OperationId == observationId));
+            CloudLocalChange observationAfterRestart = Assert.Single((await reopened.ReadPageAsync(await reopened.BeginScanAsync(), 0, 100)).Changes,
+                row => row.OperationId == observationId);
             Assert.Null(observationAfterRestart.ItemId);
             Assert.Equal(observationSequence, observationAfterRestart.Sequence);
             Assert.Equal(CloudLocalChangeKind.MetadataUpdate, observationAfterRestart.Kind);
