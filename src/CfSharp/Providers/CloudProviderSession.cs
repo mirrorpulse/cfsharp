@@ -1685,7 +1685,7 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
         return checked((int)Math.Min((long)transferChunkSize, requestLength));
     }
 
-    private static unsafe void SendData(
+    private unsafe void SendData(
         ActiveRequest request,
         ReadOnlySpan<byte> data,
         long offset)
@@ -1703,8 +1703,13 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
                 Length = data.Length,
             };
 
-            int result = CfApi.CfExecute(&operationInfo, &parameters);
-            ThrowIfFailed("CloudProviderSession.TransferData", result);
+            CloudHydrationSizeEvidence.Window window = HydrationAttributes.Sizes.Begin(request.FileId, request.Request.FileSize);
+            try
+            {
+                int result = CfApi.CfExecute(&operationInfo, &parameters);
+                ThrowIfFailed("CloudProviderSession.TransferData", result);
+            }
+            finally { HydrationAttributes.Sizes.Complete(window); }
         }
     }
 
@@ -2056,6 +2061,9 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
             : null;
         int result;
         LocalCloudItemInspection? after = null;
+        CloudHydrationSizeEvidence.Window? sizeWindow = status == NtStatus.Success
+            ? HydrationAttributes.Sizes.Begin(request.FileId, validation.FileSize)
+            : null;
         try
         {
             result = CfApi.CfExecute(&operationInfo, &parameters);
@@ -2066,6 +2074,7 @@ public sealed class CloudProviderSession : IDisposable, IAsyncDisposable
         }
         finally
         {
+            if (sizeWindow is not null) { HydrationAttributes.Sizes.Complete(sizeWindow); }
             if (observation is { } inspected)
             { HydrationAttributes.Complete(inspected.Binding, inspected.Probe, inspected.Path, inspected.Before, after); }
         }

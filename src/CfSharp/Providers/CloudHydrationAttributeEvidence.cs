@@ -21,6 +21,8 @@ internal sealed class CloudHydrationAttributeEvidence
 
     internal bool IsWatching => _watching;
 
+    internal CloudHydrationSizeEvidence Sizes { get; } = new();
+
     internal void SetWatching(bool watching)
     {
         lock (_gate)

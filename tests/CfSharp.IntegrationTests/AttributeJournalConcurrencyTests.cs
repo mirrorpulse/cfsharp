@@ -34,9 +34,16 @@ public sealed partial class CloudContentConfirmationTests
         Directory.CreateDirectory(parent);
         string relative = "parent\\original";
         string path = Path.Combine(fixture.Root, relative);
+        string replacement = Path.Combine(Path.GetDirectoryName(fixture.Root)!, "replacement");
         byte[] bytes = "original resident bytes"u8.ToArray();
         if (directory) { Directory.CreateDirectory(path); }
         else { await File.WriteAllBytesAsync(path, bytes); }
+        if (!directory && move == "replace")
+        {
+            // Stage bytes outside the watched root so this attribute test introduces
+            // only a namespace replacement while publication is paused.
+            await File.WriteAllTextAsync(replacement, "replacement generation");
+        }
         CloudItem item = directory ? fixture.System.GetDirectory(relative) : fixture.System.GetFile(relative);
         CloudPlaceholderIdentity identity = new(Guid.NewGuid(), "concurrent-attribute", "accepted");
         if (placeholder) { await item.ConvertToPlaceholderAsync(identity); }
@@ -106,7 +113,7 @@ public sealed partial class CloudContentConfirmationTests
             if (move == "replace")
             {
                 if (directory) { Directory.CreateDirectory(path); }
-                else { await File.WriteAllTextAsync(path, "replacement generation", deadline.Token); }
+                else { File.Move(replacement, path); }
             }
         }
         finally { factory.Resume.TrySetResult(); }
@@ -133,6 +140,10 @@ public sealed partial class CloudContentConfirmationTests
         Assert.Equal(before.LocalBinding, (await movedItem.InspectAsync()).LocalBinding);
         Assert.Equal(lastWrite, File.GetLastWriteTimeUtc(destination));
         if (!directory) { Assert.Equal(bytes, await File.ReadAllBytesAsync(destination, deadline.Token)); }
+        if (!directory && move == "replace")
+        {
+            Assert.Equal("replacement generation", await File.ReadAllTextAsync(path, deadline.Token));
+        }
 
         await fixture.RestartAsync();
         await using CloudLocalChangeFeed reopened = fixture.System.CreateLocalChangeFeed();
