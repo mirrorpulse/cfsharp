@@ -2689,12 +2689,13 @@ public sealed partial class CloudContentConfirmationTests
             LocalSizeChange dirty = SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value;
             Assert.Equal((original.Identity, original.Length), (dirty.Identity, dirty.Length));
             // The earlier hydration and the later write can expose identical NTFS times.
-            hydration = hydration with { SizeChange = original with
+            LocalSizeChange overlapping = original with
             {
                 LastWriteTime = dirty.LastWriteTime,
                 ChangeTime = dirty.ChangeTime,
                 ReadBoundary = hydrationReadBoundary,
-            } };
+            };
+            hydration = hydration with { SizeChange = overlapping };
         }
         await source.EmitAsync(hydration);
         await source.EmitAsync(write);
