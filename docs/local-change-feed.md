@@ -43,8 +43,11 @@ data. This also applies while a remote create, move, or delete is pending. A pla
 become out of sync from an attribute edit, and a later write can change
 the modified-data count before an older size notice is processed. An out-of-sync size notice
 can bind only when the native record's last-write and change times still match the file and
-Windows reports modified data. Acknowledging a bound content operation records its observation
-time for that item. An out-of-sync size notice whose native change time is at or before this
+Windows reports modified data. The provider session tracks `TRANSFER_DATA` and `ACK_DATA`
+against the native file ID and logical length. If a notice could have come from a hydration in
+its native read window, those timestamps and the current dirty data cannot establish a write.
+The feed retains the notice as an unbound observation. Acknowledging a bound content operation
+records its observation time for that item. An out-of-sync size notice whose native change time is at or before this
 boundary remains unbound, since the modified data may belong to the acknowledged write even when
 Windows reports identical timestamps. The feed checks matching native times again around the journal commit.
 If the object was replaced, the captured and current states disagree, or modified data cannot be

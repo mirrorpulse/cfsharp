@@ -147,11 +147,12 @@ public sealed partial class CloudLocalChangeFeed
         throw new CloudNamespaceObservationUncertainException(isDirectory);
     }
 
-    private static bool MatchesSizeContentObservation(LocalCloudItemInspection item, LocalSizeChange size) =>
+    private bool MatchesSizeContentObservation(LocalCloudItemInspection item, LocalSizeChange size) =>
         item.SynchronizationState == CloudSynchronizationState.NotInSync &&
         item.Length == size.Length && item.ModifiedDataSize is > 0 &&
         size.LastWriteTime > 0 && item.LastWriteTime?.ToFileTime() == size.LastWriteTime &&
-        size.ChangeTime > 0 && item.ChangeTime == size.ChangeTime;
+        size.ChangeTime > 0 && item.ChangeTime == size.ChangeTime &&
+        _hydrationAttributes?.Sizes.MayHaveProduced(size) != true;
 
     private static string AcknowledgedContentName(Guid itemId) => "cfsharp/local-content-ack/v1/" + itemId.ToString("N");
 
