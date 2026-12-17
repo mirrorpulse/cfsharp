@@ -2645,9 +2645,10 @@ public sealed partial class CloudContentConfirmationTests
 
     [Trait("Category", "AccessJournal")]
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DelayedHydrationSizeNoticeAndGenuineWriteKeepSeparateJournalIds(bool metadataEdit)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DelayedHydrationSizeNoticeAndGenuineWriteKeepSeparateJournalIds(bool metadataEdit, bool collideTimestamps)
     {
         byte[] bytes = new byte[65_537];
         new Random(20261125).NextBytes(bytes);
@@ -2668,6 +2669,7 @@ public sealed partial class CloudContentConfirmationTests
         await feed.StartAsync(token);
 
         if (metadataEdit) { File.SetAttributes(path, File.GetAttributes(path) | FileAttributes.Hidden); }
+        long hydrationReadBoundary = CloudFileProvenance.NextOrder();
         Assert.Equal(bytes, await File.ReadAllBytesAsync(path, token));
         CloudItemSnapshot hydrated = await fixture.File.InspectAsync(token);
         Assert.Equal(metadataEdit ? CloudSynchronizationState.NotInSync : CloudSynchronizationState.InSync, hydrated.SynchronizationState);
@@ -2679,6 +2681,21 @@ public sealed partial class CloudContentConfirmationTests
             writer.WriteByte((byte)(bytes[0] ^ 0xff));
             await writer.FlushAsync(token);
         }, token);
+        if (collideTimestamps)
+        {
+            CloudItemSnapshot edited = await fixture.File.InspectAsync(token);
+            Assert.True(edited.ModifiedDataSize > 0);
+            LocalSizeChange original = hydration.SizeChange!.Value;
+            LocalSizeChange dirty = SizeFromPlaceholderSnapshot(fixture.File, edited).SizeChange!.Value;
+            Assert.Equal((original.Identity, original.Length), (dirty.Identity, dirty.Length));
+            // The earlier hydration and the later write can expose identical NTFS times.
+            hydration = hydration with { SizeChange = original with
+            {
+                LastWriteTime = dirty.LastWriteTime,
+                ChangeTime = dirty.ChangeTime,
+                ReadBoundary = hydrationReadBoundary,
+            } };
+        }
         await source.EmitAsync(hydration);
         await source.EmitAsync(write);
         await WaitForAccessRowsAsync(factory!, rows => rows.Count == 2);
