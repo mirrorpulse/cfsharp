@@ -137,7 +137,8 @@ public enum CloudContentConfirmationOutcome
     NotApplicable,
     /// <summary>A competing handle or mapping prevented protection; retry the entire proof later.</summary>
     Busy,
-    /// <summary>The same protected handle could no longer be referenced; the accumulated digest was discarded.</summary>
+    /// <summary>The same protected handle could no longer be referenced and the accumulated digest was discarded.</summary>
+    /// <remarks>After an invalid-handle result at Mark, this outcome requires the same owner to reject a new reference. The mark error remains available in the receipt.</remarks>
     ProtectionLost,
     /// <summary>The finite work or reference budget expired before marking.</summary>
     DeadlineExceeded,

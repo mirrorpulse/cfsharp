@@ -28,12 +28,6 @@ internal static unsafe class ProtectedFileMutations
     {
         // NULL is intentionally native-unconditional, not USN CAS. The caller must retain
         // exclusive protection over the same object from final proof checks through this call.
-        int result = CfApi.CfSetInSyncState(handle, CfInSyncState.InSync, CfSetInSyncFlags.None, null);
-        if (result < 0)
-        {
-            throw new NativeFileException("CfSetInSyncState", result);
-        }
-
-        return result;
+        return CfApi.CfSetInSyncState(handle, CfInSyncState.InSync, CfSetInSyncFlags.None, null);
     }
 }

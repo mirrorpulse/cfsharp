@@ -121,6 +121,7 @@ internal static class CloudProtectedContentConfirmation
         bool applied = false;
         bool verified = false;
         bool already = false;
+        bool markProtectionLost = false;
         long bytes = 0;
         int segments = 0;
         long? preparationUsn = null;
@@ -234,7 +235,13 @@ internal static class CloudProtectedContentConfirmation
                             already = facts.InSync;
                             if (!already)
                             {
-                                markHResult = reference.Mark();
+                                int result = reference.Mark();
+                                if (result < 0)
+                                {
+                                    throw new NativeFileException("CfSetInSyncState", result);
+                                }
+
+                                markHResult = result;
                                 applied = true;
                             }
 
@@ -250,6 +257,28 @@ internal static class CloudProtectedContentConfirmation
                             throw new TimeoutException("The final reference budget expired before mutation.");
                         }
                     }
+                }
+                catch (NativeFileException exception) when (stage == CloudContentConfirmationStage.Mark &&
+                    exception.Operation == "CfSetInSyncState" && exception.HResult == unchecked((int)0x80070006))
+                {
+                    // The mark error alone does not establish an oplock break. The previous
+                    // reference has been released, so probe only the same opaque owner. Even
+                    // if the probe succeeds, end this attempt and discard the accumulated proof.
+                    if (!cancellationToken.IsCancellationRequested &&
+                        Stopwatch.GetElapsedTime(started) < request.Deadline &&
+                        Stopwatch.GetElapsedTime(referenceStarted) < request.ReferenceBudget)
+                    {
+                        try
+                        {
+                            using ICloudProtectedContentReference probe = session.Reference();
+                        }
+                        catch (InvalidOperationException)
+                        {
+                            markProtectionLost = true;
+                        }
+                    }
+
+                    throw;
                 }
                 finally
                 {
@@ -296,6 +325,10 @@ internal static class CloudProtectedContentConfirmation
         catch (NotSupportedException exception)
         {
             return Result(CloudContentConfirmationOutcome.NotApplicable, exception);
+        }
+        catch (NativeFileException exception) when (markProtectionLost)
+        {
+            return Result(CloudContentConfirmationOutcome.ProtectionLost, Translate(exception, path, stage));
         }
         catch (Exception exception)
         {

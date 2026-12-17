@@ -459,6 +459,14 @@ its receipt remains explicit and projection is attempted; do not acknowledge con
 because identity preparation or its projection succeeded. After native confirmation, caller
 cancellation cannot erase the commit fact or automatically mark the object not-in-sync.
 
+If `CfSetInSyncState` returns `0x80070006` at `Mark`, the receipt keeps that error and reports
+`ProtectionLost` only when the same protected owner no longer accepts a reference. Otherwise it
+reports `Failed`. Both outcomes end the attempt. If the accepted identity and binding are still
+the intended ones after preparation, a caller can submit a fresh request with the same binding,
+accepted identity, length, and SHA-256, using `CloudContentPreparation.None`. Advance the upload
+intent only after this independent attempt returns `Confirmed` or `AlreadyConfirmed` with a
+verified native confirmation and committed durable projection.
+
 Retain the proof across process crashes and replay it after reopening the file system. Replays
 recheck object, identity, and complete content before repairing the accepted revision. The store
 contains existing identity coordination metadata, not content hashes, upload receipts, or remote

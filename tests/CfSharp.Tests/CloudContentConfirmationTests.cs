@@ -401,6 +401,79 @@ public sealed class CloudContentConfirmationTests
     }
 
     [Fact]
+    public async Task MarkProtectionLossRequiresAnIndependentProofToConfirmContent()
+    {
+        const int invalidHandle = unchecked((int)0x80070006);
+        FakeSession first = new(Content)
+        {
+            BreakAtReference = 5,
+            MarkHResult = invalidHandle,
+        };
+        first.Facts = first.Facts with { IsPlaceholder = false, Identity = [] };
+        CloudContentConfirmationRequest convert = new(Binding, Identity, Content.Length, SHA256.HashData(Content),
+            CloudContentPreparation.ConvertRegularFile);
+
+        CloudContentConfirmationResult interrupted = await RunAsync(first, convert);
+
+        Assert.Equal(CloudContentConfirmationOutcome.ProtectionLost, interrupted.Outcome);
+        Assert.Equal(CloudContentConfirmationStage.Mark, interrupted.NativeStage);
+        Assert.True(interrupted.NativeIdentityPrepared);
+        Assert.False(interrupted.NativeApplied);
+        Assert.False(interrupted.NativeConfirmationVerified);
+        Assert.Null(interrupted.NativeMarkHResult);
+        Assert.Equal(invalidHandle, Assert.IsType<CloudFilesException>(interrupted.NativeError).HResult);
+        Assert.Equal(2 * Content.Length, interrupted.BytesVerified);
+        Assert.Equal(5, first.ReferenceAttempts);
+        Assert.True(first.Disposed);
+        Assert.Equal(0, first.ActiveReferences);
+
+        CloudContentConfirmationRequest replay = new(Binding, Identity, Content.Length, SHA256.HashData(Content));
+        FakeSession unchanged = new(Content) { Facts = first.Facts };
+        Assert.Equal(CloudContentConfirmationOutcome.Confirmed, (await RunAsync(unchanged, replay)).Outcome);
+        Assert.Equal(0, unchanged.Preparations);
+
+        byte[] differentBytes = (byte[])Content.Clone();
+        differentBytes[0] ^= 1;
+        FakeSession edited = new(differentBytes) { Facts = first.Facts };
+        Assert.Equal(CloudContentConfirmationOutcome.ContentMismatch, (await RunAsync(edited, replay)).Outcome);
+        Assert.Equal(0, edited.Marks);
+
+        FakeSession replacement = new(Content)
+        {
+            Facts = first.Facts with { Binding = new(Binding.VolumeSerialNumber, Binding.SyncRootFileId, Guid.NewGuid()) },
+        };
+        Assert.Equal(CloudContentConfirmationOutcome.LocalObjectMismatch, (await RunAsync(replacement, replay)).Outcome);
+        Assert.Equal(0, replacement.Marks);
+    }
+
+    [Theory]
+    [InlineData(6, false, 3)]
+    [InlineData(6, true, 2)]
+    [InlineData(5, false, 2)]
+    public async Task MarkErrorWithoutEvidenceOfLostProtectionRemainsFailed(int errorCode, bool cancelAtMark, int expectedReferences)
+    {
+        using CancellationTokenSource stop = new();
+        int hresult = unchecked((int)(0x80070000u | (uint)errorCode));
+        FakeSession session = new(Content)
+        {
+            MarkHResult = hresult,
+            OnMark = cancelAtMark ? stop.Cancel : null,
+        };
+
+        CloudContentConfirmationResult result = await RunAsync(session,
+            new(Binding, Identity, Content.Length, SHA256.HashData(Content)), stop.Token);
+
+        Assert.Equal(CloudContentConfirmationOutcome.Failed, result.Outcome);
+        Assert.Equal(CloudContentConfirmationStage.Mark, result.NativeStage);
+        Assert.Equal(hresult, Assert.IsType<CloudFilesException>(result.NativeError).HResult);
+        Assert.False(result.NativeApplied);
+        Assert.False(result.NativeConfirmationVerified);
+        Assert.Equal(expectedReferences, session.ReferenceAttempts);
+        Assert.True(session.Disposed);
+        Assert.Equal(0, session.ActiveReferences);
+    }
+
+    [Fact]
     public async Task AnExpiredEarlierReferenceStopsBeforeTheTotalDeadline()
     {
         int reads = 0;
@@ -470,16 +543,17 @@ public sealed class CloudContentConfirmationTests
         internal Action? OnRead { get; init; }
         internal Action? OnMark { get; init; }
         internal Exception? MarkFault { get; init; }
+        internal int MarkHResult { get; init; }
         internal int Reads { get; private set; }
         internal int Preparations { get; private set; }
         internal int Marks { get; private set; }
         internal int ActiveReferences { get; private set; }
         internal bool Disposed { get; private set; }
-        private int _references;
+        internal int ReferenceAttempts { get; private set; }
 
         public ICloudProtectedContentReference Reference()
         {
-            if (++_references == BreakAtReference)
+            if (++ReferenceAttempts == BreakAtReference)
             {
                 throw new InvalidOperationException("Injected oplock break.");
             }
@@ -521,14 +595,14 @@ public sealed class CloudContentConfirmationTests
 
             public int Mark()
             {
+                owner.OnMark?.Invoke();
                 if (owner.MarkFault is not null)
                 {
                     throw owner.MarkFault;
                 }
 
                 owner.Marks++;
-                owner.OnMark?.Invoke();
-                return 0;
+                return owner.MarkHResult;
             }
 
             public void Dispose() => owner.ActiveReferences--;
