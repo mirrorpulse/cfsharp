@@ -206,7 +206,7 @@ public sealed partial class RemoteDeleteRecoveryTests
         await using ICloudStateTransaction verify = await root.Factory.Store!.BeginTransactionAsync();
         Assert.Equal(original, Assert.Single(await verify.Checkpoints.ListAsync(RemoteDeleteIntent.Prefix)).Value.ToArray());
         Assert.False((await verify.Items.GetByItemIdAsync(root.ItemId))!.IsTombstone);
-        Assert.Single(RemoteDeleteIntent.Decode(original).Members.Where(member => member.ProjectedAtTicks.HasValue));
+        Assert.Single(RemoteDeleteIntent.Decode(original).Members, member => member.ProjectedAtTicks.HasValue);
     }
 
     private static async Task<byte[]> RetainAsEarlierProtectedPreparationAsync(DeleteRoot root)

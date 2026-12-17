@@ -94,8 +94,8 @@ public sealed class CloudLocalChangeScanTests
             File.Delete(after);
             IReadOnlyList<CloudLocalChange> changes = await WaitForChangesAsync(root.Feed,
                 values => values.Any(change => change.Kind == CloudLocalChangeKind.Delete), limit: 1);
-            CloudLocalChange move = Assert.Single(changes.Where(change => change.Kind == CloudLocalChangeKind.Move));
-            CloudLocalChange delete = Assert.Single(changes.Where(change => change.Kind == CloudLocalChangeKind.Delete));
+            CloudLocalChange move = Assert.Single(changes, change => change.Kind == CloudLocalChangeKind.Move);
+            CloudLocalChange delete = Assert.Single(changes, change => change.Kind == CloudLocalChangeKind.Delete);
             Assert.Equal("Active\\before.txt", move.PreviousRelativePath);
             Assert.Equal("Active\\after.txt", move.RelativePath);
             Assert.Equal(move.RelativePath, delete.RelativePath);

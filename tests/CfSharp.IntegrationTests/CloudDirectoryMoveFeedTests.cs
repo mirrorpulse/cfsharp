@@ -66,7 +66,7 @@ public sealed partial class CloudDirectoryMoveTests
         await ProcessRenameAsync(root, "Docs", "Moved");
         await using (ICloudStateTransaction verify = await root.Store.BeginTransactionAsync())
         {
-            committedMove = Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move));
+            committedMove = Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move);
             Assert.Equal(root.DirectoryIdentity.ItemId, committedMove.ItemId);
             Assert.Single(await verify.Checkpoints.ListAsync(CloudLocalChangeFeed.NamespaceObservationsPrefix));
         }
@@ -103,7 +103,7 @@ public sealed partial class CloudDirectoryMoveTests
         Assert.Equal("Docs", (await verify.Items.GetByItemIdAsync(root.DirectoryIdentity.ItemId))!.RelativePath);
         Assert.Equal("Docs\\unknown.txt", (await verify.Items.GetByItemIdAsync(unknown))!.RelativePath);
         Assert.Equal("Docs\\child.txt", (await verify.Items.GetByItemIdAsync(original.ItemId!.Value))!.RelativePath);
-        Assert.Null(Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move)).ItemId);
+        Assert.Null(Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move).ItemId);
         Assert.Null(await verify.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId)));
         Assert.NotNull(await verify.Operations.GetAsync(original.OperationId));
     }
@@ -158,7 +158,7 @@ public sealed partial class CloudDirectoryMoveTests
             Assert.Equal("Docs", (await verify.Items.GetByItemIdAsync(root.DirectoryIdentity.ItemId))!.RelativePath);
             Assert.Equal("Docs\\child.txt", (await verify.Items.GetByItemIdAsync(original.ItemId!.Value))!.RelativePath);
             Assert.Null(await verify.Checkpoints.GetAsync(CloudDirectoryMoveEvidence.ReceiptName(proof.ProofId)));
-            Assert.Null(Assert.Single((await verify.Operations.ListAsync(100)).Where(row => row.Kind == CloudStateOperationKind.Move)).ItemId);
+            Assert.Null(Assert.Single((await verify.Operations.ListAsync(100)), row => row.Kind == CloudStateOperationKind.Move).ItemId);
         }
 
         CloudDirectoryMoveReconciliationResult recovered = await root.FileSystem.GetDirectory("Docs").ReconcileMoveAsync(proof);

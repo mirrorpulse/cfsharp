@@ -302,7 +302,7 @@ public sealed partial class CloudContentConfirmationTests
     {
         foreach (CloudOperationJournalEntry before in original)
         {
-            CloudOperationJournalEntry after = Assert.Single(current.Where(row => row.OperationId == before.OperationId));
+            CloudOperationJournalEntry after = Assert.Single(current, row => row.OperationId == before.OperationId);
             Assert.Equal((before.Sequence, before.Kind, before.ItemId), (after.Sequence, after.Kind, after.ItemId));
             Assert.Equal(SHA256.HashData(before.Payload.Span), SHA256.HashData(after.Payload.Span));
         }
