@@ -48,21 +48,25 @@ repository.
    has no stable version of any of the three packages.
 2. Wait for the x64, ARM64, native ABI, and branch-policy checks and the required pull request
    review. GitHub then permits the promotion to `main`.
-3. After the merge, determine the next stable version from NuGet. A maintainer creates the
-   annotated `v<version>` tag at the release pull request's exact merge commit. Use that commit
-   even if `main` has advanced. This lets GitHub Actions use the existing tag when GitHub
-   restricts creating tags on historical commits with different workflow files.
+3. After the merge, determine the next stable version from NuGet. Dispatch the release while
+   the release pull request's exact merge commit is the tip of `main`.
 4. Open **Stable release**, select `main`, and supply the merged pull request number and expected
-   stable package version. The workflow verifies the promoted commit's ancestry and tag, then
-   displays the pull request, commit, and version before requesting approval.
+   stable package version. The workflow verifies the promoted commit's ancestry and any existing
+   tag, then displays the pull request, commit, and version before requesting approval.
    When the environment prevents self-review, the person dispatching the release must be
    different from the deployment reviewer.
 5. An eligible reviewer approves the `stable` deployment in GitHub Actions. The publish job
    checks out the verified merge commit, runs the release gates, and confirms that NuGet's
-   calculated version matches the requested version before packaging. It uploads the packages,
-   symbols, and metadata to a draft GitHub release before publishing to NuGet. After all three
+   calculated version matches the requested version before packaging. It creates the immutable
+   `v<version>` tag at the verified commit using the workflow's GitHub token, then uploads the
+   packages, symbols, and metadata to a draft GitHub release before publishing to NuGet. After all three
    NuGet pushes succeed, `publish-github-release` verifies the tag and the draft's asset digests,
    then makes the release public.
+
+Automatic tag creation requires the promoted commit to remain the tip of `main` until the tag
+is created. GitHub can restrict tag creation on historical commits that differ in workflow files.
+Once the tag exists, a retry can reuse it even if `main` advances, provided it resolves to the exact
+release commit. The workflow never moves an existing tag.
 
 If `publish-github-release` fails, rerun that job on the same workflow run. It uses the existing
 draft and the successful NuGet job's recorded digests. If preparation fails before any NuGet push,

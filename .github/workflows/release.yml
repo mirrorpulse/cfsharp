@@ -65,9 +65,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The release commit is outside the dispatched main history.' }
 
           $tag = "v$env:EXPECTED_VERSION"
-          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
-          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $commit) {
-              throw "Create the stable tag '$tag' at release commit $commit before dispatching."
+          $tagRefs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Could not check for stable tag '$tag'." }
+          $existingTag = $tagRefs | ConvertFrom-Json | Where-Object { $_.ref -ceq "refs/tags/$tag" }
+          if ($existingTag) {
+              $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
+              if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $commit) {
+                  throw "The stable tag '$tag' does not point to release commit $commit."
+              }
+          } elseif ($commit -cne $env:GITHUB_SHA) {
+              throw 'Automatic stable tag creation requires dispatching at the release commit on main.'
           }
 
           $releaseLabels = @($pull.labels.name | Where-Object { $_ -cin @('breaking', 'feature', 'fix') })
@@ -194,7 +201,7 @@ jobs:
               throw 'The NUGET_USER secret is required for NuGet trusted publishing.'
           }
 
-      - name: Stage GitHub release assets
+      - name: Create the stable tag and stage GitHub release assets
         id: draft
         shell: pwsh
         env:
@@ -202,12 +209,11 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
           COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
         run: |
-          $tag = "v$env:RELEASE_VERSION"
-          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
-          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
-              throw "The stable tag '$tag' no longer points to $env:COMMIT_SHA."
+          $checkedCommit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checkedCommit -cne $env:COMMIT_SHA) {
+              throw 'Publication must use the exact verified release commit.'
           }
-
+          $tag = "v$env:RELEASE_VERSION"
           $assetRoot = Join-Path 'artifacts/preview' $env:RELEASE_VERSION
           $assets = @('manifest.json', 'support-matrix.md', 'sbom.spdx.json' | ForEach-Object { Join-Path $assetRoot $_ })
           foreach ($package in @('CfSharp', 'CfSharp.Native', 'CfSharp.Storage.Sqlite')) {
@@ -218,6 +224,24 @@ jobs:
           foreach ($asset in $assets) {
               $fileHash = Get-FileHash -LiteralPath $asset -Algorithm SHA256
               $digests[(Split-Path -Leaf $asset)] = 'sha256:' + $fileHash.Hash.ToLowerInvariant()
+          }
+
+          $tagRefs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Could not check for stable tag '$tag'." }
+          $existingTag = $tagRefs | ConvertFrom-Json | Where-Object { $_.ref -ceq "refs/tags/$tag" }
+          if (-not $existingTag) {
+              # GitHub Actions can create a tag at the default branch tip with contents: write.
+              $mainCommit = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
+              if ($LASTEXITCODE -ne 0 -or $mainCommit -cne $env:COMMIT_SHA) {
+                  throw 'The release commit is no longer the tip of main. Automatic tag creation requires the current main commit.'
+              }
+              gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:COMMIT_SHA" --silent
+              if ($LASTEXITCODE -ne 0) { throw "Could not create stable tag '$tag'." }
+          }
+
+          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
+              throw "The stable tag '$tag' does not point to $env:COMMIT_SHA."
           }
 
           $notes = "This stable package set was built from merge commit $env:COMMIT_SHA. " +
