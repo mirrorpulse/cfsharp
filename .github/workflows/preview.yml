@@ -3,32 +3,41 @@ name: Preview release
 on:
   workflow_dispatch:
     inputs:
+      publish:
+        description: Publish the verified preview through the preview environment
+        type: boolean
+        default: false
       confirm:
         description: "Type PUBLISH to publish the next preview from develop"
-        required: true
-        default: PUBLISH
+        default: ''
         type: string
 
 concurrency:
   group: cfsharp-preview
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  id-token: write
+permissions: {}
 
 jobs:
-  publish-preview:
+  candidate:
     if: github.ref == 'refs/heads/develop'
-    name: publish-preview
+    name: Build and verify preview candidate
     runs-on: windows-2022
     timeout-minutes: 90
-    environment: preview
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      asset_digests: ${{ steps.inventory.outputs.asset_digests }}
     steps:
       - name: Check out develop
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          persist-credentials: false
 
       - name: Require explicit publication confirmation
+        if: inputs.publish
         shell: pwsh
         env:
           CONFIRM: ${{ inputs.confirm }}
@@ -98,10 +107,22 @@ jobs:
           PREVIEW_VERSION: ${{ steps.version.outputs.version }}
         run: ./eng/prepare-preview.ps1 -Version $env:PREVIEW_VERSION -Channel Preview
 
+      - name: Freeze the verified asset inventory
+        id: inventory
+        shell: pwsh
+        env:
+          PREVIEW_VERSION: ${{ steps.version.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          . ./eng/release-publication.ps1
+          $assets = Get-ReleaseAssetSet $env:PREVIEW_VERSION Preview $env:COMMIT_SHA
+          'asset_digests=' + ($assets.Digests | ConvertTo-Json -Compress) >> $env:GITHUB_OUTPUT
+
       - name: Upload preview evidence
+        id: evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: preview-${{ steps.version.outputs.version }}
+          name: preview-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
           path: |
             artifacts/preview/${{ steps.version.outputs.version }}/packages/*.nupkg
             artifacts/preview/${{ steps.version.outputs.version }}/packages/*.snupkg
@@ -117,14 +138,58 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-      - name: Require NuGet username configuration
+  publish-preview:
+    if: inputs.publish
+    needs: candidate
+    name: publish-preview
+    runs-on: windows-2022
+    environment: preview
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out the verified preview source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Download the verified candidate by artifact ID
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
+          path: .
+          merge-multiple: true
+
+      - name: Revalidate the version and NuGet configuration
         shell: pwsh
         env:
           NUGET_USER: ${{ secrets.NUGET_USER }}
+          PREVIEW_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:NUGET_USER)) {
               throw 'The NUGET_USER secret is required for NuGet trusted publishing.'
           }
+          $metadata = & ./eng/resolve-nuget-version.ps1 -Channel Preview | ConvertFrom-Json
+          if ($metadata.version -cne $env:PREVIEW_VERSION) {
+              throw 'The NuGet version changed after candidate preparation. Recover the original publication if needed.'
+          }
+
+      - name: Create the preview tag and stage GitHub release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIEW_VERSION: ${{ needs.candidate.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+          ASSET_DIGESTS: ${{ needs.candidate.outputs.asset_digests }}
+        run: |
+          . ./eng/release-publication.ps1
+          New-VerifiedReleaseDraft $env:PREVIEW_VERSION Preview $env:COMMIT_SHA ($env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable)
 
       - name: Exchange GitHub OIDC token for a NuGet key
         id: nuget-login
@@ -136,7 +201,7 @@ jobs:
         shell: pwsh
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-          PREVIEW_VERSION: ${{ steps.version.outputs.version }}
+          PREVIEW_VERSION: ${{ needs.candidate.outputs.version }}
         run: |
           $packageRoot = Join-Path 'artifacts/preview' $env:PREVIEW_VERSION
           $packages = @(Get-ChildItem -LiteralPath (Join-Path $packageRoot 'packages') -Filter '*.nupkg' -File |
@@ -151,37 +216,25 @@ jobs:
               }
           }
 
-      - name: Create preview tag and GitHub release
+  publish-github-release:
+    needs: [candidate, publish-preview]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the verified preview source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Publish the verified GitHub draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          PREVIEW_VERSION: ${{ steps.version.outputs.version }}
+          PREVIEW_VERSION: ${{ needs.candidate.outputs.version }}
           COMMIT_SHA: ${{ github.sha }}
+          ASSET_DIGESTS: ${{ needs.candidate.outputs.asset_digests }}
         run: |
-          $tag = "v$env:PREVIEW_VERSION"
-          $existing = gh api "repos/${{ github.repository }}/git/ref/tags/$tag" 2>$null
-          if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existing)) {
-              throw "The release tag '$tag' already exists."
-          }
-          $releaseNotes = Join-Path 'artifacts/preview' "$env:PREVIEW_VERSION/published-release-notes.md"
-          @"
-          # CfSharp $env:PREVIEW_VERSION
-
-          This preview was built from develop commit $env:COMMIT_SHA.
-          The preview channel is intentionally separate from the stable 1.0.0 line.
-          "@ | Set-Content -LiteralPath $releaseNotes -Encoding utf8
-          git config user.name 'MirrorPulse Release Bot'
-          git config user.email 'release-bot@mirrorpulse.github.io'
-          git tag -a $tag $env:COMMIT_SHA -m "CfSharp $env:PREVIEW_VERSION"
-          git push origin $tag
-          $assetRoot = Join-Path 'artifacts/preview' $env:PREVIEW_VERSION
-          $assets = @(
-              (Join-Path $assetRoot 'manifest.json'),
-              (Join-Path $assetRoot 'support-matrix.md'),
-              (Join-Path $assetRoot 'sbom.spdx.json')
-          )
-          $assets += @(Get-ChildItem -LiteralPath (Join-Path $assetRoot 'packages') -File |
-              Where-Object { $_.Extension -in @('.nupkg', '.snupkg') } |
-              Select-Object -ExpandProperty FullName)
-          gh release create $tag --title "CfSharp $env:PREVIEW_VERSION" --notes-file $releaseNotes --prerelease --target $env:COMMIT_SHA `
-              @assets
+          . ./eng/release-publication.ps1
+          Publish-VerifiedReleaseDraft $env:PREVIEW_VERSION Preview $env:COMMIT_SHA ($env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable)
