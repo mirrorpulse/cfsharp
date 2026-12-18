@@ -27,8 +27,8 @@ published package version.
 Run **Preview release** manually with `develop` selected. The default is a dry run. To publish,
 enable `publish` and type `PUBLISH` in the confirmation field. The workflow increments the current
 NuGet preview counter, runs the Release/API/trim/AOT and test gates, then freezes the three packages,
-symbols, and metadata in a candidate artifact. After approval in the `preview` environment, the
-publication job verifies the candidate and version, creates the immutable tag and a GitHub draft,
+symbols, and metadata in a candidate artifact. The publication job runs in the `preview` environment.
+It verifies the candidate and version, creates the immutable tag and a GitHub draft,
 publishes the packages through NuGet trusted publishing, and makes the verified prerelease public.
 The first run starts at `0.1.0-preview.1` when no CfSharp package exists on NuGet.org.
 
