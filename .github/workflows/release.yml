@@ -1,16 +1,9 @@
 name: Stable release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
-    inputs:
-      pull_request:
-        description: "Number of the merged develop-to-main release pull request"
-        required: true
-        type: string
-      expected_version:
-        description: "Stable package version to publish (for example, 1.0.0)"
-        required: true
-        type: string
 
 concurrency:
   group: cfsharp-stable
@@ -30,8 +23,9 @@ jobs:
     outputs:
       commit: ${{ steps.promotion.outputs.commit }}
       bump: ${{ steps.promotion.outputs.bump }}
+      version: ${{ steps.promotion.outputs.version }}
     steps:
-      - name: Check out the dispatch commit
+      - name: Check out the release commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
         with:
           fetch-depth: 0
@@ -42,63 +36,66 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_PR: ${{ inputs.pull_request }}
-          EXPECTED_VERSION: ${{ inputs.expected_version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $false
-          if ($env:RELEASE_PR -cnotmatch '\A[1-9][0-9]*\z' -or
-              $env:EXPECTED_VERSION -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
-              throw 'Supply a positive pull request number and an explicit stable version.'
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '\A[0-9a-f]{40}\z' -or $commit -cne $env:GITHUB_SHA) {
+              throw 'The release requires the exact event commit.'
           }
 
-          $pullJson = gh api "repos/$env:GITHUB_REPOSITORY/pulls/$env:RELEASE_PR"
-          if ($LASTEXITCODE -ne 0) { throw 'Could not load the release pull request.' }
-          $pull = $pullJson | ConvertFrom-Json
-          if ($pull.merged -ne $true -or $pull.base.ref -cne 'main' -or $pull.head.ref -cne 'develop' -or
-              $pull.head.repo.full_name -ne $env:GITHUB_REPOSITORY -or $pull.base.repo.full_name -ne $env:GITHUB_REPOSITORY) {
-              throw 'The release requires a merged develop-to-main pull request from this repository.'
+          $pullJson = gh api "repos/$env:GITHUB_REPOSITORY/commits/$commit/pulls?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not load the release pull requests.' }
+          $pulls = @($pullJson | ConvertFrom-Json)
+          if ($pulls.Count -ge 100) { throw 'Commit pull request history exceeds the bounded query.' }
+          $matches = @($pulls | Where-Object {
+              $_.state -ceq 'closed' -and $_.merged_at -and $_.merge_commit_sha -ceq $commit -and
+              $_.base.ref -ceq 'main' -and $_.head.ref -ceq 'develop' -and
+              $_.head.repo.full_name -ieq $env:GITHUB_REPOSITORY -and $_.base.repo.full_name -ieq $env:GITHUB_REPOSITORY
+          })
+          if ($matches.Count -ne 1) {
+              throw 'The release requires exactly one merged same-repository develop-to-main pull request for this commit.'
           }
-
-          $commit = $pull.merge_commit_sha
-          if ($commit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'The pull request lacks a valid merge commit.' }
-          git merge-base --is-ancestor $commit $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { throw 'The release commit is outside the dispatched main history.' }
-
-          $tag = "v$env:EXPECTED_VERSION"
-          $tagRefs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw "Could not check for stable tag '$tag'." }
-          $existingTag = $tagRefs | ConvertFrom-Json | Where-Object { $_.ref -ceq "refs/tags/$tag" }
-          if ($existingTag) {
-              $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
-              if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $commit) {
-                  throw "The stable tag '$tag' does not point to release commit $commit."
-              }
-          } elseif ($commit -cne $env:GITHUB_SHA) {
-              throw 'Automatic stable tag creation requires dispatching at the release commit on main.'
-          }
-
+          $pull = $matches[0]
           $releaseLabels = @($pull.labels.name | Where-Object { $_ -cin @('breaking', 'feature', 'fix') })
           if ($releaseLabels.Count -ne 1) {
               throw 'The release pull request must have exactly one of: breaking, feature, fix.'
           }
-
           $label = $releaseLabels[0]
           $bump = $label.Substring(0, 1).ToUpperInvariant() + $label.Substring(1)
+          $metadata = & ./eng/resolve-nuget-version.ps1 -Channel Stable -Bump $bump | ConvertFrom-Json
+          $version = $metadata.version
+          $tag = "v$version"
+          $sourceTags = @(git tag --points-at $commit | Where-Object { $_ -cmatch '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z' })
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check the release commit tags.' }
+          if ($env:GITHUB_EVENT_NAME -ceq 'push' -and
+              ($sourceTags.Count -gt 1 -or ($sourceTags.Count -eq 1 -and $sourceTags[0] -cne $tag))) {
+              throw 'This commit already has a different stable release tag. Recover the original publication using its retained candidate.'
+          }
+          $tagRefs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Could not check for stable tag '$tag'." }
+          $existingTag = $tagRefs | ConvertFrom-Json | Where-Object { $_.ref -ceq "refs/tags/$tag" }
+          if ($existingTag) {
+              . ./eng/release-publication.ps1
+              Assert-ReleaseTag $tag $commit
+          }
           "commit=$commit" >> $env:GITHUB_OUTPUT
           "bump=$bump" >> $env:GITHUB_OUTPUT
-          "Stable release $tag from PR #$env:RELEASE_PR at commit $commit ($bump)." >> $env:GITHUB_STEP_SUMMARY
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "Stable release $tag from PR #$($pull.number) at commit $commit ($bump)." >> $env:GITHUB_STEP_SUMMARY
+          if ($env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch') {
+              'Dry run: no publication will occur.' >> $env:GITHUB_STEP_SUMMARY
+          }
 
-  publish-stable:
+  candidate:
     needs: verify-promotion
-    name: publish-stable
+    name: Build and verify stable candidate
     runs-on: windows-2022
     timeout-minutes: 120
-    environment: stable
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     outputs:
-      asset_digests: ${{ steps.draft.outputs.asset_digests }}
+      artifact_id: ${{ steps.evidence.outputs.artifact-id }}
+      asset_digests: ${{ steps.inventory.outputs.asset_digests }}
     steps:
       - name: Check out the merge commit
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
@@ -151,106 +148,124 @@ jobs:
           CFSHARP_ABI_PROBE_JSON: ${{ github.workspace }}\artifacts\abi-probe\x64.json
         run: dotnet test tests/CfSharp.Native.Tests/CfSharp.Native.Tests.csproj --configuration Release --no-restore --filter "Category=AbiProbe" --logger "trx;LogFileName=stable-abi-results.trx"
 
-      - name: Resolve next stable version from NuGet
-        id: version
-        shell: pwsh
-        env:
-          RELEASE_BUMP: ${{ needs.verify-promotion.outputs.bump }}
-          EXPECTED_VERSION: ${{ inputs.expected_version }}
-        run: |
-          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          & ./eng/resolve-nuget-version.ps1 -Channel Stable -Bump $env:RELEASE_BUMP -OutputPath artifacts/stable-version.json
-          $metadata = Get-Content -LiteralPath artifacts/stable-version.json -Raw | ConvertFrom-Json
-          if ($metadata.version -cne $env:EXPECTED_VERSION) {
-              throw "NuGet calculated $($metadata.version). Expected $env:EXPECTED_VERSION."
-          }
-          "version=$($metadata.version)" >> $env:GITHUB_OUTPUT
-          "Stable version: $($metadata.version) ($env:RELEASE_BUMP)" >> $env:GITHUB_STEP_SUMMARY
-
       - name: Prepare stable package set
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
         run: ./eng/prepare-preview.ps1 -Version $env:RELEASE_VERSION -Channel Stable
 
+      - name: Freeze the verified asset inventory
+        id: inventory
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
+          COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
+        run: |
+          . ./eng/release-publication.ps1
+          $assets = Get-ReleaseAssetSet $env:RELEASE_VERSION Stable $env:COMMIT_SHA
+          'asset_digests=' + ($assets.Digests | ConvertTo-Json -Compress) >> $env:GITHUB_OUTPUT
+
       - name: Upload stable evidence
+        id: evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: stable-${{ steps.version.outputs.version }}-attempt-${{ github.run_attempt }}
+          name: stable-${{ needs.verify-promotion.outputs.version }}-attempt-${{ github.run_attempt }}
           path: |
-            artifacts/preview/${{ steps.version.outputs.version }}/packages/*.nupkg
-            artifacts/preview/${{ steps.version.outputs.version }}/packages/*.snupkg
-            artifacts/preview/${{ steps.version.outputs.version }}/manifest.json
-            artifacts/preview/${{ steps.version.outputs.version }}/sbom.spdx.json
-            artifacts/preview/${{ steps.version.outputs.version }}/release-notes.md
-            artifacts/preview/${{ steps.version.outputs.version }}/support-matrix.md
-            artifacts/preview/${{ steps.version.outputs.version }}/consumer-smoke/PreviewConsumer.csproj
-            artifacts/preview/${{ steps.version.outputs.version }}/consumer-smoke/Program.cs
-            artifacts/preview/${{ steps.version.outputs.version }}/consumer-smoke/packages.lock.json
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/packages/*.nupkg
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/packages/*.snupkg
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/manifest.json
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/sbom.spdx.json
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/release-notes.md
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/support-matrix.md
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/consumer-smoke/PreviewConsumer.csproj
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/consumer-smoke/Program.cs
+            artifacts/preview/${{ needs.verify-promotion.outputs.version }}/consumer-smoke/packages.lock.json
             artifacts/abi-probe/x64.json
             **/TestResults/**/*.trx
           if-no-files-found: error
           retention-days: 365
 
-      - name: Require NuGet username configuration
+  verify-main-ci:
+    if: github.event_name == 'push'
+    needs: verify-promotion
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - name: Require the complete CI for the promoted commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
+        run: |
+          $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$env:COMMIT_SHA&per_page=100"
+          while ($true) {
+              $response = gh api $endpoint
+              if ($LASTEXITCODE -ne 0) { throw 'Could not query the promoted commit CI.' }
+              $runs = @((($response | ConvertFrom-Json).workflow_runs) | Where-Object { $_.head_sha -ceq $env:COMMIT_SHA })
+              if ($runs.Count -gt 1) { throw 'Multiple CI runs matched the promoted commit.' }
+              if ($runs.Count -eq 1 -and $runs[0].status -ceq 'completed') {
+                  if ($runs[0].conclusion -cne 'success') { throw "Promoted commit CI failed: $($runs[0].html_url)" }
+                  "Verified CI: $($runs[0].html_url)" >> $env:GITHUB_STEP_SUMMARY
+                  break
+              }
+              Start-Sleep -Seconds 15
+          }
+
+  publish-stable:
+    if: github.event_name == 'push'
+    needs: [verify-promotion, candidate, verify-main-ci]
+    name: publish-stable
+    runs-on: windows-2022
+    environment: stable
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out the verified release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          ref: ${{ needs.verify-promotion.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          global-json-file: global.json
+
+      - name: Download the verified candidate by artifact ID
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          artifact-ids: ${{ needs.candidate.outputs.artifact_id }}
+          path: .
+          merge-multiple: true
+
+      - name: Revalidate the version and NuGet configuration
         shell: pwsh
         env:
           NUGET_USER: ${{ secrets.NUGET_USER }}
+          RELEASE_BUMP: ${{ needs.verify-promotion.outputs.bump }}
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:NUGET_USER)) {
               throw 'The NUGET_USER secret is required for NuGet trusted publishing.'
           }
+          $metadata = & ./eng/resolve-nuget-version.ps1 -Channel Stable -Bump $env:RELEASE_BUMP | ConvertFrom-Json
+          if ($metadata.version -cne $env:RELEASE_VERSION) {
+              throw 'The NuGet version changed after candidate preparation. Recover the original publication if needed.'
+          }
 
       - name: Create the stable tag and stage GitHub release assets
-        id: draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
           COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
+          ASSET_DIGESTS: ${{ needs.candidate.outputs.asset_digests }}
         run: |
-          $checkedCommit = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $checkedCommit -cne $env:COMMIT_SHA) {
-              throw 'Publication must use the exact verified release commit.'
-          }
-          $tag = "v$env:RELEASE_VERSION"
-          $assetRoot = Join-Path 'artifacts/preview' $env:RELEASE_VERSION
-          $assets = @('manifest.json', 'support-matrix.md', 'sbom.spdx.json' | ForEach-Object { Join-Path $assetRoot $_ })
-          foreach ($package in @('CfSharp', 'CfSharp.Native', 'CfSharp.Storage.Sqlite')) {
-              $assets += Join-Path $assetRoot "packages/$package.$env:RELEASE_VERSION.nupkg"
-              $assets += Join-Path $assetRoot "packages/$package.$env:RELEASE_VERSION.snupkg"
-          }
-          $digests = @{}
-          foreach ($asset in $assets) {
-              $fileHash = Get-FileHash -LiteralPath $asset -Algorithm SHA256
-              $digests[(Split-Path -Leaf $asset)] = 'sha256:' + $fileHash.Hash.ToLowerInvariant()
-          }
-
-          $tagRefs = gh api "repos/$env:GITHUB_REPOSITORY/git/matching-refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw "Could not check for stable tag '$tag'." }
-          $existingTag = $tagRefs | ConvertFrom-Json | Where-Object { $_.ref -ceq "refs/tags/$tag" }
-          if (-not $existingTag) {
-              # GitHub Actions can create a tag at the default branch tip with contents: write.
-              $mainCommit = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha'
-              if ($LASTEXITCODE -ne 0 -or $mainCommit -cne $env:COMMIT_SHA) {
-                  throw 'The release commit is no longer the tip of main. Automatic tag creation requires the current main commit.'
-              }
-              gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:COMMIT_SHA" --silent
-              if ($LASTEXITCODE -ne 0) { throw "Could not create stable tag '$tag'." }
-          }
-
-          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
-          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
-              throw "The stable tag '$tag' does not point to $env:COMMIT_SHA."
-          }
-
-          $notes = "This stable package set was built from merge commit $env:COMMIT_SHA. " +
-              "[Release verification]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)."
-          gh release create $tag @assets --draft --verify-tag --repo $env:GITHUB_REPOSITORY `
-              --title "CfSharp $env:RELEASE_VERSION" --notes $notes
-          if ($LASTEXITCODE -ne 0) { throw "Could not stage the GitHub release for '$tag'." }
-
-          'asset_digests=' + ($digests | ConvertTo-Json -Compress) >> $env:GITHUB_OUTPUT
+          . ./eng/release-publication.ps1
+          New-VerifiedReleaseDraft $env:RELEASE_VERSION Stable $env:COMMIT_SHA ($env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable)
 
       - name: Exchange GitHub OIDC token for a NuGet key
         id: nuget-login
@@ -262,7 +277,7 @@ jobs:
         shell: pwsh
         env:
           NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
         run: |
           $packageRoot = Join-Path 'artifacts/preview' $env:RELEASE_VERSION
           $packages = @(Get-ChildItem -LiteralPath (Join-Path $packageRoot 'packages') -Filter '*.nupkg' -File |
@@ -278,40 +293,24 @@ jobs:
           }
 
   publish-github-release:
-    needs: [verify-promotion, publish-stable]
+    needs: [verify-promotion, candidate, publish-stable]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Check out the verified release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
+        with:
+          ref: ${{ needs.verify-promotion.outputs.commit }}
+          persist-credentials: false
+
       - name: Publish the verified GitHub draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.expected_version }}
+          RELEASE_VERSION: ${{ needs.verify-promotion.outputs.version }}
           COMMIT_SHA: ${{ needs.verify-promotion.outputs.commit }}
-          ASSET_DIGESTS: ${{ needs.publish-stable.outputs.asset_digests }}
+          ASSET_DIGESTS: ${{ needs.candidate.outputs.asset_digests }}
         run: |
-          $tag = "v$env:RELEASE_VERSION"
-          $tagCommit = gh api "repos/$env:GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag" --jq '.sha'
-          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:COMMIT_SHA) {
-              throw "The stable tag '$tag' no longer points to $env:COMMIT_SHA."
-          }
-
-          $releaseJson = gh release view $tag --repo $env:GITHUB_REPOSITORY --json assets,isDraft,isPrerelease,url
-          if ($LASTEXITCODE -ne 0) { throw "Could not read the staged release for '$tag'." }
-          $release = $releaseJson | ConvertFrom-Json
-          $digests = $env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable
-          if ($release.isPrerelease -or $digests.Count -ne 9 -or $release.assets.Count -ne $digests.Count) {
-              throw "The GitHub release for '$tag' does not contain the expected stable package set."
-          }
-          foreach ($asset in $release.assets) {
-              if ($asset.state -cne 'uploaded' -or -not $digests.Contains($asset.name) -or
-                  $digests[$asset.name] -cne $asset.digest) {
-                  throw "The GitHub release asset '$($asset.name)' does not match the prepared file."
-              }
-          }
-          if ($release.isDraft) {
-              gh release edit $tag --repo $env:GITHUB_REPOSITORY --verify-tag --draft=false --latest
-              if ($LASTEXITCODE -ne 0) { throw "Could not publish the staged release for '$tag'." }
-          }
-          "Stable GitHub release: $($release.url)" >> $env:GITHUB_STEP_SUMMARY
+          . ./eng/release-publication.ps1
+          Publish-VerifiedReleaseDraft $env:RELEASE_VERSION Stable $env:COMMIT_SHA ($env:ASSET_DIGESTS | ConvertFrom-Json -AsHashtable)
