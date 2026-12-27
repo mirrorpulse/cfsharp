@@ -2,7 +2,7 @@
 
 [English](../getting-started.md) · [中文](../zh-CN/getting-started.md) · [Français](../fr-FR/getting-started.md) · [Español](../es-ES/getting-started.md) · [Русский](../ru-RU/getting-started.md) · [العربية](../ar-SA/getting-started.md)
 
-Используйте чистую тестовую учётную запись Windows x64 или ARM64. Базовый API требует Windows 10 1709 (16299) или новее. Возможности зависят от сборки и номера интеграции. Установите .NET 10 SDK из global.json. Не работайте с личными папками синхронизации.
+Используйте чистую тестовую учётную запись Windows x64 или ARM64. Базовый API требует Windows 10 1709 (16299) или новее. Для регистрации примера в оболочке Windows нужна версия 2004 (19041) или новее. Возможности зависят от сборки и номера интеграции. Установите .NET 10 SDK из global.json. Не работайте с личными папками синхронизации.
 
 ## 1. Клонирование и проверка инструментов
 
@@ -24,11 +24,14 @@ dotnet test CfSharp.sln --configuration Release --no-build
 
 ## 3. Разделение источника, корня и состояния
 
-Убедитесь, что все три пути свободны. Команды записывают hello.txt. В базе храните только служебные метаданные. Не помещайте туда содержимое файлов, пароли и данные сервиса.
+Убедитесь, что все три пути свободны. Команды записывают hello.txt. Зарегистрируйте корень синхронизации перед запуском поставщика. В базе храните только служебные метаданные. Не помещайте туда содержимое файлов, пароли и данные сервиса.
 
 ```powershell
 New-Item -ItemType Directory -Force C:\CloudContent, C:\CloudSyncRoot, C:\CloudState | Out-Null
 Set-Content -Path C:\CloudContent\hello.txt -Value 'Hello from CfSharp'
+
+dotnet run --project samples/CfSharp.SampleProvider -- register C:\CloudSyncRoot
+if ($LASTEXITCODE -ne 0) { throw 'Sample sync-root registration failed.' }
 
 dotnet run --project samples/CfSharp.SampleProvider -- `
   run C:\CloudContent `

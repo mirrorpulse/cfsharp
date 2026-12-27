@@ -2,7 +2,7 @@
 
 [English](../getting-started.md) · [中文](../zh-CN/getting-started.md) · [Français](../fr-FR/getting-started.md) · [Español](../es-ES/getting-started.md) · [Русский](../ru-RU/getting-started.md) · [العربية](../ar-SA/getting-started.md)
 
-准备 Windows x64 或 ARM64 的干净测试账户。核心 API 至少需要 Windows 10 1709（16299），额外功能还受系统版本和集成编号限制。用 global.json 指定的 .NET 10 SDK。不要在个人同步目录做实验。
+准备 Windows x64 或 ARM64 的干净测试账户。核心 API 至少需要 Windows 10 1709（16299），额外功能还受系统版本和集成编号限制。示例的 Shell 注册需要 Windows 10 2004（19041）或更高版本。用 global.json 指定的 .NET 10 SDK。不要在个人同步目录做实验。
 
 ## 1. 获取源码并核对工具
 
@@ -24,11 +24,14 @@ x64 的原生 ABI 探针另需 Microsoft Visual C++ Build Tools。普通测试�
 
 ## 3. 分离来源、同步根和状态
 
-先确认三个路径都未使用。命令会写入 hello.txt。状态库只存协调元数据，不要存文件内容、凭据或后端业务数据。
+先确认三个路径都未使用。命令会写入 hello.txt。先注册同步根，再启动提供者。状态库只存协调元数据，不要存文件内容、凭据或后端业务数据。
 
 ```powershell
 New-Item -ItemType Directory -Force C:\CloudContent, C:\CloudSyncRoot, C:\CloudState | Out-Null
 Set-Content -Path C:\CloudContent\hello.txt -Value 'Hello from CfSharp'
+
+dotnet run --project samples/CfSharp.SampleProvider -- register C:\CloudSyncRoot
+if ($LASTEXITCODE -ne 0) { throw 'Sample sync-root registration failed.' }
 
 dotnet run --project samples/CfSharp.SampleProvider -- `
   run C:\CloudContent `

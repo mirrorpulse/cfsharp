@@ -3,7 +3,8 @@
 [English](getting-started.md) · [中文](zh-CN/getting-started.md) · [Français](fr-FR/getting-started.md) · [Español](es-ES/getting-started.md) · [Русский](ru-RU/getting-started.md) · [العربية](ar-SA/getting-started.md)
 
 This guide builds CfSharp from source and runs the local sample provider. It assumes a supported
-64-bit Windows installation and the .NET 10 SDK.
+64-bit Windows installation and the .NET 10 SDK. The sample's Shell registration requires
+Windows 10 version 2004 (build 19041) or later.
 
 ## 1. Clone and verify the toolchain
 
@@ -29,11 +30,14 @@ The standard test command intentionally does not replace that probe.
 
 ## 3. Run the sample provider
 
-Use a clean test account and unused paths. The example writes `hello.txt`. Create separate directories for source content, the managed sync root, and durable state:
+Use a clean test account and unused paths. The example writes `hello.txt`. Create separate directories for source content, the managed sync root, and durable state. Register the sync root before starting the provider.
 
 ```powershell
 New-Item -ItemType Directory -Force C:\CloudContent, C:\CloudSyncRoot, C:\CloudState | Out-Null
 Set-Content -Path C:\CloudContent\hello.txt -Value 'Hello from CfSharp'
+
+dotnet run --project samples/CfSharp.SampleProvider -- register C:\CloudSyncRoot
+if ($LASTEXITCODE -ne 0) { throw 'Sample sync-root registration failed.' }
 
 dotnet run --project samples/CfSharp.SampleProvider -- `
   run C:\CloudContent `
@@ -42,8 +46,8 @@ dotnet run --project samples/CfSharp.SampleProvider -- `
   --once
 ```
 
-The sample owns process-scoped registration work, then exits. It intentionally leaves the Windows
-sync-root registration installed; remove it only as an explicit account-removal operation.
+The `register` command installs the Windows sync-root registration. `run --once` closes the provider
+session and leaves the registration installed. Remove it only as an explicit account-removal operation.
 
 ## 4. Inspect the result
 

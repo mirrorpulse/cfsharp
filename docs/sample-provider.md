@@ -8,6 +8,8 @@ an integration example, not a production remote adapter.
 
 ## Run once
 
+[Register the sync root](getting-started.md#3-run-the-sample-provider) before starting the provider.
+
 ```powershell
 dotnet run --project samples/CfSharp.SampleProvider -- `
   run C:\CloudContent `

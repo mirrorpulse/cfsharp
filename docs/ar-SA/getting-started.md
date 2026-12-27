@@ -2,7 +2,7 @@
 
 [English](../getting-started.md) · [中文](../zh-CN/getting-started.md) · [Français](../fr-FR/getting-started.md) · [Español](../es-ES/getting-started.md) · [Русский](../ru-RU/getting-started.md) · [العربية](../ar-SA/getting-started.md)
 
-استخدم حساب اختبار نظيفًا على Windows بمعمارية x64 أو ARM64. تتطلب الواجهة الأساسية Windows 10 1709 ‏(16299) أو أحدث. تعتمد الميزات الأخرى على الإصدار ورقم التكامل. ثبّت ‎.NET 10 SDK المحدد في global.json. تجنب مجلدات المزامنة الشخصية.
+استخدم حساب اختبار نظيفًا على Windows بمعمارية x64 أو ARM64. تتطلب الواجهة الأساسية Windows 10 1709 ‏(16299) أو أحدث. تعتمد الميزات الأخرى على الإصدار ورقم التكامل. يتطلب تسجيل المثال في واجهة Windows Shell الإصدار 2004 (19041) أو أحدث. ثبّت ‎.NET 10 SDK المحدد في global.json. تجنب مجلدات المزامنة الشخصية.
 
 ## 1. استنساخ المصدر وفحص الأدوات
 
@@ -24,11 +24,14 @@ dotnet test CfSharp.sln --configuration Release --no-build
 
 ## 3. فصل المصدر والجذر والحالة
 
-تأكد من خلو المسارات الثلاثة. تكتب الأوامر ملف hello.txt. خزّن بيانات التنسيق الوصفية وحدها في القاعدة وأبقِ المحتوى والأسرار وبيانات الخدمة خارجها.
+تأكد من خلو المسارات الثلاثة. تكتب الأوامر ملف hello.txt. سجّل جذر المزامنة قبل تشغيل الموفر. خزّن بيانات التنسيق الوصفية وحدها في القاعدة وأبقِ المحتوى والأسرار وبيانات الخدمة خارجها.
 
 ```powershell
 New-Item -ItemType Directory -Force C:\CloudContent, C:\CloudSyncRoot, C:\CloudState | Out-Null
 Set-Content -Path C:\CloudContent\hello.txt -Value 'Hello from CfSharp'
+
+dotnet run --project samples/CfSharp.SampleProvider -- register C:\CloudSyncRoot
+if ($LASTEXITCODE -ne 0) { throw 'Sample sync-root registration failed.' }
 
 dotnet run --project samples/CfSharp.SampleProvider -- `
   run C:\CloudContent `
