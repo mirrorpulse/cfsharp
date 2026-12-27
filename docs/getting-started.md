@@ -1,5 +1,7 @@
 # Getting started
 
+[English](getting-started.md) · [中文](zh-CN/getting-started.md) · [Français](fr-FR/getting-started.md) · [Español](es-ES/getting-started.md) · [Русский](ru-RU/getting-started.md) · [العربية](ar-SA/getting-started.md)
+
 This guide builds CfSharp from source and runs the local sample provider. It assumes a supported
 64-bit Windows installation and the .NET 10 SDK.
 
@@ -27,7 +29,7 @@ The standard test command intentionally does not replace that probe.
 
 ## 3. Run the sample provider
 
-Create separate directories for source content, the managed sync root, and durable state:
+Use a clean test account and unused paths. The example writes `hello.txt`. Create separate directories for source content, the managed sync root, and durable state:
 
 ```powershell
 New-Item -ItemType Directory -Force C:\CloudContent, C:\CloudSyncRoot, C:\CloudState | Out-Null
@@ -44,6 +46,8 @@ The sample owns process-scoped registration work, then exits. It intentionally l
 sync-root registration installed; remove it only as an explicit account-removal operation.
 
 ## 4. Inspect the result
+
+For a live read after the one-shot run, omit the last `--once` line and the trailing backtick on the preceding line. Restart with the same paths and leave the process running until the read completes. Use Ctrl+C to stop.
 
 Open the sync root in Explorer and read the placeholder. The first read may trigger a demand
 callback and hydrate content from the sample's local source directory. The state database contains

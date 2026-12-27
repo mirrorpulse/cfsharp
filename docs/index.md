@@ -1,5 +1,7 @@
 # CfSharp documentation
 
+[English](getting-started.md) · [中文](zh-CN/getting-started.md) · [Français](fr-FR/getting-started.md) · [Español](es-ES/getting-started.md) · [Русский](ru-RU/getting-started.md) · [العربية](ar-SA/getting-started.md)
+
 CfSharp is a Windows-only .NET library for building Cloud Files sync providers. These guides
 explain the ownership, lifecycle, state, and platform boundaries that are easy to get wrong when
 working directly with `cfapi.h` and `CldApi.dll`.

@@ -1,5 +1,7 @@
 # Installation and prerequisites
 
+[English](getting-started.md) · [中文](zh-CN/getting-started.md) · [Français](fr-FR/getting-started.md) · [Español](es-ES/getting-started.md) · [Русский](ru-RU/getting-started.md) · [العربية](ar-SA/getting-started.md)
+
 Find the available stable and preview releases on [NuGet](https://www.nuget.org/packages/CfSharp)
 and in the [release archive](https://github.com/mirrorpulse/cfsharp/releases).
 Use the same version across all CfSharp packages in your application.
