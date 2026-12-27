@@ -1,10 +1,14 @@
 # CfSharp Sample
 
+[English](getting-started.md) · [中文](zh-CN/getting-started.md) · [Français](fr-FR/getting-started.md) · [Español](es-ES/getting-started.md) · [Русский](ru-RU/getting-started.md) · [العربية](ar-SA/getting-started.md)
+
 The sample is intentionally small: it mirrors a local content directory into a registered sync
 root as online-only placeholders and demonstrates hydration through an ordinary file read. It is
 an integration example, not a production remote adapter.
 
 ## Run once
+
+[Register the sync root](getting-started.md#3-run-the-sample-provider) before starting the provider.
 
 ```powershell
 dotnet run --project samples/CfSharp.SampleProvider -- `

@@ -115,3 +115,34 @@ foreach ($record in $manifest.files) {
 }
 
 Write-Output "Documentation bundle verified: $($manifest.files.Count) files, source $($manifest.sourceCommit)."
+
+$english = Get-Content -LiteralPath (Join-Path $repoRoot 'docs/getting-started.md') -Raw
+$blocks = [regex]::Matches($english, '(?s)```powershell.*?```')
+if ($blocks.Count -ne 3) { throw 'Review the sample commands in every language.' }
+$articles = Join-Path $resolvedRoot 'articles'
+$guides = @('getting-started.html') + @('zh-CN','fr-FR','es-ES','ru-RU','ar-SA' | ForEach-Object { "$_/getting-started.html" })
+foreach ($guide in $guides) {
+    $path = Join-Path $articles $guide
+    $html = Get-Content -LiteralPath $path -Raw
+    $folder = Split-Path $path -Parent
+    if ($guide.Contains('/')) {
+        $locale = $guide.Split('/')[0]
+        $direction = if ($locale -ceq 'ar-SA') { 'rtl' } else { 'ltr' }
+        if (!$html.Contains('<html lang="' + $locale + '">') -or !$html.Contains('<article dir="' + $direction + '"')) {
+            throw "Missing language metadata in $guide"
+        }
+        $source = Get-Content -LiteralPath (Join-Path $repoRoot "docs/$locale/getting-started.md") -Raw
+        foreach ($block in $blocks) {
+            if (!$source.Contains($block.Value)) { throw "Changed sample commands in $guide" }
+        }
+    }
+    $links = [regex]::Matches($html, 'href="([^"]*getting-started\.html)"') | ForEach-Object {
+        $target = $_.Groups[1].Value
+        if ($target -notmatch '^(?:/|https?:)') { [IO.Path]::GetFullPath($target, $folder) }
+    }
+    foreach ($other in $guides) {
+        if ($guide -ne $other -and $links -notcontains [IO.Path]::GetFullPath($other, $articles)) {
+            throw "Missing language switch from $guide to $other"
+        }
+    }
+}
